@@ -126,7 +126,7 @@ namespace QuizApi.Controllers
         }
 
         [HttpGet("{id}/full")]
-        [AllowAnonymous]
+        [Authorize(Roles = "Admin")]
         public async Task<IActionResult> GetFullExam(int id)
         {
             try

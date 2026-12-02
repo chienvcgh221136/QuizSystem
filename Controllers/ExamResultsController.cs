@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using QuizApi.Models;
 using System;
@@ -22,42 +23,1071 @@ namespace QuizApi.Controllers
             _context = context;
         }
 
+        private bool TryGetCurrentUserId(out int userId)
+        {
+            userId = 0;
+            var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            return int.TryParse(userIdClaim, out userId) && userId > 0;
+        }
+
+        private static bool IsUniqueConstraintViolation(DbUpdateException ex)
+        {
+            Exception? current = ex.InnerException;
+            while (current != null)
+            {
+                if (current is SqlException sqlEx && (sqlEx.Number == 2627 || sqlEx.Number == 2601))
+                    return true;
+
+                // Hỗ trợ test provider không phải SqlClient khi kiểm tra unique constraint
+                if (current.Message.Contains("UNIQUE constraint failed", StringComparison.OrdinalIgnoreCase)
+                    || current.Message.Contains("UQ_OneAttempt", StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                current = current.InnerException;
+            }
+
+            return false;
+        }
+
+        private void DetachFailedAttemptEntries()
+        {
+            var entries = _context.ChangeTracker.Entries()
+                .Where(e => (e.Entity is ExamResult || e.Entity is ExamSnapshotQuestion || e.Entity is UserAnswer)
+                            && (e.State == EntityState.Added || e.State == EntityState.Modified))
+                .ToList();
+
+            foreach (var entry in entries)
+            {
+                entry.State = EntityState.Detached;
+            }
+        }
+
+        private Task<ExamResult?> LockExamResultForUpdateAsync(int resultId, int userId, bool trackEntity)
+        {
+            var query = _context.ExamResults
+                .FromSqlInterpolated($@"
+                    SELECT *
+                    FROM dbo.ExamResults WITH (UPDLOCK, HOLDLOCK)
+                    WHERE ResultId = {resultId} AND UserId = {userId}");
+
+            if (!trackEntity)
+            {
+                query = query.AsNoTracking();
+            }
+
+            return query.FirstOrDefaultAsync();
+        }
+
+        private static bool ValidateSubmitSnapshotIntegrity(
+            ExamResult result,
+            IReadOnlyList<ExamSnapshotQuestion> snapshotQuestions,
+            out string reason)
+        {
+            if (!result.TotalQuestions.HasValue || result.TotalQuestions.Value <= 0)
+            {
+                reason = "Tổng số câu hỏi của phiên thi (TotalQuestions) không hợp lệ.";
+                return false;
+            }
+
+            if (snapshotQuestions.Count == 0)
+            {
+                reason = "Không tìm thấy câu hỏi nào trong snapshot của phiên thi.";
+                return false;
+            }
+
+            if (snapshotQuestions.Count != result.TotalQuestions.Value)
+            {
+                reason = $"Số lượng câu hỏi trong snapshot ({snapshotQuestions.Count}) không khớp với TotalQuestions ({result.TotalQuestions.Value}).";
+                return false;
+            }
+
+            var seenQuestionIds = new HashSet<int>(snapshotQuestions.Count);
+            for (int i = 0; i < snapshotQuestions.Count; i++)
+            {
+                var sq = snapshotQuestions[i];
+
+                if (sq.QuestionId <= 0)
+                {
+                    reason = "Snapshot chứa QuestionId không hợp lệ.";
+                    return false;
+                }
+
+                if (!seenQuestionIds.Add(sq.QuestionId))
+                {
+                    reason = $"Snapshot chứa QuestionId {sq.QuestionId} bị trùng lặp.";
+                    return false;
+                }
+
+                if (sq.QuestionOrder != i + 1)
+                {
+                    reason = $"Thứ tự QuestionOrder trong snapshot không hợp lệ hoặc không liên tục tại vị trí {i + 1}.";
+                    return false;
+                }
+
+                if (string.IsNullOrWhiteSpace(sq.QuestionContent)
+                    || string.IsNullOrWhiteSpace(sq.OptionA)
+                    || string.IsNullOrWhiteSpace(sq.OptionB))
+                {
+                    reason = $"Câu hỏi {sq.QuestionId} trong snapshot bị thiếu nội dung hoặc đáp án bắt buộc.";
+                    return false;
+                }
+
+                var correctOption = (sq.CorrectOption ?? string.Empty).Trim().ToUpperInvariant();
+                if (correctOption is not ("A" or "B" or "C" or "D"))
+                {
+                    reason = $"Câu hỏi {sq.QuestionId} trong snapshot có CorrectOption không hợp lệ.";
+                    return false;
+                }
+            }
+
+            reason = string.Empty;
+            return true;
+        }
+
+        private const int SubmitGracePeriodSeconds = 60;
+
+        private enum SubmitWindowClassification
+        {
+            SubmittedWithinTime,
+            SubmittedWithinGrace,
+            Expired
+        }
+
+        private readonly record struct SubmitTimeEvaluation(
+            DateTime SubmitTime,
+            DateTime EndTime,
+            DateTime GraceEndTime,
+            SubmitWindowClassification Classification);
+
+        private static bool TryEvaluateSubmitTime(
+            ExamResult result,
+            DateTime submitTime,
+            out SubmitTimeEvaluation evaluation)
+        {
+            evaluation = default;
+
+            if (!result.StartTime.HasValue || !result.TimeLimitMinutes.HasValue || result.TimeLimitMinutes.Value <= 0)
+            {
+                return false;
+            }
+
+            var startTime = result.StartTime.Value;
+            var timeLimitMinutes = result.TimeLimitMinutes.Value;
+
+            long limitTicks = (long)timeLimitMinutes * TimeSpan.TicksPerMinute;
+            long graceTicks = (long)SubmitGracePeriodSeconds * TimeSpan.TicksPerSecond;
+
+            if (limitTicks > DateTime.MaxValue.Ticks - startTime.Ticks)
+            {
+                return false;
+            }
+
+            DateTime endTime;
+            DateTime graceEndTime;
+            try
+            {
+                endTime = startTime.AddTicks(limitTicks);
+                if (graceTicks > DateTime.MaxValue.Ticks - endTime.Ticks)
+                {
+                    return false;
+                }
+
+                graceEndTime = endTime.AddTicks(graceTicks);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return false;
+            }
+
+            var classification = submitTime <= endTime
+                ? SubmitWindowClassification.SubmittedWithinTime
+                : submitTime <= graceEndTime
+                    ? SubmitWindowClassification.SubmittedWithinGrace
+                    : SubmitWindowClassification.Expired;
+
+            evaluation = new SubmitTimeEvaluation(submitTime, endTime, graceEndTime, classification);
+            return true;
+        }
+
+        private static bool TryValidateAndNormalizeSubmitPayload(
+            SubmitExamRequest? request,
+            IReadOnlyList<ExamSnapshotQuestion> snapshotQuestions,
+            out Dictionary<int, string?> normalizedAnswers,
+            out IActionResult? errorResult)
+        {
+            normalizedAnswers = new Dictionary<int, string?>();
+            errorResult = null;
+
+            var rawAnswers = request?.Answers;
+            if (rawAnswers == null || rawAnswers.Count == 0)
+            {
+                return true;
+            }
+
+            if (rawAnswers.Count > snapshotQuestions.Count)
+            {
+                errorResult = new BadRequestObjectResult(new
+                {
+                    message = $"Số lượng câu trả lời ({rawAnswers.Count}) vượt quá tổng số câu hỏi của đề thi ({snapshotQuestions.Count})."
+                });
+                return false;
+            }
+
+            var snapshotMap = snapshotQuestions.ToDictionary(s => s.QuestionId);
+            normalizedAnswers = new Dictionary<int, string?>(rawAnswers.Count);
+
+            foreach (var item in rawAnswers)
+            {
+                if (item == null || item.QuestionId <= 0)
+                {
+                    errorResult = new BadRequestObjectResult(new { message = "QuestionId không hợp lệ." });
+                    return false;
+                }
+
+                if (normalizedAnswers.ContainsKey(item.QuestionId))
+                {
+                    errorResult = new BadRequestObjectResult(new
+                    {
+                        message = $"QuestionId {item.QuestionId} bị trùng lặp trong cùng request."
+                    });
+                    return false;
+                }
+
+                if (!snapshotMap.TryGetValue(item.QuestionId, out var snapshotQuestion))
+                {
+                    errorResult = new BadRequestObjectResult(new
+                    {
+                        message = $"Câu hỏi {item.QuestionId} không thuộc snapshot của phiên làm bài này.",
+                        code = "QUESTION_NOT_IN_SNAPSHOT",
+                        questionId = item.QuestionId
+                    });
+                    return false;
+                }
+
+                string? normalizedOption = string.IsNullOrWhiteSpace(item.SelectedOption)
+                    ? null
+                    : item.SelectedOption.Trim().ToUpperInvariant();
+
+                if (normalizedOption != null)
+                {
+                    if (normalizedOption is not ("A" or "B" or "C" or "D"))
+                    {
+                        errorResult = new BadRequestObjectResult(new
+                        {
+                            message = $"Đáp án '{item.SelectedOption}' cho câu {item.QuestionId} không hợp lệ.",
+                            code = "INVALID_SELECTED_OPTION"
+                        });
+                        return false;
+                    }
+
+                    if (normalizedOption == "C" && string.IsNullOrWhiteSpace(snapshotQuestion.OptionC))
+                    {
+                        errorResult = new BadRequestObjectResult(new
+                        {
+                            message = $"Câu {item.QuestionId} không có lựa chọn C trong snapshot.",
+                            code = "INVALID_SELECTED_OPTION"
+                        });
+                        return false;
+                    }
+
+                    if (normalizedOption == "D" && string.IsNullOrWhiteSpace(snapshotQuestion.OptionD))
+                    {
+                        errorResult = new BadRequestObjectResult(new
+                        {
+                            message = $"Câu {item.QuestionId} không có lựa chọn D trong snapshot.",
+                            code = "INVALID_SELECTED_OPTION"
+                        });
+                        return false;
+                    }
+                }
+
+                normalizedAnswers.Add(item.QuestionId, normalizedOption);
+            }
+
+            return true;
+        }
+
+        private const string ScoringVersionScale10V1 = ScoringVersionHelper.Scale10V1;
+        private const decimal Scale10MaxScore = ScoringVersionHelper.Scale10MaxScore;
+        private const decimal PassPercentageThreshold = ScoringVersionHelper.PassPercentageThreshold;
+
+        private readonly record struct SubmitScoringSummary(
+            int TotalQuestions,
+            int CorrectAnswers,
+            int WrongCount,
+            int BlankCount,
+            int TotalAnswered,
+            decimal Score,
+            decimal Percentage,
+            decimal MaxScore,
+            bool Passed,
+            string ScoringVersion);
+
+        private static SubmitScoringSummary CalculateScale10Scoring(
+            int totalQuestions,
+            IReadOnlyCollection<UserAnswer> finalUserAnswers)
+        {
+            int totalAnswered = finalUserAnswers.Count(a => !string.IsNullOrWhiteSpace(a.SelectedOption));
+            int correctAnswers = finalUserAnswers.Count(a => !string.IsNullOrWhiteSpace(a.SelectedOption) && a.IsCorrect);
+            int wrongCount = totalAnswered - correctAnswers;
+            int blankCount = totalQuestions - totalAnswered;
+
+            decimal score = Math.Round(
+                ((decimal)correctAnswers / totalQuestions) * Scale10MaxScore,
+                2,
+                MidpointRounding.AwayFromZero);
+
+            decimal percentage = Math.Round(
+                ((decimal)correctAnswers / totalQuestions) * 100m,
+                2,
+                MidpointRounding.AwayFromZero);
+
+            bool passed = percentage >= PassPercentageThreshold;
+
+            return new SubmitScoringSummary(
+                totalQuestions,
+                correctAnswers,
+                wrongCount,
+                blankCount,
+                totalAnswered,
+                score,
+                percentage,
+                Scale10MaxScore,
+                passed,
+                ScoringVersionScale10V1);
+        }
+
+        private static ResolvedResultMetrics ResolveResultMetrics(
+            string? status,
+            string? scoringVersion,
+            double? score,
+            decimal? storedPercentage,
+            double? examTotalScore)
+        {
+            return ScoringVersionHelper.ResolveResultMetrics(
+                status,
+                scoringVersion,
+                score,
+                storedPercentage,
+                examTotalScore,
+                legacyNullPassedWhenMissing: false);
+        }
+
+        private static int CalculateRemainingSeconds(ExamResult result, Exam? exam, DateTime serverTime)
+        {
+            var startTime = result.StartTime ?? serverTime;
+            var timeLimitMinutes = result.TimeLimitMinutes ?? exam?.TimeLimit ?? 0;
+            if (timeLimitMinutes <= 0)
+                return 0;
+
+            return (int)Math.Max(0, Math.Floor((startTime.AddMinutes(timeLimitMinutes) - serverTime).TotalSeconds));
+        }
+
+        private static ExamSessionResponse BuildExamSessionResponse(
+            ExamResult result,
+            Exam? exam,
+            List<ExamSessionQuestionDto> questions,
+            bool resumed,
+            string message,
+            List<SavedAnswerDto>? savedAnswers = null)
+        {
+            var serverTime = DateTime.Now;
+            var startTime = result.StartTime ?? serverTime;
+            var timeLimitMinutes = result.TimeLimitMinutes ?? exam?.TimeLimit ?? 0;
+            var remainingSeconds = CalculateRemainingSeconds(result, exam, serverTime);
+
+            return new ExamSessionResponse
+            {
+                Message = message,
+                Resumed = resumed,
+                ResultId = result.ResultId,
+                ExamId = result.ExamId,
+                SnapshotVersion = result.SnapshotVersion,
+                ExamInfo = new ExamSessionInfoDto
+                {
+                    ExamId = result.ExamId,
+                    Title = exam?.Title,
+                    Description = exam?.Description,
+                    Category = exam?.Category,
+                    TimeLimit = timeLimitMinutes
+                },
+                StartTime = startTime,
+                ServerTime = serverTime,
+                RemainingSeconds = remainingSeconds,
+                TotalQuestions = result.TotalQuestions ?? questions.Count,
+                Questions = questions,
+                SavedAnswers = savedAnswers ?? new List<SavedAnswerDto>()
+            };
+        }
+
+        private async Task<IActionResult> LoadExistingSnapshotSessionAsync(
+            ExamResult result,
+            Exam? exam,
+            bool resumed,
+            string message)
+        {
+            var questions = await _context.ExamSnapshotQuestions
+                .AsNoTracking()
+                .Where(s => s.ResultId == result.ResultId)
+                .OrderBy(s => s.QuestionOrder)
+                .Select(s => new ExamSessionQuestionDto
+                {
+                    QuestionId = s.QuestionId,
+                    QuestionContent = s.QuestionContent,
+                    OptionA = s.OptionA,
+                    OptionB = s.OptionB,
+                    OptionC = s.OptionC,
+                    OptionD = s.OptionD,
+                    QuestionOrder = s.QuestionOrder,
+                    ImageUrl = s.ImageUrl
+                })
+                .ToListAsync();
+
+            if (questions.Count == 0 || (result.TotalQuestions.HasValue && questions.Count != result.TotalQuestions.Value))
+            {
+                return StatusCode(500, new
+                {
+                    message = "Dữ liệu snapshot của phiên thi không đầy đủ.",
+                    code = "SNAPSHOT_INCOMPLETE",
+                    resultId = result.ResultId
+                });
+            }
+
+            var rawSavedAnswers = await _context.UserAnswers
+                .AsNoTracking()
+                .Where(ua => ua.ResultId == result.ResultId && ua.SelectedOption != null)
+                .OrderBy(ua => ua.QuestionId)
+                .Select(ua => new
+                {
+                    ua.QuestionId,
+                    ua.SelectedOption
+                })
+                .ToListAsync();
+
+            var savedAnswers = rawSavedAnswers
+                .Where(ua => !string.IsNullOrWhiteSpace(ua.SelectedOption))
+                .Select(ua => new SavedAnswerDto
+                {
+                    QuestionId = ua.QuestionId,
+                    SelectedOption = ua.SelectedOption!.Trim().ToUpperInvariant()
+                })
+                .ToList();
+
+            return Ok(BuildExamSessionResponse(result, exam, questions, resumed, message, savedAnswers));
+        }
+
         [HttpPost("start")]
-        public async Task<IActionResult> StartExam([FromBody] StartExamRequest request)
+        public async Task<IActionResult> StartExam([FromBody] StartExamRequest? request)
         {
             try
             {
-                var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-                if (userIdClaim == null) return Unauthorized();
-                int userId = int.Parse(userIdClaim);
-                var exam = await _context.Exams.FindAsync(request.ExamId);
+                if (!TryGetCurrentUserId(out int userId))
+                    return Unauthorized(new { message = "Thông tin xác thực không hợp lệ." });
+
+                if (request == null || request.ExamId <= 0)
+                    return BadRequest(new { message = "ExamId không hợp lệ." });
+
+                var exam = await _context.Exams
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(e => e.ExamId == request.ExamId);
                 if (exam == null)
                     return NotFound(new { message = "Không tìm thấy đề thi." });
+
                 bool isAdmin = User.IsInRole("Admin");
                 if (!isAdmin && exam.Status != "Published")
                     return BadRequest(new { message = "Đề thi này chưa được công bố." });
-                var existing = await _context.ExamResults.FirstOrDefaultAsync(
-                    r => r.ExamId == request.ExamId && r.UserId == userId && r.Status == "In_Progress");
+
+                if (!exam.TimeLimit.HasValue || exam.TimeLimit.Value <= 0)
+                    return BadRequest(new { message = "Thời gian làm bài của đề thi không hợp lệ." });
+
+                var existing = await _context.ExamResults
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(r => r.ExamId == request.ExamId && r.UserId == userId);
+
                 if (existing != null)
-                    return Ok(new { message = "Bạn đang làm dở bài này.", resultId = existing.ResultId });
-
-                var result = new ExamResult
                 {
-                    ExamId = request.ExamId,
-                    UserId = userId,
-                    StartTime = DateTime.Now,
-                    Status = "In_Progress"
-                };
+                    if (existing.Status == "In_Progress")
+                    {
+                        if (existing.SnapshotVersion == 1)
+                        {
+                            return await LoadExistingSnapshotSessionAsync(
+                                existing, exam, resumed: true, "Bạn đang làm dở bài này.");
+                        }
 
-                _context.ExamResults.Add(result);
-                await _context.SaveChangesAsync();
+                        return Conflict(new
+                        {
+                            message = "Phiên làm bài hiện tại chưa có snapshot hợp lệ hoặc đang được khởi tạo.",
+                            code = "SNAPSHOT_NOT_READY",
+                            resultId = existing.ResultId,
+                            snapshotVersion = existing.SnapshotVersion
+                        });
+                    }
 
-                return Ok(new
+                    if (existing.Status == "Submitted" || existing.Status == "Expired")
+                    {
+                        return Conflict(new
+                        {
+                            message = "Bạn đã hoàn thành bài thi này. Mỗi người dùng chỉ được làm một lần cho mỗi đề thi.",
+                            code = "EXAM_ALREADY_ATTEMPTED",
+                            resultId = existing.ResultId,
+                            status = existing.Status
+                        });
+                    }
+
+                    return Conflict(new
+                    {
+                        message = "Lượt thi đã tồn tại và không thể tạo lượt mới.",
+                        code = "EXAM_ALREADY_ATTEMPTED",
+                        resultId = existing.ResultId,
+                        status = existing.Status
+                    });
+                }
+
+                // Kiểm tra toàn bộ câu hỏi nguồn trước khi mở transaction ghi dữ liệu
+                var examQuestionCount = await _context.ExamQuestions
+                    .AsNoTracking()
+                    .CountAsync(eq => eq.ExamId == request.ExamId);
+
+                if (examQuestionCount == 0)
+                    return BadRequest(new { message = "Đề thi này chưa có câu hỏi nào." });
+
+                var rawQuestions = await (from eq in _context.ExamQuestions.AsNoTracking()
+                                          join q in _context.QuestionBank.AsNoTracking()
+                                              on eq.QuestionId equals q.QuestionId
+                                          where eq.ExamId == request.ExamId
+                                          select new
+                                          {
+                                              eq.OrderIndex,
+                                              q.QuestionId,
+                                              q.Content,
+                                              q.OptionA,
+                                              q.OptionB,
+                                              q.OptionC,
+                                              q.OptionD,
+                                              q.CorrectOption,
+                                              q.ImageUrl,
+                                              q.Explanation
+                                          })
+                                         .ToListAsync();
+
+                if (rawQuestions.Count == 0 || rawQuestions.Count != examQuestionCount)
+                    return BadRequest(new { message = "Đề thi chứa câu hỏi không tồn tại trong ngân hàng câu hỏi." });
+
+                var orderedQuestions = rawQuestions
+                    .OrderBy(x => x.OrderIndex ?? int.MaxValue)
+                    .ThenBy(x => x.QuestionId)
+                    .ToList();
+
+                var invalidDetails = new List<string>();
+                var normalizedCorrectOptions = new Dictionary<int, string>(orderedQuestions.Count);
+
+                foreach (var q in orderedQuestions)
                 {
-                    message = $"Bắt đầu làm bài '{exam.Title}'. Chúc bạn làm bài tốt!",
-                    resultId = result.ResultId,
-                    examId = exam.ExamId,
-                    timeLimit = exam.TimeLimit
+                    if (string.IsNullOrWhiteSpace(q.Content))
+                        invalidDetails.Add($"Câu {q.QuestionId}: Content rỗng");
+
+                    if (string.IsNullOrWhiteSpace(q.OptionA))
+                        invalidDetails.Add($"Câu {q.QuestionId}: OptionA rỗng");
+                    else if (q.OptionA.Length > 500)
+                        invalidDetails.Add($"Câu {q.QuestionId}: OptionA vượt quá 500 ký tự");
+
+                    if (string.IsNullOrWhiteSpace(q.OptionB))
+                        invalidDetails.Add($"Câu {q.QuestionId}: OptionB rỗng");
+                    else if (q.OptionB.Length > 500)
+                        invalidDetails.Add($"Câu {q.QuestionId}: OptionB vượt quá 500 ký tự");
+
+                    if (q.OptionC != null && q.OptionC.Length > 500)
+                        invalidDetails.Add($"Câu {q.QuestionId}: OptionC vượt quá 500 ký tự");
+
+                    if (q.OptionD != null && q.OptionD.Length > 500)
+                        invalidDetails.Add($"Câu {q.QuestionId}: OptionD vượt quá 500 ký tự");
+
+                    if (q.ImageUrl != null && q.ImageUrl.Length > 500)
+                        invalidDetails.Add($"Câu {q.QuestionId}: ImageUrl vượt quá 500 ký tự");
+
+                    var correctOpt = (q.CorrectOption ?? string.Empty).Trim().ToUpperInvariant();
+                    if (correctOpt is not ("A" or "B" or "C" or "D"))
+                        invalidDetails.Add($"Câu {q.QuestionId}: CorrectOption '{q.CorrectOption}' không hợp lệ");
+                    else
+                        normalizedCorrectOptions[q.QuestionId] = correctOpt;
+                }
+
+                if (invalidDetails.Count > 0)
+                {
+                    return BadRequest(new
+                    {
+                        message = "Đề thi chứa câu hỏi không hợp lệ, không thể bắt đầu.",
+                        errors = invalidDetails
+                    });
+                }
+
+                using var transaction = await _context.Database.BeginTransactionAsync();
+                try
+                {
+                    var startedAt = DateTime.Now;
+                    var result = new ExamResult
+                    {
+                        ExamId = exam.ExamId,
+                        UserId = userId,
+                        StartTime = startedAt,
+                        Status = "In_Progress",
+                        SnapshotVersion = 0,
+                        ScoringVersion = "SCALE10_V1",
+                        TotalQuestions = orderedQuestions.Count,
+                        TimeLimitMinutes = exam.TimeLimit
+                    };
+
+                    _context.ExamResults.Add(result);
+                    await _context.SaveChangesAsync();
+
+                    var snapshots = new List<ExamSnapshotQuestion>(orderedQuestions.Count);
+                    for (int i = 0; i < orderedQuestions.Count; i++)
+                    {
+                        var q = orderedQuestions[i];
+                        snapshots.Add(new ExamSnapshotQuestion
+                        {
+                            ResultId = result.ResultId,
+                            ExamId = exam.ExamId,
+                            QuestionId = q.QuestionId,
+                            QuestionContent = q.Content,
+                            OptionA = q.OptionA,
+                            OptionB = q.OptionB,
+                            OptionC = q.OptionC,
+                            OptionD = q.OptionD,
+                            CorrectOption = normalizedCorrectOptions[q.QuestionId],
+                            QuestionOrder = i + 1,
+                            ImageUrl = q.ImageUrl,
+                            Explanation = q.Explanation,
+                            SnapshotVersion = 1,
+                            CreatedAt = startedAt
+                        });
+                    }
+
+                    _context.ExamSnapshotQuestions.AddRange(snapshots);
+                    await _context.SaveChangesAsync();
+
+                    // Xác minh toàn bộ snapshot đã lưu đầy đủ trước khi bật SnapshotVersion = 1
+                    var persistedSnapshots = await _context.ExamSnapshotQuestions
+                        .AsNoTracking()
+                        .Where(s => s.ResultId == result.ResultId)
+                        .OrderBy(s => s.QuestionOrder)
+                        .ToListAsync();
+
+                    bool snapshotValid =
+                        persistedSnapshots.Count == orderedQuestions.Count
+                        && persistedSnapshots.Select(s => s.QuestionId).Distinct().Count() == orderedQuestions.Count
+                        && persistedSnapshots.Select(s => s.QuestionId).SequenceEqual(orderedQuestions.Select(q => q.QuestionId))
+                        && persistedSnapshots.Select(s => s.QuestionOrder).SequenceEqual(Enumerable.Range(1, orderedQuestions.Count))
+                        && persistedSnapshots.All(s =>
+                            !string.IsNullOrWhiteSpace(s.QuestionContent)
+                            && !string.IsNullOrWhiteSpace(s.OptionA)
+                            && !string.IsNullOrWhiteSpace(s.OptionB)
+                            && (s.CorrectOption is "A" or "B" or "C" or "D"));
+
+                    if (!snapshotValid)
+                    {
+                        await transaction.RollbackAsync();
+                        return StatusCode(500, new
+                        {
+                            message = "Không thể xác minh tính toàn vẹn của snapshot đề thi."
+                        });
+                    }
+
+                    result.SnapshotVersion = 1;
+                    await _context.SaveChangesAsync();
+                    await transaction.CommitAsync();
+
+                    var responseDtos = persistedSnapshots.Select(s => new ExamSessionQuestionDto
+                    {
+                        QuestionId = s.QuestionId,
+                        QuestionContent = s.QuestionContent,
+                        OptionA = s.OptionA,
+                        OptionB = s.OptionB,
+                        OptionC = s.OptionC,
+                        OptionD = s.OptionD,
+                        QuestionOrder = s.QuestionOrder,
+                        ImageUrl = s.ImageUrl
+                    }).ToList();
+
+                    return Ok(BuildExamSessionResponse(
+                        result,
+                        exam,
+                        responseDtos,
+                        resumed: false,
+                        message: $"Bắt đầu làm bài '{exam.Title}'. Chúc bạn làm bài tốt!"));
+                }
+                catch (DbUpdateException dbEx) when (IsUniqueConstraintViolation(dbEx))
+                {
+                    await transaction.RollbackAsync();
+                    DetachFailedAttemptEntries();
+
+                    var concurrent = await _context.ExamResults
+                        .AsNoTracking()
+                        .FirstOrDefaultAsync(r => r.ExamId == request.ExamId && r.UserId == userId);
+
+                    if (concurrent == null)
+                    {
+                        return Conflict(new
+                        {
+                            message = "Không thể khởi tạo phiên thi do xung đột đồng thời. Vui lòng thử lại.",
+                            code = "CONCURRENT_START_CONFLICT"
+                        });
+                    }
+
+                    if (concurrent.Status == "In_Progress")
+                    {
+                        if (concurrent.SnapshotVersion == 1)
+                        {
+                            return await LoadExistingSnapshotSessionAsync(
+                                concurrent, exam, resumed: true, "Bạn đang làm dở bài này.");
+                        }
+
+                        return Conflict(new
+                        {
+                            message = "Phiên làm bài đang được khởi tạo hoặc chưa có snapshot hợp lệ. Vui lòng thử lại.",
+                            code = "SNAPSHOT_NOT_READY",
+                            resultId = concurrent.ResultId,
+                            snapshotVersion = concurrent.SnapshotVersion
+                        });
+                    }
+
+                    return Conflict(new
+                    {
+                        message = "Bạn đã hoàn thành bài thi này. Mỗi người dùng chỉ được làm một lần cho mỗi đề thi.",
+                        code = "EXAM_ALREADY_ATTEMPTED",
+                        resultId = concurrent.ResultId,
+                        status = concurrent.Status
+                    });
+                }
+                catch
+                {
+                    await transaction.RollbackAsync();
+                    throw;
+                }
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = "Lỗi hệ thống.", error = ex.Message });
+            }
+        }
+
+        [HttpGet("{resultId}/session")]
+        public async Task<IActionResult> GetExamSession(int resultId)
+        {
+            try
+            {
+                if (!TryGetCurrentUserId(out int userId))
+                    return Unauthorized(new { message = "Thông tin xác thực không hợp lệ." });
+
+                if (resultId <= 0)
+                    return BadRequest(new { message = "ResultId không hợp lệ." });
+
+                var result = await _context.ExamResults
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(r => r.ResultId == resultId && r.UserId == userId);
+
+                if (result == null)
+                    return NotFound(new { message = "Không tìm thấy phiên làm bài." });
+
+                if (result.Status != "In_Progress")
+                {
+                    return Conflict(new
+                    {
+                        message = "Phiên làm bài đã kết thúc.",
+                        code = "EXAM_ALREADY_SUBMITTED",
+                        resultId = result.ResultId,
+                        status = result.Status
+                    });
+                }
+
+                if (result.SnapshotVersion != 1)
+                {
+                    return Conflict(new
+                    {
+                        message = "Phiên làm bài này chưa có dữ liệu snapshot hợp lệ.",
+                        code = "SNAPSHOT_NOT_READY",
+                        resultId = result.ResultId,
+                        snapshotVersion = result.SnapshotVersion
+                    });
+                }
+
+                var exam = await _context.Exams
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(e => e.ExamId == result.ExamId);
+
+                return await LoadExistingSnapshotSessionAsync(
+                    result, exam, resumed: true, "Khôi phục phiên làm bài thành công.");
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = "Lỗi hệ thống.", error = ex.Message });
+            }
+        }
+
+        [HttpPut("{resultId}/answers")]
+        public async Task<IActionResult> SaveAnswers(int resultId, [FromBody] SaveAnswersRequest? request)
+        {
+            try
+            {
+                if (!TryGetCurrentUserId(out int userId))
+                    return Unauthorized(new { message = "Thông tin xác thực không hợp lệ." });
+
+                if (resultId <= 0)
+                    return BadRequest(new { message = "ResultId không hợp lệ." });
+
+                if (request == null || request.Answers == null || request.Answers.Count == 0)
+                    return BadRequest(new { message = "Danh sách câu trả lời không được để trống." });
+
+                var result = await _context.ExamResults
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(r => r.ResultId == resultId && r.UserId == userId);
+
+                if (result == null)
+                    return NotFound(new { message = "Không tìm thấy phiên làm bài." });
+
+                if (result.Status != "In_Progress")
+                {
+                    return Conflict(new
+                    {
+                        message = "Phiên làm bài đã kết thúc, không thể lưu đáp án.",
+                        code = result.Status == "Expired" ? "EXAM_EXPIRED" : "EXAM_ALREADY_SUBMITTED",
+                        resultId = result.ResultId,
+                        status = result.Status
+                    });
+                }
+
+                if (result.SnapshotVersion != 1)
+                {
+                    return Conflict(new
+                    {
+                        message = "Phiên làm bài này chưa có dữ liệu snapshot hợp lệ.",
+                        code = "SNAPSHOT_NOT_READY",
+                        resultId = result.ResultId,
+                        snapshotVersion = result.SnapshotVersion
+                    });
+                }
+
+                Exam? exam = null;
+                if (!result.TimeLimitMinutes.HasValue)
+                {
+                    exam = await _context.Exams
+                        .AsNoTracking()
+                        .FirstOrDefaultAsync(e => e.ExamId == result.ExamId);
+                }
+
+                var serverTime = DateTime.Now;
+                var remainingSeconds = CalculateRemainingSeconds(result, exam, serverTime);
+                if (remainingSeconds <= 0)
+                {
+                    return Conflict(new
+                    {
+                        message = "Đã hết thời gian làm bài.",
+                        code = "EXAM_TIME_EXPIRED",
+                        resultId = result.ResultId,
+                        serverTime,
+                        remainingSeconds = 0
+                    });
+                }
+
+                var snapshotQuestions = await _context.ExamSnapshotQuestions
+                    .AsNoTracking()
+                    .Where(s => s.ResultId == resultId)
+                    .Select(s => new
+                    {
+                        s.QuestionId,
+                        s.OptionC,
+                        s.OptionD
+                    })
+                    .ToListAsync();
+
+                if (snapshotQuestions.Count == 0 || (result.TotalQuestions.HasValue && snapshotQuestions.Count != result.TotalQuestions.Value))
+                {
+                    return StatusCode(500, new
+                    {
+                        message = "Dữ liệu snapshot của phiên thi không đầy đủ.",
+                        code = "SNAPSHOT_INCOMPLETE",
+                        resultId = result.ResultId
+                    });
+                }
+
+                int maxAllowed = result.TotalQuestions ?? snapshotQuestions.Count;
+                if (request.Answers.Count > maxAllowed)
+                {
+                    return BadRequest(new
+                    {
+                        message = $"Số lượng câu trả lời ({request.Answers.Count}) vượt quá tổng số câu hỏi của đề thi ({maxAllowed})."
+                    });
+                }
+
+                var snapshotMap = snapshotQuestions.ToDictionary(s => s.QuestionId);
+                var seenQuestionIds = new HashSet<int>(request.Answers.Count);
+                var normalizedItems = new List<(int QuestionId, string? SelectedOption)>(request.Answers.Count);
+
+                foreach (var item in request.Answers)
+                {
+                    if (item == null || item.QuestionId <= 0)
+                        return BadRequest(new { message = "QuestionId không hợp lệ." });
+
+                    if (!seenQuestionIds.Add(item.QuestionId))
+                    {
+                        return BadRequest(new
+                        {
+                            message = $"QuestionId {item.QuestionId} bị trùng lặp trong cùng request."
+                        });
+                    }
+
+                    if (!snapshotMap.TryGetValue(item.QuestionId, out var snapshotQuestion))
+                    {
+                        return BadRequest(new
+                        {
+                            message = $"Câu hỏi {item.QuestionId} không thuộc snapshot của phiên làm bài này.",
+                            code = "QUESTION_NOT_IN_SNAPSHOT",
+                            questionId = item.QuestionId
+                        });
+                    }
+
+                    string? normalizedOption = string.IsNullOrWhiteSpace(item.SelectedOption)
+                        ? null
+                        : item.SelectedOption.Trim().ToUpperInvariant();
+
+                    if (normalizedOption != null)
+                    {
+                        if (normalizedOption is not ("A" or "B" or "C" or "D"))
+                        {
+                            return BadRequest(new
+                            {
+                                message = $"Đáp án '{item.SelectedOption}' cho câu {item.QuestionId} không hợp lệ.",
+                                code = "INVALID_SELECTED_OPTION"
+                            });
+                        }
+
+                        if (normalizedOption == "C" && string.IsNullOrWhiteSpace(snapshotQuestion.OptionC))
+                        {
+                            return BadRequest(new
+                            {
+                                message = $"Câu {item.QuestionId} không có lựa chọn C trong snapshot.",
+                                code = "INVALID_SELECTED_OPTION"
+                            });
+                        }
+
+                        if (normalizedOption == "D" && string.IsNullOrWhiteSpace(snapshotQuestion.OptionD))
+                        {
+                            return BadRequest(new
+                            {
+                                message = $"Câu {item.QuestionId} không có lựa chọn D trong snapshot.",
+                                code = "INVALID_SELECTED_OPTION"
+                            });
+                        }
+                    }
+
+                    normalizedItems.Add((item.QuestionId, normalizedOption));
+                }
+
+                var questionIds = normalizedItems.Select(i => i.QuestionId).ToList();
+                string? concurrentTerminalStatus = null;
+                int totalAnswered = 0;
+                ExamResult? lockedResult = null;
+
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    await using var transaction = await _context.Database.BeginTransactionAsync();
+                    try
+                    {
+                        lockedResult = await LockExamResultForUpdateAsync(resultId, userId, trackEntity: false);
+                        if (lockedResult == null)
+                        {
+                            await transaction.RollbackAsync();
+                            return NotFound(new { message = "Không tìm thấy phiên làm bài." });
+                        }
+
+                        if (lockedResult.Status != "In_Progress")
+                        {
+                            await transaction.RollbackAsync();
+                            concurrentTerminalStatus = lockedResult.Status;
+                            break;
+                        }
+
+                        if (lockedResult.SnapshotVersion != 1)
+                        {
+                            await transaction.RollbackAsync();
+                            return Conflict(new
+                            {
+                                message = "Phiên làm bài này chưa có dữ liệu snapshot hợp lệ.",
+                                code = "SNAPSHOT_NOT_READY",
+                                resultId = lockedResult.ResultId,
+                                snapshotVersion = lockedResult.SnapshotVersion
+                            });
+                        }
+
+                        var savedAt = DateTime.Now;
+                        var existingMap = await _context.UserAnswers
+                            .Where(ua => ua.ResultId == resultId && questionIds.Contains(ua.QuestionId))
+                            .ToDictionaryAsync(ua => ua.QuestionId);
+
+                        foreach (var (questionId, selectedOption) in normalizedItems)
+                        {
+                            if (existingMap.TryGetValue(questionId, out var existingAnswer))
+                            {
+                                existingAnswer.SelectedOption = selectedOption;
+                                existingAnswer.IsCorrect = false;
+                                existingAnswer.AnsweredAt = savedAt;
+                            }
+                            else if (selectedOption != null)
+                            {
+                                _context.UserAnswers.Add(new UserAnswer
+                                {
+                                    ResultId = resultId,
+                                    QuestionId = questionId,
+                                    SelectedOption = selectedOption,
+                                    IsCorrect = false,
+                                    AnsweredAt = savedAt
+                                });
+                            }
+                        }
+
+                        await _context.SaveChangesAsync();
+
+                        totalAnswered = await _context.UserAnswers
+                            .AsNoTracking()
+                            .CountAsync(ua => ua.ResultId == resultId && ua.SelectedOption != null);
+
+                        await transaction.CommitAsync();
+                        break;
+                    }
+                    catch (DbUpdateException dbEx) when (attempt == 0 && IsUniqueConstraintViolation(dbEx))
+                    {
+                        await transaction.RollbackAsync();
+                        DetachFailedAttemptEntries();
+                    }
+                    catch
+                    {
+                        await transaction.RollbackAsync();
+                        throw;
+                    }
+                }
+
+                if (concurrentTerminalStatus != null)
+                {
+                    return Conflict(new
+                    {
+                        message = "Phiên làm bài đã kết thúc, không thể lưu đáp án.",
+                        code = concurrentTerminalStatus == "Expired" ? "EXAM_EXPIRED" : "EXAM_ALREADY_SUBMITTED",
+                        resultId = lockedResult?.ResultId ?? result.ResultId,
+                        status = concurrentTerminalStatus
+                    });
+                }
+
+                var responseTime = DateTime.Now;
+                var remainingAfterSave = CalculateRemainingSeconds(lockedResult ?? result, exam, responseTime);
+
+                return Ok(new SaveAnswersResponse
+                {
+                    Message = "Đã lưu câu trả lời.",
+                    ResultId = resultId,
+                    SavedCount = normalizedItems.Count,
+                    TotalAnswered = totalAnswered,
+                    ServerTime = responseTime,
+                    RemainingSeconds = remainingAfterSave
                 });
             }
             catch (Exception ex)
@@ -67,77 +1097,212 @@ namespace QuizApi.Controllers
         }
 
         [HttpPost("{resultId}/submit")]
-        public async Task<IActionResult> SubmitExam(int resultId, [FromBody] SubmitExamRequest request)
+        public async Task<IActionResult> SubmitExam(int resultId, [FromBody] SubmitExamRequest? request)
         {
             try
             {
-                var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-                if (userIdClaim == null) return Unauthorized();
-                int userId = int.Parse(userIdClaim);
+                if (!TryGetCurrentUserId(out int userId))
+                    return Unauthorized();
 
-                var result = await _context.ExamResults.FirstOrDefaultAsync(
-                    r => r.ResultId == resultId && r.UserId == userId && r.Status == "In_Progress");
-                if (result == null)
-                    return NotFound(new { message = "Không tìm thấy bài thi đang làm." });
+                var submitNow = DateTime.Now;
+                var finalUserAnswers = new List<UserAnswer>();
+                ExamResult? result;
 
-                // 1. Lấy danh sách ID các câu hỏi thực sự thuộc về đề thi này
-                var examQuestions = await _context.ExamQuestions
-                    .Where(eq => eq.ExamId == result.ExamId)
-                    .Select(eq => eq.QuestionId)
-                    .ToListAsync();
-
-                double totalScore = 0;
-                var userAnswers = new List<UserAnswer>();
-
-                // 2. Chỉ xử lý các câu trả lời nằm trong danh sách câu hỏi của đề
-                foreach (var questionId in examQuestions)
+                await using var transaction = await _context.Database.BeginTransactionAsync();
+                try
                 {
-                    var answer = request.Answers.FirstOrDefault(a => a.QuestionId == questionId);
-                    var question = await _context.QuestionBank.FindAsync(questionId);
-                    
-                    if (question == null) continue;
-
-                    bool isCorrect = false;
-                    string? selectedOption = null;
-
-                    if (answer != null)
+                    result = await LockExamResultForUpdateAsync(resultId, userId, trackEntity: true);
+                    if (result == null || result.Status != "In_Progress")
                     {
-                        selectedOption = answer.SelectedOption;
-                        isCorrect = question.CorrectOption?.ToUpper() == selectedOption?.ToUpper();
-                        if (isCorrect) totalScore += question.ScorePerQuestion;
+                        await transaction.RollbackAsync();
+                        return NotFound(new { message = "Không tìm thấy bài thi đang làm." });
                     }
 
-                    userAnswers.Add(new UserAnswer
+                    if (result.SnapshotVersion == 0)
                     {
-                        ResultId = resultId,
-                        QuestionId = questionId,
-                        SelectedOption = selectedOption,
-                        IsCorrect = isCorrect,
-                        AnsweredAt = DateTime.Now
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            message = "Phiên làm bài chưa có snapshot hợp lệ, không thể nộp bài.",
+                            code = "SNAPSHOT_NOT_READY",
+                            resultId = result.ResultId,
+                            snapshotVersion = result.SnapshotVersion
+                        });
+                    }
+
+                    if (result.SnapshotVersion != 1)
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            message = "Phiên bản snapshot của phiên làm bài không được hỗ trợ.",
+                            code = "SNAPSHOT_VERSION_UNSUPPORTED",
+                            resultId = result.ResultId,
+                            snapshotVersion = result.SnapshotVersion
+                        });
+                    }
+
+                    var snapshotQuestions = await _context.ExamSnapshotQuestions
+                        .AsNoTracking()
+                        .Where(s => s.ResultId == resultId)
+                        .OrderBy(s => s.QuestionOrder)
+                        .ToListAsync();
+
+                    if (!ValidateSubmitSnapshotIntegrity(result, snapshotQuestions, out var snapshotInvalidReason))
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            message = "Dữ liệu snapshot của phiên thi không hợp lệ hoặc không đầy đủ.",
+                            code = "SNAPSHOT_INVALID",
+                            resultId = result.ResultId,
+                            snapshotVersion = result.SnapshotVersion,
+                            reason = snapshotInvalidReason
+                        });
+                    }
+
+                    if (!TryEvaluateSubmitTime(result, submitNow, out var timeEvaluation))
+                    {
+                        await transaction.RollbackAsync();
+                        return StatusCode(500, new
+                        {
+                            message = "Dữ liệu thời gian của phiên thi không hợp lệ.",
+                            code = "SESSION_TIME_INVALID",
+                            resultId = result.ResultId
+                        });
+                    }
+
+                    var submitTime = timeEvaluation.SubmitTime;
+                    var endTime = timeEvaluation.EndTime;
+                    var graceEndTime = timeEvaluation.GraceEndTime;
+                    var submitClassification = timeEvaluation.Classification;
+
+                    // Quá Grace Period: bỏ qua toàn bộ payload mới, chỉ dùng dữ liệu Autosave trong DB
+                    Dictionary<int, string?> submittedAnswersMap;
+                    if (submitClassification == SubmitWindowClassification.Expired)
+                    {
+                        submittedAnswersMap = new Dictionary<int, string?>();
+                    }
+                    else
+                    {
+                        if (!TryValidateAndNormalizeSubmitPayload(
+                            request,
+                            snapshotQuestions,
+                            out submittedAnswersMap,
+                            out var payloadErrorResult))
+                        {
+                            await transaction.RollbackAsync();
+                            return payloadErrorResult!;
+                        }
+                    }
+
+                    var existingAnswers = await _context.UserAnswers
+                        .Where(ua => ua.ResultId == resultId)
+                        .ToDictionaryAsync(ua => ua.QuestionId);
+
+                    // Hợp nhất Snapshot + Autosave + Payload theo Phương án A (không tạo UserAnswer cho câu chưa từng trả lời)
+                    foreach (var snapshot in snapshotQuestions)
+                    {
+                        existingAnswers.TryGetValue(snapshot.QuestionId, out var existingUa);
+
+                        string? payloadOption = null;
+                        bool hasSubmittedOverride = submitClassification != SubmitWindowClassification.Expired
+                            && submittedAnswersMap.TryGetValue(snapshot.QuestionId, out payloadOption);
+
+                        string? selectedOption;
+                        if (hasSubmittedOverride)
+                        {
+                            selectedOption = payloadOption;
+                        }
+                        else if (existingUa != null)
+                        {
+                            selectedOption = string.IsNullOrWhiteSpace(existingUa.SelectedOption)
+                                ? null
+                                : existingUa.SelectedOption.Trim().ToUpperInvariant();
+                        }
+                        else
+                        {
+                            selectedOption = null;
+                        }
+
+                        bool isCorrect = !string.IsNullOrEmpty(selectedOption)
+                            && string.Equals(snapshot.CorrectOption.Trim(), selectedOption, StringComparison.OrdinalIgnoreCase);
+
+                        if (existingUa != null)
+                        {
+                            if (hasSubmittedOverride && !string.Equals(
+                                string.IsNullOrWhiteSpace(existingUa.SelectedOption) ? null : existingUa.SelectedOption.Trim().ToUpperInvariant(),
+                                selectedOption,
+                                StringComparison.Ordinal))
+                            {
+                                existingUa.SelectedOption = selectedOption;
+                                existingUa.AnsweredAt = submitTime;
+                            }
+
+                            existingUa.IsCorrect = isCorrect;
+                            finalUserAnswers.Add(existingUa);
+                        }
+                        else if (selectedOption != null)
+                        {
+                            var newUa = new UserAnswer
+                            {
+                                ResultId = resultId,
+                                QuestionId = snapshot.QuestionId,
+                                SelectedOption = selectedOption,
+                                IsCorrect = isCorrect,
+                                AnsweredAt = submitTime
+                            };
+                            _context.UserAnswers.Add(newUa);
+                            finalUserAnswers.Add(newUa);
+                        }
+                    }
+
+                    var scoringSummary = CalculateScale10Scoring(snapshotQuestions.Count, finalUserAnswers);
+                    var finalStatus = submitClassification == SubmitWindowClassification.Expired
+                        ? "Expired"
+                        : "Submitted";
+
+                    result.TotalQuestions = scoringSummary.TotalQuestions;
+                    result.CorrectAnswers = scoringSummary.CorrectAnswers;
+                    result.Score = (double)scoringSummary.Score;
+                    result.Percentage = scoringSummary.Percentage;
+                    result.ScoringVersion = scoringSummary.ScoringVersion;
+                    result.SubmitTime = submitTime;
+                    result.Status = finalStatus;
+
+                    await _context.SaveChangesAsync();
+                    await transaction.CommitAsync();
+
+                    int totalMinutesTaken = result.StartTime.HasValue
+                        ? (int)Math.Max(0, Math.Floor((submitTime - result.StartTime.Value).TotalMinutes))
+                        : 0;
+
+                    return Ok(new
+                    {
+                        message = finalStatus == "Expired"
+                            ? "Hết thời gian nộp bài, hệ thống đã ghi nhận kết quả từ đáp án đã lưu."
+                            : "Nộp bài thành công!",
+                        resultId = result.ResultId,
+                        status = finalStatus,
+                        scoringVersion = scoringSummary.ScoringVersion,
+                        score = scoringSummary.Score,
+                        maxScore = scoringSummary.MaxScore,
+                        percentage = scoringSummary.Percentage,
+                        passed = scoringSummary.Passed,
+                        totalQuestions = scoringSummary.TotalQuestions,
+                        correctAnswers = scoringSummary.CorrectAnswers,
+                        correctCount = scoringSummary.CorrectAnswers,
+                        wrongCount = scoringSummary.WrongCount,
+                        blankCount = scoringSummary.BlankCount,
+                        totalAnswered = scoringSummary.TotalAnswered,
+                        timeTaken = $"{totalMinutesTaken} phút"
                     });
                 }
-
-                _context.UserAnswers.AddRange(userAnswers);
-
-                result.Score = Math.Round(totalScore, 2);
-                result.SubmitTime = DateTime.Now;
-                result.Status = "Submitted";
-
-                await _context.SaveChangesAsync();
-
-                var exam = await _context.Exams.FindAsync(result.ExamId);
-
-                return Ok(new
+                catch
                 {
-                    message = "Nộp bài thành công!",
-                    resultId = result.ResultId,
-                    score = result.Score,
-                    maxScore = exam?.TotalScore,
-                    totalAnswered = userAnswers.Count,
-                    correctCount = userAnswers.Count(a => a.IsCorrect == true),
-                    wrongCount = userAnswers.Count(a => a.IsCorrect == false),
-                    timeTaken = $"{(result.SubmitTime - result.StartTime)?.Minutes} phút"
-                });
+                    await transaction.RollbackAsync();
+                    throw;
+                }
             }
             catch (Exception ex)
             {
@@ -150,35 +1315,155 @@ namespace QuizApi.Controllers
         {
             try
             {
-                var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-                if (userIdClaim == null) return Unauthorized();
-                int userId = int.Parse(userIdClaim);
+                if (!TryGetCurrentUserId(out int userId))
+                    return Unauthorized(new { message = "Thông tin xác thực không hợp lệ." });
 
-                var result = await _context.ExamResults.FirstOrDefaultAsync(
-                    r => r.ResultId == resultId && r.UserId == userId);
+                if (resultId <= 0)
+                    return BadRequest(new { message = "ResultId không hợp lệ." });
+
+                var result = await _context.ExamResults
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(r => r.ResultId == resultId && r.UserId == userId);
+
                 if (result == null)
                     return NotFound(new { message = "Không tìm thấy kết quả bài thi." });
 
-                var exam = await _context.Exams.FindAsync(result.ExamId);
+                if (result.Status == "In_Progress")
+                {
+                    return Conflict(new
+                    {
+                        message = "Bài thi đang trong quá trình làm, chưa thể xem kết quả.",
+                        code = "EXAM_IN_PROGRESS",
+                        resultId = result.ResultId,
+                        status = result.Status
+                    });
+                }
 
+                if (result.Status != "Submitted" && result.Status != "Expired")
+                {
+                    return Conflict(new
+                    {
+                        message = "Trạng thái bài thi không hợp lệ để xem kết quả.",
+                        code = "EXAM_RESULT_UNAVAILABLE",
+                        resultId = result.ResultId,
+                        status = result.Status
+                    });
+                }
 
-                var answers = await (from ua in _context.UserAnswers
-                                     join q in _context.QuestionBank on ua.QuestionId equals q.QuestionId
-                                     where ua.ResultId == resultId
-                                     orderby ua.AnswerId
-                                     select new
-                                     {
-                                         ua.QuestionId,
-                                         q.Content,
-                                         q.OptionA,
-                                         q.OptionB,
-                                         q.OptionC,
-                                         q.OptionD,
-                                         ua.SelectedOption,
-                                         CorrectOption = q.CorrectOption,
-                                         ua.IsCorrect,
-                                         q.ScorePerQuestion
-                                     }).ToListAsync();
+                var exam = await _context.Exams
+                    .AsNoTracking()
+                    .Where(e => e.ExamId == result.ExamId)
+                    .Select(e => new { e.Title, e.TotalScore })
+                    .FirstOrDefaultAsync();
+
+                var metrics = ResolveResultMetrics(
+                    result.Status,
+                    result.ScoringVersion,
+                    result.Score,
+                    result.Percentage,
+                    exam?.TotalScore);
+
+                if (result.SnapshotVersion >= 1)
+                {
+                    var snapshotQuestions = await _context.ExamSnapshotQuestions
+                        .AsNoTracking()
+                        .Where(s => s.ResultId == resultId)
+                        .OrderBy(s => s.QuestionOrder)
+                        .ToListAsync();
+
+                    var userAnswerMap = await _context.UserAnswers
+                        .AsNoTracking()
+                        .Where(ua => ua.ResultId == resultId)
+                        .ToDictionaryAsync(ua => ua.QuestionId);
+
+                    var snapshotAnswers = snapshotQuestions.Select(sq =>
+                    {
+                        userAnswerMap.TryGetValue(sq.QuestionId, out var ua);
+
+                        string? selectedOption = ua == null || string.IsNullOrWhiteSpace(ua.SelectedOption)
+                            ? null
+                            : ua.SelectedOption.Trim().ToUpperInvariant();
+
+                        bool isCorrect = ua != null && !string.IsNullOrEmpty(selectedOption) && ua.IsCorrect;
+
+                        return new
+                        {
+                            questionId = sq.QuestionId,
+                            questionOrder = sq.QuestionOrder,
+                            content = sq.QuestionContent,
+                            optionA = sq.OptionA,
+                            optionB = sq.OptionB,
+                            optionC = sq.OptionC,
+                            optionD = sq.OptionD,
+                            selectedOption,
+                            correctOption = sq.CorrectOption.Trim(),
+                            isCorrect,
+                            explanation = sq.Explanation,
+                            imageUrl = sq.ImageUrl
+                        };
+                    }).ToList();
+
+                    int snapshotTotalQuestions = snapshotQuestions.Count;
+                    int correctCount = snapshotAnswers.Count(a => a.isCorrect);
+                    int totalAnswered = snapshotAnswers.Count(a => a.selectedOption != null);
+                    int wrongCount = totalAnswered - correctCount;
+                    int blankCount = snapshotTotalQuestions - totalAnswered;
+
+                    return Ok(new
+                    {
+                        ResultInfo = new
+                        {
+                            result.ResultId,
+                            ExamTitle = exam?.Title,
+                            result.Score,
+                            MaxScore = metrics.MaxScore,
+                            Percentage = metrics.Percentage,
+                            Passed = metrics.Passed,
+                            result.ScoringVersion,
+                            result.SnapshotVersion,
+                            TotalQuestions = result.TotalQuestions ?? snapshotTotalQuestions,
+                            CorrectAnswers = result.CorrectAnswers ?? correctCount,
+                            result.StartTime,
+                            result.SubmitTime,
+                            result.Status
+                        },
+                        Summary = new
+                        {
+                            TotalQuestions = snapshotTotalQuestions,
+                            Correct = correctCount,
+                            Wrong = wrongCount,
+                            Blank = blankCount,
+                            TotalAnswered = totalAnswered
+                        },
+                        Answers = snapshotAnswers
+                    });
+                }
+
+                // Legacy SnapshotVersion == 0: giữ nguyên đường đọc từ QuestionBank/UserAnswers, không tự diễn giải lại điểm lịch sử
+                var legacyAnswers = await (from ua in _context.UserAnswers.AsNoTracking()
+                                           join q in _context.QuestionBank.AsNoTracking() on ua.QuestionId equals q.QuestionId
+                                           where ua.ResultId == resultId
+                                           orderby ua.AnswerId
+                                           select new
+                                           {
+                                               ua.QuestionId,
+                                               q.Content,
+                                               q.OptionA,
+                                               q.OptionB,
+                                               q.OptionC,
+                                               q.OptionD,
+                                               ua.SelectedOption,
+                                               CorrectOption = q.CorrectOption,
+                                               ua.IsCorrect,
+                                               q.ScorePerQuestion,
+                                               q.Explanation,
+                                               q.ImageUrl
+                                           }).ToListAsync();
+
+                int legacyCorrect = legacyAnswers.Count(a => a.IsCorrect == true);
+                int legacyWrong = legacyAnswers.Count(a => a.IsCorrect == false);
+                int legacyTotalAnswered = legacyAnswers.Count(a => !string.IsNullOrWhiteSpace(a.SelectedOption));
+                int legacyTotalQuestions = result.TotalQuestions ?? legacyAnswers.Count;
 
                 return Ok(new
                 {
@@ -187,18 +1472,26 @@ namespace QuizApi.Controllers
                         result.ResultId,
                         ExamTitle = exam?.Title,
                         result.Score,
-                        MaxScore = exam?.TotalScore,
+                        MaxScore = metrics.MaxScore,
+                        Percentage = metrics.Percentage,
+                        Passed = metrics.Passed,
+                        result.ScoringVersion,
+                        result.SnapshotVersion,
+                        TotalQuestions = legacyTotalQuestions,
+                        CorrectAnswers = result.CorrectAnswers ?? legacyCorrect,
                         result.StartTime,
                         result.SubmitTime,
                         result.Status
                     },
                     Summary = new
                     {
-                        TotalQuestions = answers.Count,
-                        Correct = answers.Count(a => a.IsCorrect == true),
-                        Wrong = answers.Count(a => a.IsCorrect == false)
+                        TotalQuestions = legacyAnswers.Count,
+                        Correct = legacyCorrect,
+                        Wrong = legacyWrong,
+                        Blank = Math.Max(0, legacyTotalQuestions - legacyTotalAnswered),
+                        TotalAnswered = legacyTotalAnswered
                     },
-                    Answers = answers
+                    Answers = legacyAnswers
                 });
             }
             catch (Exception ex)
@@ -207,32 +1500,71 @@ namespace QuizApi.Controllers
             }
         }
 
-    
         [HttpGet("my-history")]
         public async Task<IActionResult> GetMyHistory()
         {
-            var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-            if (userIdClaim == null) return Unauthorized();
-            int userId = int.Parse(userIdClaim);
+            try
+            {
+                if (!TryGetCurrentUserId(out int userId))
+                    return Unauthorized(new { message = "Thông tin xác thực không hợp lệ." });
 
-            var history = await (from r in _context.ExamResults
-                                 join e in _context.Exams on r.ExamId equals e.ExamId
-                                 where r.UserId == userId
-                                 orderby r.StartTime descending
-                                 select new
-                                 {
-                                     r.ResultId,
-                                     e.ExamId,
-                                     e.Title,
-                                     e.Category,
-                                     r.Score,
-                                     MaxScore = e.TotalScore,
-                                     r.StartTime,
-                                     r.SubmitTime,
-                                     r.Status
-                                 }).ToListAsync();
+                var rawHistory = await (from r in _context.ExamResults.AsNoTracking()
+                                        join e in _context.Exams.AsNoTracking() on r.ExamId equals e.ExamId
+                                        where r.UserId == userId
+                                        orderby r.StartTime descending
+                                        select new
+                                        {
+                                            r.ResultId,
+                                            e.ExamId,
+                                            e.Title,
+                                            e.Category,
+                                            r.Score,
+                                            ExamTotalScore = e.TotalScore,
+                                            r.StartTime,
+                                            r.SubmitTime,
+                                            r.Status,
+                                            r.Percentage,
+                                            r.CorrectAnswers,
+                                            r.TotalQuestions,
+                                            r.ScoringVersion,
+                                            r.SnapshotVersion
+                                        }).ToListAsync();
 
-            return Ok(history);
+                var history = rawHistory.Select(item =>
+                {
+                    var metrics = ResolveResultMetrics(
+                        item.Status,
+                        item.ScoringVersion,
+                        item.Score,
+                        item.Percentage,
+                        item.ExamTotalScore);
+
+                    return new
+                    {
+                        item.ResultId,
+                        item.ExamId,
+                        item.Title,
+                        item.Category,
+                        item.Score,
+                        MaxScore = metrics.MaxScore,
+                        item.StartTime,
+                        item.SubmitTime,
+                        item.Status,
+                        Percentage = metrics.Percentage,
+                        Passed = metrics.Passed,
+                        item.CorrectAnswers,
+                        item.TotalQuestions,
+                        item.ScoringVersion,
+                        item.SnapshotVersion
+                    };
+                }).ToList();
+
+                return Ok(history);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = "Lỗi hệ thống.", error = ex.Message });
+            }
         }
     }
 
@@ -251,5 +1583,69 @@ namespace QuizApi.Controllers
     {
         public int QuestionId { get; set; }
         public string? SelectedOption { get; set; }
+    }
+
+    public class ExamSessionResponse
+    {
+        public string Message { get; set; } = string.Empty;
+        public bool Resumed { get; set; }
+        public int ResultId { get; set; }
+        public int ExamId { get; set; }
+        public int SnapshotVersion { get; set; }
+        public ExamSessionInfoDto ExamInfo { get; set; } = new();
+        public DateTime StartTime { get; set; }
+        public DateTime ServerTime { get; set; }
+        public int RemainingSeconds { get; set; }
+        public int TotalQuestions { get; set; }
+        public List<ExamSessionQuestionDto> Questions { get; set; } = new();
+        public List<SavedAnswerDto> SavedAnswers { get; set; } = new();
+    }
+
+    public class ExamSessionInfoDto
+    {
+        public int ExamId { get; set; }
+        public string? Title { get; set; }
+        public string? Description { get; set; }
+        public string? Category { get; set; }
+        public int TimeLimit { get; set; }
+    }
+
+    public class ExamSessionQuestionDto
+    {
+        public int QuestionId { get; set; }
+        public string QuestionContent { get; set; } = string.Empty;
+        public string OptionA { get; set; } = string.Empty;
+        public string OptionB { get; set; } = string.Empty;
+        public string? OptionC { get; set; }
+        public string? OptionD { get; set; }
+        public int QuestionOrder { get; set; }
+        public string? ImageUrl { get; set; }
+    }
+
+    public class SavedAnswerDto
+    {
+        public int QuestionId { get; set; }
+        public string? SelectedOption { get; set; }
+    }
+
+    public class SaveAnswersRequest
+    {
+        public List<SaveAnswerItemDto> Answers { get; set; } = new();
+    }
+
+    public class SaveAnswerItemDto
+    {
+        public int QuestionId { get; set; }
+        public string? SelectedOption { get; set; }
+    }
+
+    public class SaveAnswersResponse
+    {
+        public string Message { get; set; } = string.Empty;
+        public int ResultId { get; set; }
+        public int SavedCount { get; set; }
+        public int TotalAnswered { get; set; }
+        public DateTime ServerTime { get; set; }
+        public int RemainingSeconds { get; set; }
     }
 }

@@ -127,30 +127,57 @@ namespace QuizApi.Controllers
         [HttpGet("{id}/history")]
         public async Task<ActionResult<IEnumerable<object>>> GetUserHistory(int id)
         {
-            var history = await _context.ExamResults
-                .Where(r => r.UserId == id && r.Status == "Submitted")
-                .Join(_context.Exams, 
-                    r => r.ExamId, 
-                    e => e.ExamId, 
-                    (r, e) => new {
+            var rawHistory = await _context.ExamResults
+                .AsNoTracking()
+                .Where(r => r.UserId == id && (r.Status == "Submitted" || r.Status == "Expired"))
+                .Join(_context.Exams.AsNoTracking(),
+                    r => r.ExamId,
+                    e => e.ExamId,
+                    (r, e) => new
+                    {
                         r.ResultId,
                         e.Title,
                         r.Score,
-                        e.TotalScore,
+                        ExamTotalScore = e.TotalScore,
                         r.StartTime,
                         r.SubmitTime,
-                        Duration = r.SubmitTime != null ? (r.SubmitTime - r.StartTime) : null
+                        r.Status,
+                        r.Percentage,
+                        r.ScoringVersion,
+                        r.SnapshotVersion,
+                        r.CorrectAnswers,
+                        r.TotalQuestions,
+                        Duration = r.SubmitTime != null && r.StartTime != null ? (r.SubmitTime - r.StartTime) : null
                     })
                 .OrderByDescending(r => r.SubmitTime)
                 .ToListAsync();
 
-            return Ok(history.Select(h => new {
-                h.ResultId,
-                h.Title,
-                h.Score,
-                h.TotalScore,
-                Duration = h.Duration.HasValue ? $"{(int)h.Duration.Value.TotalMinutes} phút {h.Duration.Value.Seconds} giây" : "N/A",
-                SubmitTime = h.SubmitTime?.ToString("dd/MM/yyyy HH:mm")
+            return Ok(rawHistory.Select(h =>
+            {
+                var metrics = ScoringVersionHelper.ResolveResultMetrics(
+                    h.Status,
+                    h.ScoringVersion,
+                    h.Score,
+                    h.Percentage,
+                    h.ExamTotalScore,
+                    legacyNullPassedWhenMissing: true);
+
+                return new
+                {
+                    h.ResultId,
+                    h.Title,
+                    h.Score,
+                    TotalScore = metrics.MaxScore,
+                    Duration = h.Duration.HasValue ? $"{(int)System.Math.Max(0, h.Duration.Value.TotalMinutes)} phút {h.Duration.Value.Seconds} giây" : "N/A",
+                    SubmitTime = h.SubmitTime?.ToString("dd/MM/yyyy HH:mm"),
+                    h.Status,
+                    Percentage = metrics.Percentage,
+                    Passed = metrics.Passed,
+                    h.ScoringVersion,
+                    h.SnapshotVersion,
+                    h.CorrectAnswers,
+                    h.TotalQuestions
+                };
             }));
         }
 
