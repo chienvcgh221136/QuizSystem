@@ -544,48 +544,95 @@ public async Task<IActionResult> Tutor([FromBody] ChatRequest request)
     
     try 
     {
-        var recentExams = await (from er in _context.ExamResults
-                                 join u in _context.Users on er.UserId equals u.UserId
-                                 join ex in _context.Exams on er.ExamId equals ex.ExamId
-                                 where u.Username == currentUsername && er.Status == "Submitted"
-                                 orderby er.SubmitTime descending
-                                 select new { er.ResultId, Title = ex.Title, er.Score, ex.TotalScore, er.SubmitTime })
+        var recentExams = await (from er in _context.ExamResults.AsNoTracking()
+                                 join u in _context.Users.AsNoTracking() on er.UserId equals u.UserId
+                                 join ex in _context.Exams.AsNoTracking() on er.ExamId equals ex.ExamId
+                                 where u.Username == currentUsername && (er.Status == "Submitted" || er.Status == "Expired")
+                                 orderby er.SubmitTime descending, er.ResultId descending
+                                 select new
+                                 {
+                                     er.ResultId,
+                                     Title = ex.Title,
+                                     er.Score,
+                                     ExamTotalScore = ex.TotalScore,
+                                     er.SubmitTime,
+                                     er.Status,
+                                     er.Percentage,
+                                     er.ScoringVersion,
+                                     er.SnapshotVersion
+                                 })
                                  .Take(3)
                                  .ToListAsync();
 
         if (recentExams.Any())
         {
-            var historyLines = recentExams.Select(er => $"- Đề: {er.Title} | Điểm: {er.Score}/{er.TotalScore} | Nộp lúc: {er.SubmitTime}");
+            var historyLines = recentExams.Select(er =>
+            {
+                bool isScale10 = ScoringVersionHelper.IsScale10(er.ScoringVersion);
+                double? displayMaxScore = isScale10 ? (double)ScoringVersionHelper.Scale10MaxScore : er.ExamTotalScore;
+                string statusLabel = er.Status == "Expired" ? "Hết giờ" : "Đã nộp";
+                string pctInfo = er.Percentage.HasValue ? $" ({er.Percentage.Value:0.##}%)" : string.Empty;
+                return $"- Đề: {er.Title} | Điểm: {er.Score}/{displayMaxScore}{pctInfo} | Trạng thái: {statusLabel} | Nộp lúc: {er.SubmitTime}";
+            });
             examHistoryContext = string.Join("\n", historyLines);
-            var recentResultIds = recentExams.Select(e => e.ResultId).ToList();
 
-            // Lấy dữ liệu câu sai từ các lần thi gần nhất, kết hợp với thông tin giải thích nếu có
-            var wrongAnswersRaw = await (from ua in _context.UserAnswers
-                                      join q in _context.QuestionBank on ua.QuestionId equals q.QuestionId
-                                      join er in _context.ExamResults on ua.ResultId equals er.ResultId
-                                      join ex in _context.Exams on er.ExamId equals ex.ExamId
-                                      join eq in _context.ExamQuestions on new { er.ExamId, ua.QuestionId } equals new { eq.ExamId, eq.QuestionId }
-                                      where recentResultIds.Contains(ua.ResultId) 
-                                            && ua.SelectedOption != q.CorrectOption 
-                                      select new {
-                                          er.ResultId,
-                                          ExamTitle = ex.Title,
-                                          q.Content,
-                                          ua.SelectedOption,
-                                          q.CorrectOption,
-                                          OptionA = q.OptionA,
-                                          OptionB = q.OptionB,
-                                          OptionC = q.OptionC,
-                                          OptionD = q.OptionD,
-                                          q.Explanation,
-                                          OrderIndex = eq.OrderIndex
-                                      }).ToListAsync();
+            var unreadySnapshotExam = recentExams.FirstOrDefault(e => e.SnapshotVersion == 0);
+            if (unreadySnapshotExam != null)
+            {
+                return Conflict(new
+                {
+                    message = "Phiên làm bài này chưa có dữ liệu snapshot hợp lệ.",
+                    code = "SNAPSHOT_NOT_READY",
+                    resultId = unreadySnapshotExam.ResultId,
+                    snapshotVersion = unreadySnapshotExam.SnapshotVersion
+                });
+            }
 
-            if (wrongAnswersRaw.Any()) {
+            var snapshotResultIds = recentExams
+                .Where(e => e.SnapshotVersion >= 1)
+                .Select(e => e.ResultId)
+                .ToList();
+
+            var wrongAnswersList = new List<(int ResultId, string? ExamTitle, string Content, string? SelectedOption, string CorrectOption, string? OptionA, string? OptionB, string? OptionC, string? OptionD, string? Explanation, int? OrderIndex)>();
+
+            if (snapshotResultIds.Any())
+            {
+                var snapshotWrongs = await (from ua in _context.UserAnswers.AsNoTracking()
+                                            join sq in _context.ExamSnapshotQuestions.AsNoTracking()
+                                                on new { ua.ResultId, ua.QuestionId } equals new { sq.ResultId, sq.QuestionId }
+                                            join er in _context.ExamResults.AsNoTracking() on ua.ResultId equals er.ResultId
+                                            join ex in _context.Exams.AsNoTracking() on er.ExamId equals ex.ExamId
+                                            where snapshotResultIds.Contains(ua.ResultId)
+                                                  && ua.SelectedOption != null
+                                                  && ua.SelectedOption != ""
+                                                  && !ua.IsCorrect
+                                                  && ua.SelectedOption != sq.CorrectOption
+                                            select new
+                                            {
+                                                er.ResultId,
+                                                ExamTitle = ex.Title,
+                                                Content = sq.QuestionContent,
+                                                ua.SelectedOption,
+                                                sq.CorrectOption,
+                                                sq.OptionA,
+                                                sq.OptionB,
+                                                sq.OptionC,
+                                                sq.OptionD,
+                                                sq.Explanation,
+                                                OrderIndex = (int?)sq.QuestionOrder
+                                            }).ToListAsync();
+
+                foreach (var w in snapshotWrongs)
+                {
+                    wrongAnswersList.Add((w.ResultId, w.ExamTitle, w.Content, w.SelectedOption, w.CorrectOption, w.OptionA, w.OptionB, w.OptionC, w.OptionD, w.Explanation, w.OrderIndex));
+                }
+            }
+
+            if (wrongAnswersList.Any()) {
                 var formattedWrongs = new List<string>();
                 
                 // Nhóm theo ResultId để tách biệt các lần nộp bài khác nhau
-                var groupedWrongs = wrongAnswersRaw.GroupBy(w => new { w.ResultId, w.ExamTitle });
+                var groupedWrongs = wrongAnswersList.GroupBy(w => new { w.ResultId, ExamTitle = w.ExamTitle ?? string.Empty });
                 
                 // Chỉ lấy BÀI THI GẦN NHẤT để tránh AI bị ngợp và lặp câu hỏi
                 var latestGroup = groupedWrongs.OrderByDescending(g => g.Key.ResultId).First();
@@ -625,11 +672,11 @@ public async Task<IActionResult> Tutor([FromBody] ChatRequest request)
         Console.WriteLine($"[Lỗi RAG Dữ liệu thi]: {ex.Message}");
     }  
     
-    // 1. Xử lý ĐỀ ĐÃ LÀM: Gom nhóm để lấy được ResultId của lần thi gần nhất
-    var attemptedExams = await (from er in _context.ExamResults
-                                join u in _context.Users on er.UserId equals u.UserId
-                                join ex in _context.Exams on er.ExamId equals ex.ExamId
-                                where u.Username == currentUsername && er.Status == "Submitted"
+    // 1. Xử lý ĐỀ ĐÃ LÀM: Gom nhóm để lấy được ResultId của lần thi gần nhất (bao gồm Submitted và Expired)
+    var attemptedExams = await (from er in _context.ExamResults.AsNoTracking()
+                                join u in _context.Users.AsNoTracking() on er.UserId equals u.UserId
+                                join ex in _context.Exams.AsNoTracking() on er.ExamId equals ex.ExamId
+                                where u.Username == currentUsername && (er.Status == "Submitted" || er.Status == "Expired")
                                 group er by new { ex.ExamId, ex.Title, ex.Category } into g
                                 select new {
                                     ExamId = g.Key.ExamId,
@@ -643,6 +690,7 @@ public async Task<IActionResult> Tutor([FromBody] ChatRequest request)
 
     // 2. Xử lý ĐỀ CHƯA LÀM
     var unattemptedExams = await _context.Exams
+                                .AsNoTracking()
                                 .Where(e => e.Status == "Published" && !attemptedExamIds.Contains(e.ExamId))
                                 .ToListAsync();
 

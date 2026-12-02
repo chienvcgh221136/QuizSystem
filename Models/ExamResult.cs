@@ -12,6 +12,12 @@ namespace QuizApi.Models
         public DateTime? StartTime { get; set; }
         public DateTime? SubmitTime { get; set; }
         public double? Score { get; set; }
-        public string? Status { get; set; } // InProgress, Submitted, Expired
+        public string? Status { get; set; } // In_Progress, Submitted, Expired
+        public int SnapshotVersion { get; set; } = 0;
+        public string? ScoringVersion { get; set; }
+        public int? TotalQuestions { get; set; }
+        public int? CorrectAnswers { get; set; }
+        public decimal? Percentage { get; set; }
+        public int? TimeLimitMinutes { get; set; }
     }
 }
