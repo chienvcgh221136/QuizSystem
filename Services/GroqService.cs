@@ -3,13 +3,24 @@ using System.Collections.Generic;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Configuration;
 using QuizApi.Models;
 
 namespace QuizApi.Services
 {
-    public class GroqService
+    public interface IGroqChatClient
+    {
+        Task<string> ChatAsync(
+            string systemPrompt,
+            List<ChatMessage> history,
+            string userMessage,
+            int? maxTokens = null,
+            CancellationToken cancellationToken = default);
+    }
+
+    public class GroqService : IGroqChatClient
     {
         private readonly HttpClient _httpClient;
         private readonly string _apiKey;
@@ -45,28 +56,48 @@ namespace QuizApi.Services
             return await SendRequestAsync(requestBody);
         }
 
-        public async Task<string> ChatAsync(string systemPrompt, List<ChatMessage> history, string userMessage)
+        public Task<string> ChatAsync(string systemPrompt, List<ChatMessage> history, string userMessage)
+        {
+            return ChatAsync(systemPrompt, history, userMessage, maxTokens: null, cancellationToken: default);
+        }
+
+        public async Task<string> ChatAsync(
+            string systemPrompt,
+            List<ChatMessage> history,
+            string userMessage,
+            int? maxTokens = null,
+            CancellationToken cancellationToken = default)
         {
             var messagesList = new List<object>
             {
                 new { role = "system", content = systemPrompt }
             };
 
-            foreach (var msg in history)
+            if (history != null)
             {
-                messagesList.Add(new { role = "user", content = msg.UserMessage });
-                messagesList.Add(new { role = "assistant", content = msg.AiResponse });
+                foreach (var msg in history)
+                {
+                    messagesList.Add(new { role = "user", content = msg.UserMessage });
+                    messagesList.Add(new { role = "assistant", content = msg.AiResponse });
+                }
             }
 
             messagesList.Add(new { role = "user", content = userMessage });
 
-            var requestBody = new
-            {
-                model = _model,
-                messages = messagesList.ToArray()
-            };
+            object requestBody = maxTokens.HasValue
+                ? new
+                {
+                    model = _model,
+                    messages = messagesList.ToArray(),
+                    max_tokens = maxTokens.Value
+                }
+                : new
+                {
+                    model = _model,
+                    messages = messagesList.ToArray()
+                };
 
-            return await SendRequestAsync(requestBody);
+            return await SendRequestAsync(requestBody, cancellationToken);
         }
 
         /// <summary>
@@ -121,7 +152,7 @@ namespace QuizApi.Services
         /// <summary>
         /// Gửi HTTP request tới Groq API và trả về nội dung phản hồi.
         /// </summary>
-        private async Task<string> SendRequestAsync(object requestBody)
+        private async Task<string> SendRequestAsync(object requestBody, CancellationToken cancellationToken = default)
         {
             var jsonRequest = JsonSerializer.Serialize(requestBody);
             var content = new StringContent(jsonRequest, Encoding.UTF8, "application/json");
@@ -129,15 +160,15 @@ namespace QuizApi.Services
             _httpClient.DefaultRequestHeaders.Clear();
             _httpClient.DefaultRequestHeaders.Add("Authorization", $"Bearer {_apiKey}");
 
-            var response = await _httpClient.PostAsync(GroqApiUrl, content);
+            var response = await _httpClient.PostAsync(GroqApiUrl, content, cancellationToken);
             
             if (!response.IsSuccessStatusCode)
             {
-                var errorContent = await response.Content.ReadAsStringAsync();
+                var errorContent = await response.Content.ReadAsStringAsync(cancellationToken);
                 throw new Exception($"Groq API Error: {response.StatusCode} - {errorContent}");
             }
 
-            var jsonResponse = await response.Content.ReadAsStringAsync();
+            var jsonResponse = await response.Content.ReadAsStringAsync(cancellationToken);
             using var doc = JsonDocument.Parse(jsonResponse);
             
             return doc.RootElement
