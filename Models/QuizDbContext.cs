@@ -18,6 +18,7 @@ namespace QuizApi.Models
         public DbSet<ExamSnapshotQuestion> ExamSnapshotQuestions { get; set; }
         public DbSet<ChatMessage> ChatMessages { get; set; }
         public DbSet<Notification> Notifications { get; set; }
+        public DbSet<WrongQuestionProgress> WrongQuestionProgress { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -478,6 +479,77 @@ namespace QuizApi.Models
                 entity.Property(n => n.IsRead).IsRequired().HasColumnType("bit").HasDefaultValueSql("((0))").HasSentinel(false);
                 entity.Property(n => n.CreatedAt).IsRequired().HasColumnType("datetime2").HasDefaultValueSql("(getdate())");
                 entity.Property(n => n.UserId).HasColumnType("int");
+            });
+
+            modelBuilder.Entity<WrongQuestionProgress>(entity =>
+            {
+                entity.ToTable("WrongQuestionProgress", tb =>
+                {
+                    tb.HasCheckConstraint(
+                        "CK_WrongQuestionProgress_AttemptCount",
+                        "[AttemptCount] >= (0)");
+                    tb.HasCheckConstraint(
+                        "CK_WrongQuestionProgress_DismissRequiresMastered",
+                        "[IsDismissed] = (0) OR [IsMastered] = (1)");
+                });
+
+                entity.HasKey(p => p.ProgressId)
+                    .HasName("PK_WrongQuestionProgress");
+                entity.Property(p => p.ProgressId)
+                    .HasColumnType("int")
+                    .ValueGeneratedOnAdd();
+
+                entity.Property(p => p.UserId)
+                    .IsRequired()
+                    .HasColumnType("int");
+
+                entity.Property(p => p.QuestionId)
+                    .IsRequired()
+                    .HasColumnType("int");
+
+                entity.Property(p => p.IsMastered)
+                    .IsRequired()
+                    .HasColumnType("bit")
+                    .HasDefaultValueSql("((0))")
+                    .HasSentinel(false);
+
+                entity.Property(p => p.IsDismissed)
+                    .IsRequired()
+                    .HasColumnType("bit")
+                    .HasDefaultValueSql("((0))")
+                    .HasSentinel(false);
+
+                entity.Property(p => p.LastMissedResultId)
+                    .HasColumnType("int");
+
+                entity.Property(p => p.LastMissedAt)
+                    .HasColumnType("datetime2");
+
+                entity.Property(p => p.MasteredAt)
+                    .HasColumnType("datetime2");
+
+                entity.Property(p => p.DismissedAt)
+                    .HasColumnType("datetime2");
+
+                entity.Property(p => p.LastAttemptAt)
+                    .HasColumnType("datetime2");
+
+                entity.Property(p => p.AttemptCount)
+                    .IsRequired()
+                    .HasColumnType("int")
+                    .HasDefaultValueSql("((0))")
+                    .HasSentinel(0);
+
+                entity.HasOne<User>()
+                    .WithMany()
+                    .HasForeignKey(p => p.UserId)
+                    .HasConstraintName("FK_WrongQuestionProgress_Users_UserId")
+                    .OnDelete(DeleteBehavior.NoAction);
+
+                entity.HasIndex(p => new { p.UserId, p.QuestionId }, "UQ_WrongQuestionProgress_User_Question")
+                    .IsUnique();
+
+                entity.HasIndex(p => new { p.UserId, p.IsMastered, p.IsDismissed }, "IX_WrongQuestionProgress_User_Mastered_Dismissed");
             });
         }
     }
