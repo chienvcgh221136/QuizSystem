@@ -5,8 +5,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using QuizApi.Models;
 using QuizApi.Services;
@@ -59,23 +62,338 @@ namespace QuizApi.Controllers
             _cloudinary  = cloudinary;
         }
 
-        private static string NormalizeForMatch(string? s)
+        private const double FixedExamTotalScore = 10.0;
+        private const int MinExamTimeLimitMinutes = 15;
+        private const int MaxExamTimeLimitMinutes = 120;
+        private const int MinExamQuestionCount = 10;
+        private const int MaxExamQuestionCount = 100;
+
+        private static readonly Dictionary<string, string> CategoryCanonicalMap = new(StringComparer.OrdinalIgnoreCase)
+        {
+            { "Math", "Toán" }
+        };
+
+        private static readonly Dictionary<string, string> LevelCanonicalMap = new(StringComparer.OrdinalIgnoreCase)
+        {
+            { "Sơ cấp", "Sơ cấp" },
+            { "Trung cấp", "Trung cấp" },
+            { "Cao cấp", "Cao cấp" }
+        };
+
+        private static readonly Dictionary<string, string> StatusCanonicalMap = new(StringComparer.OrdinalIgnoreCase)
+        {
+            { "Draft", "Draft" },
+            { "Published", "Published" },
+            { "Archived", "Archived" }
+        };
+
+        private static string CanonicalizeCategory(string? s)
         {
             if (string.IsNullOrWhiteSpace(s)) return string.Empty;
-            var lowered = s.Trim().ToLowerInvariant();
-            // remove common punctuation and whitespace for looser comparison
-            var cleaned = new string(lowered.Where(c => char.IsLetterOrDigit(c)).ToArray());
-            return cleaned;
+            var trimmed = Regex.Replace(s.Trim(), @"\s+", " ");
+            return CategoryCanonicalMap.TryGetValue(trimmed, out var mapped) ? mapped : trimmed;
         }
 
-        private static bool IsCategoryMatch(string examCategory, string questionCategory)
+        private static string NormalizeCategoryForCompare(string? s)
         {
-            if (string.IsNullOrWhiteSpace(examCategory) || string.IsNullOrWhiteSpace(questionCategory)) return false;
-            var a = NormalizeForMatch(examCategory);
-            var b = NormalizeForMatch(questionCategory);
-            if (a == b) return true;
-            if (a.Contains(b) || b.Contains(a)) return true;
+            return CanonicalizeCategory(s).ToLowerInvariant();
+        }
+
+        private static bool IsCategoryMatch(string? examCategory, string? questionCategory)
+        {
+            var a = NormalizeCategoryForCompare(examCategory);
+            var b = NormalizeCategoryForCompare(questionCategory);
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            return string.Equals(a, b, StringComparison.Ordinal);
+        }
+
+        private static bool TryNormalizeLevel(string? level, out string canonical)
+        {
+            var trimmed = Regex.Replace((level ?? string.Empty).Trim(), @"\s+", " ");
+            if (LevelCanonicalMap.TryGetValue(trimmed, out var mapped))
+            {
+                canonical = mapped;
+                return true;
+            }
+            canonical = string.Empty;
             return false;
+        }
+
+        private static bool TryNormalizeStatus(string? status, out string canonical)
+        {
+            var trimmed = (status ?? string.Empty).Trim();
+            if (StatusCanonicalMap.TryGetValue(trimmed, out var mapped))
+            {
+                canonical = mapped;
+                return true;
+            }
+            canonical = string.Empty;
+            return false;
+        }
+
+        private async Task<bool> IsDuplicateExamTitleAsync(string normalizedTitle, int? excludeExamId = null)
+        {
+            var query = _context.Exams.AsNoTracking();
+            if (excludeExamId.HasValue)
+            {
+                query = query.Where(e => e.ExamId != excludeExamId.Value);
+            }
+
+            var existingTitles = await query.Select(e => e.Title).ToListAsync();
+            return existingTitles.Any(t =>
+                string.Equals((t ?? string.Empty).Trim(), normalizedTitle, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private async Task<int?> ResolveCurrentAdminUserIdAsync()
+        {
+            var idClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (int.TryParse(idClaim, out int userId) && userId > 0)
+            {
+                bool exists = await _context.Users.AsNoTracking().AnyAsync(u => u.UserId == userId);
+                if (exists) return userId;
+            }
+
+            var username = User.Identity?.Name;
+            if (!string.IsNullOrWhiteSpace(username))
+            {
+                var user = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Username == username);
+                if (user != null) return user.UserId;
+            }
+
+            return null;
+        }
+
+        private static bool IsValidQuestionForExam(QuestionBank q)
+        {
+            if (!q.IsActive) return false;
+            if (string.IsNullOrWhiteSpace(q.Content)) return false;
+            if (string.IsNullOrWhiteSpace(q.OptionA) || q.OptionA.Length > 500) return false;
+            if (string.IsNullOrWhiteSpace(q.OptionB) || q.OptionB.Length > 500) return false;
+            if (q.OptionC != null && q.OptionC.Length > 500) return false;
+            if (q.OptionD != null && q.OptionD.Length > 500) return false;
+            if (q.ImageUrl != null && q.ImageUrl.Length > 500) return false;
+
+            var correct = (q.CorrectOption ?? string.Empty).Trim().ToUpperInvariant();
+            return correct is "A" or "B" or "C" or "D";
+        }
+
+        private static System.Linq.Expressions.Expression<Func<Exam, bool>> IsAiCreatedExpression()
+        {
+            return e =>
+                (e.CreatedBy != null && e.CreatedBy.ToLower() == "ai")
+                || (e.Title != null && (
+                    e.Title.ToLower().Contains("(tạo bởi ai)")
+                    || e.Title.ToLower().Contains("- tạo bởi ai")
+                    || e.Title.ToLower().StartsWith("tạo bởi ai")));
+        }
+
+        [HttpGet("admin")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> GetAdminExams(
+            [FromQuery] int page = 1,
+            [FromQuery] int pageSize = 20,
+            [FromQuery] string? scope = null,
+            [FromQuery] string? status = null,
+            [FromQuery] string? category = null,
+            [FromQuery] string? level = null,
+            [FromQuery] string? search = null,
+            [FromQuery] string? source = null,
+            [FromQuery] string? attemptFilter = null,
+            [FromQuery] string? sort = null)
+        {
+            if (page < 1)
+                return BadRequest(new { message = "Tham số page phải lớn hơn hoặc bằng 1." });
+            if (pageSize < 1 || pageSize > 100)
+                return BadRequest(new { message = "Tham số pageSize phải nằm trong khoảng từ 1 đến 100." });
+
+            string? canonicalStatus = null;
+            if (!string.IsNullOrWhiteSpace(status) && !string.Equals(status, "All", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TryNormalizeStatus(status, out var parsedStatus))
+                    return BadRequest(new { message = "Trạng thái lọc không hợp lệ. Chỉ chấp nhận: Draft, Published, Archived." });
+                canonicalStatus = parsedStatus;
+            }
+
+            try
+            {
+                var baseQuery = _context.Exams.AsNoTracking();
+                var aiPredicate = IsAiCreatedExpression();
+
+                // Thống kê số lượng cho tab đang hoạt động & kho lưu trữ bằng truy vấn Count trực tiếp trên DB
+                var activeBase = baseQuery.Where(e => e.Status == "Draft" || e.Status == "Published");
+                int activeAiCount = await activeBase.CountAsync(aiPredicate);
+                int activeTotalCount = await activeBase.CountAsync();
+                int activeAdminCount = activeTotalCount - activeAiCount;
+                int archivedCount = await baseQuery.CountAsync(e => e.Status == "Archived");
+
+                var query = baseQuery;
+
+                if (string.Equals(scope, "active", StringComparison.OrdinalIgnoreCase))
+                {
+                    query = query.Where(e => e.Status == "Draft" || e.Status == "Published");
+                }
+                else if (string.Equals(scope, "archived", StringComparison.OrdinalIgnoreCase))
+                {
+                    query = query.Where(e => e.Status == "Archived");
+                }
+
+                if (canonicalStatus != null)
+                {
+                    query = query.Where(e => e.Status == canonicalStatus);
+                }
+
+                if (!string.IsNullOrWhiteSpace(category) && !string.Equals(category, "All", StringComparison.OrdinalIgnoreCase))
+                {
+                    var canonicalCat = CanonicalizeCategory(category);
+                    if (string.Equals(canonicalCat, "Toán", StringComparison.OrdinalIgnoreCase))
+                    {
+                        query = query.Where(e => e.Category == "Toán" || e.Category == "Math");
+                    }
+                    else
+                    {
+                        query = query.Where(e => e.Category == canonicalCat);
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(level) && !string.Equals(level, "All", StringComparison.OrdinalIgnoreCase))
+                {
+                    var normalizedLevel = TryNormalizeLevel(level, out var parsedLevel) ? parsedLevel : level.Trim();
+                    query = query.Where(e => e.Level == normalizedLevel);
+                }
+
+                if (!string.IsNullOrWhiteSpace(search))
+                {
+                    var kw = search.Trim().ToLower();
+                    query = query.Where(e =>
+                        (e.Title != null && e.Title.ToLower().Contains(kw))
+                        || (e.Category != null && e.Category.ToLower().Contains(kw)));
+                }
+
+                if (string.Equals(source, "ai", StringComparison.OrdinalIgnoreCase))
+                {
+                    query = query.Where(aiPredicate);
+                }
+                else if (string.Equals(source, "admin", StringComparison.OrdinalIgnoreCase))
+                {
+                    query = query.Where(e =>
+                        !((e.CreatedBy != null && e.CreatedBy.ToLower() == "ai")
+                          || (e.Title != null && (
+                              e.Title.ToLower().Contains("(tạo bởi ai)")
+                              || e.Title.ToLower().Contains("- tạo bởi ai")
+                              || e.Title.ToLower().StartsWith("tạo bởi ai")))));
+                }
+
+                if (string.Equals(attemptFilter, "none", StringComparison.OrdinalIgnoreCase))
+                {
+                    query = query.Where(e => !_context.ExamResults.Any(r => r.ExamId == e.ExamId));
+                }
+                else if (string.Equals(attemptFilter, "has_attempts", StringComparison.OrdinalIgnoreCase))
+                {
+                    query = query.Where(e => _context.ExamResults.Any(r => r.ExamId == e.ExamId));
+                }
+
+                int totalCount = await query.CountAsync();
+                int totalPages = totalCount == 0 ? 0 : (int)Math.Ceiling(totalCount / (double)pageSize);
+
+                IOrderedQueryable<Exam> orderedQuery = (sort ?? "created_desc").ToLowerInvariant() switch
+                {
+                    "created_asc" => query.OrderBy(e => e.CreatedAt).ThenBy(e => e.ExamId),
+                    "attempts_desc" => query
+                        .OrderByDescending(e => _context.ExamResults.Count(r => r.ExamId == e.ExamId))
+                        .ThenByDescending(e => e.CreatedAt)
+                        .ThenByDescending(e => e.ExamId),
+                    _ => query.OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.ExamId),
+                };
+
+                var pagedExams = await orderedQuery
+                    .Skip((page - 1) * pageSize)
+                    .Take(pageSize)
+                    .ToListAsync();
+
+                var pagedIds = pagedExams.Select(e => e.ExamId).ToList();
+
+                var questionCounts = pagedIds.Count > 0
+                    ? await _context.ExamQuestions.AsNoTracking()
+                        .Where(eq => pagedIds.Contains(eq.ExamId))
+                        .GroupBy(eq => eq.ExamId)
+                        .Select(g => new { ExamId = g.Key, Count = g.Count() })
+                        .ToDictionaryAsync(x => x.ExamId, x => x.Count)
+                    : new Dictionary<int, int>();
+
+                var attemptCounts = pagedIds.Count > 0
+                    ? await _context.ExamResults.AsNoTracking()
+                        .Where(r => pagedIds.Contains(r.ExamId))
+                        .GroupBy(r => r.ExamId)
+                        .Select(g => new { ExamId = g.Key, Count = g.Count() })
+                        .ToDictionaryAsync(x => x.ExamId, x => x.Count)
+                    : new Dictionary<int, int>();
+
+                var approverIds = pagedExams
+                    .Where(e => e.ApprovedBy.HasValue)
+                    .Select(e => e.ApprovedBy!.Value)
+                    .Distinct()
+                    .ToList();
+
+                var approverNames = approverIds.Count > 0
+                    ? await _context.Users.AsNoTracking()
+                        .Where(u => approverIds.Contains(u.UserId))
+                        .ToDictionaryAsync(
+                            u => u.UserId,
+                            u => !string.IsNullOrWhiteSpace(u.FullName) ? u.FullName! : (u.Username ?? $"Admin #{u.UserId}"))
+                    : new Dictionary<int, string>();
+
+                var examCategories = await _context.Exams.AsNoTracking()
+                    .Where(e => !string.IsNullOrEmpty(e.Category))
+                    .Select(e => e.Category!)
+                    .Distinct()
+                    .ToListAsync();
+
+                var items = pagedExams.Select(e => new
+                {
+                    e.ExamId,
+                    e.Title,
+                    e.Description,
+                    e.Category,
+                    e.Level,
+                    e.TimeLimit,
+                    TotalScore = FixedExamTotalScore,
+                    e.Status,
+                    e.CreatedBy,
+                    e.CreatedAt,
+                    e.ApprovedBy,
+                    e.ApprovedAt,
+                    ApprovedByName = e.ApprovedBy.HasValue && approverNames.TryGetValue(e.ApprovedBy.Value, out var name)
+                        ? name
+                        : null,
+                    QuestionCount = questionCounts.TryGetValue(e.ExamId, out var qCount) ? qCount : 0,
+                    AttemptCount = attemptCounts.TryGetValue(e.ExamId, out var aCount) ? aCount : 0
+                }).ToList();
+
+                return Ok(new
+                {
+                    Items = items,
+                    Page = page,
+                    PageSize = pageSize,
+                    TotalCount = totalCount,
+                    TotalPages = totalPages,
+                    Counts = new
+                    {
+                        ActiveAdmin = activeAdminCount,
+                        ActiveAi = activeAiCount,
+                        Archived = archivedCount
+                    },
+                    Categories = examCategories
+                        .Select(CanonicalizeCategory)
+                        .Where(c => !string.IsNullOrWhiteSpace(c))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(c => c)
+                        .ToList()
+                });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = "Lỗi hệ thống khi lấy danh sách đề thi quản trị.", error = ex.Message });
+            }
         }
 
         [HttpGet]
@@ -83,16 +401,75 @@ namespace QuizApi.Controllers
         {
             try
             {
+                bool isAdmin = User.IsInRole("Admin");
                 var query = _context.Exams.AsNoTracking();
-                
+
                 // Nếu không phải Admin, chỉ trả về đề thi có status là "Published"
-                if (!User.IsInRole("Admin"))
+                if (!isAdmin)
                 {
                     query = query.Where(e => e.Status == "Published");
                 }
-                
+
                 var exams = await query.ToListAsync();
-                return Ok(exams);
+                var examIds = exams.Select(e => e.ExamId).ToList();
+
+                var questionCounts = examIds.Count > 0
+                    ? await _context.ExamQuestions.AsNoTracking()
+                        .Where(eq => examIds.Contains(eq.ExamId))
+                        .GroupBy(eq => eq.ExamId)
+                        .Select(g => new { ExamId = g.Key, Count = g.Count() })
+                        .ToDictionaryAsync(x => x.ExamId, x => x.Count)
+                    : new Dictionary<int, int>();
+
+                Dictionary<int, int> attemptCounts = new();
+                Dictionary<int, string> approverNames = new();
+
+                if (isAdmin && examIds.Count > 0)
+                {
+                    attemptCounts = await _context.ExamResults.AsNoTracking()
+                        .Where(r => examIds.Contains(r.ExamId))
+                        .GroupBy(r => r.ExamId)
+                        .Select(g => new { ExamId = g.Key, Count = g.Count() })
+                        .ToDictionaryAsync(x => x.ExamId, x => x.Count);
+
+                    var approverIds = exams
+                        .Where(e => e.ApprovedBy.HasValue)
+                        .Select(e => e.ApprovedBy!.Value)
+                        .Distinct()
+                        .ToList();
+
+                    if (approverIds.Count > 0)
+                    {
+                        approverNames = await _context.Users.AsNoTracking()
+                            .Where(u => approverIds.Contains(u.UserId))
+                            .ToDictionaryAsync(
+                                u => u.UserId,
+                                u => !string.IsNullOrWhiteSpace(u.FullName) ? u.FullName! : (u.Username ?? $"Admin #{u.UserId}"));
+                    }
+                }
+
+                var payload = exams.Select(e => new
+                {
+                    e.ExamId,
+                    e.Title,
+                    e.Description,
+                    e.Category,
+                    e.Level,
+                    e.TimeLimit,
+                    TotalScore = FixedExamTotalScore,
+                    e.Status,
+                    e.CreatedBy,
+                    e.CreatedAt,
+                    e.ApprovedBy,
+                    e.ApprovedAt,
+                    ApprovedByName = isAdmin && e.ApprovedBy.HasValue && approverNames.TryGetValue(e.ApprovedBy.Value, out var name)
+                        ? name
+                        : null,
+                    QuestionCount = questionCounts.TryGetValue(e.ExamId, out var qCount) ? qCount : 0,
+                    AttemptCount = isAdmin && attemptCounts.TryGetValue(e.ExamId, out var aCount) ? aCount : 0
+                }).ToList();
+
+                return Ok(payload);
             }
             catch (Exception ex)
             {
@@ -147,19 +524,23 @@ namespace QuizApi.Controllers
                 var questions = await (from eq in _context.ExamQuestions
                                        join q in _context.QuestionBank on eq.QuestionId equals q.QuestionId
                                        where eq.ExamId == id
-                                       orderby eq.OrderIndex
+                                       orderby eq.OrderIndex, q.QuestionId
                                        select new
                                        {
                                            questionId = q.QuestionId,
                                            content = q.Content,
+                                           category = q.Category,
+                                           level = q.Level,
                                            optionA = q.OptionA,
                                            optionB = q.OptionB,
                                            optionC = q.OptionC,
                                            optionD = q.OptionD,
                                            correctOption = q.CorrectOption,
+                                           explanation = q.Explanation,
                                            scorePerQuestion = q.ScorePerQuestion,
                                            orderIndex = eq.OrderIndex,
-                                           imageUrl = q.ImageUrl
+                                           imageUrl = q.ImageUrl,
+                                           isActive = q.IsActive
                                        }).ToListAsync();
 
                 return Ok(new
@@ -179,95 +560,233 @@ namespace QuizApi.Controllers
 
         [HttpPost]
         [Authorize(Roles = "Admin")]
-        public async Task<IActionResult> CreateExam([FromBody] CreateExamRequest request)
+        public async Task<IActionResult> CreateExam([FromBody] CreateExamRequest? request)
         {
+            if (request == null)
+                return BadRequest(new { message = "Dữ liệu đề thi không hợp lệ." });
+
+            var title = (request.Title ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(title))
+                return BadRequest(new { message = "Vui lòng nhập tên đề thi." });
+            if (title.Length > 255)
+                return BadRequest(new { message = "Tên đề thi không được vượt quá 255 ký tự." });
+
+            var category = CanonicalizeCategory(request.Category);
+            if (string.IsNullOrWhiteSpace(category))
+                return BadRequest(new { message = "Vui lòng chọn hoặc nhập danh mục." });
+            if (category.Length > 50)
+                return BadRequest(new { message = "Danh mục không được vượt quá 50 ký tự." });
+
+            if (!TryNormalizeLevel(request.Level, out var level))
+                return BadRequest(new { message = "Cấp độ không hợp lệ. Chỉ chấp nhận: Sơ cấp, Trung cấp, Cao cấp." });
+
+            if (!request.TimeLimit.HasValue || request.TimeLimit.Value < MinExamTimeLimitMinutes || request.TimeLimit.Value > MaxExamTimeLimitMinutes)
+                return BadRequest(new { message = $"Thời gian làm bài phải từ {MinExamTimeLimitMinutes} đến {MaxExamTimeLimitMinutes} phút." });
+
+            int requestedCount = request.QuestionCount ?? 0;
+            if (requestedCount != 0 && (requestedCount < MinExamQuestionCount || requestedCount > MaxExamQuestionCount))
+                return BadRequest(new { message = $"Số lượng câu hỏi tự động phải bằng 0 (tự chọn thủ công) hoặc từ {MinExamQuestionCount} đến {MaxExamQuestionCount} câu." });
+
             try
             {
-                if (request == null)
-                    return BadRequest(new { message = "Dữ liệu đề thi không hợp lệ." });
-                
+                if (await IsDuplicateExamTitleAsync(title))
+                    return Conflict(new { message = "Tên đề thi đã tồn tại. Vui lòng chọn tên khác." });
+
+                await using var transaction = await _context.Database.BeginTransactionAsync();
+
                 var newExam = new Exam
                 {
-                    Title = request.Title,
-                    Description = request.Description,
-                    Category = request.Category,
-                    Level = request.Level,
-                    TimeLimit = request.TimeLimit,
-                    TotalScore = request.TotalScore,
-                    Status = request.Status ?? "Draft",
+                    Title = title,
+                    Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim(),
+                    Category = category,
+                    Level = level,
+                    TimeLimit = request.TimeLimit.Value,
+                    TotalScore = FixedExamTotalScore,
+                    Status = "Draft", // Trạng thái luôn là Nháp cho đến khi được duyệt
                     CreatedBy = User.Identity?.Name ?? User.Claims.FirstOrDefault(c => c.Type == "sub" || c.Type.Contains("name"))?.Value ?? "admin",
-                    CreatedAt = DateTime.Now
+                    CreatedAt = DateTime.Now,
+                    ApprovedBy = null,
+                    ApprovedAt = null
                 };
 
                 await _context.Exams.AddAsync(newExam);
                 await _context.SaveChangesAsync();
 
-                // Tự động gán câu hỏi nếu có QuestionCount
-                if (request.QuestionCount.HasValue && request.QuestionCount.Value > 0)
+                int assignedCount = 0;
+                int fallbackLevelCount = 0;
+                string? warning = null;
+
+                if (requestedCount >= MinExamQuestionCount)
                 {
-                    // Load toàn bộ câu active, filter in-memory để dùng case-insensitive
                     var allActive = await _context.QuestionBank
+                        .AsNoTracking()
                         .Where(q => q.IsActive == true)
                         .ToListAsync();
 
-                    var catNorm = (newExam.Category ?? "").Trim().ToLowerInvariant();
-                    var lvlNorm = (newExam.Level ?? "").Trim().ToLowerInvariant();
-
-                    // 1. Ưu tiên đúng cả category + level
-                    var matched = allActive
-                        .Where(q =>
-                            (q.Category ?? "").Trim().ToLowerInvariant() == catNorm &&
-                            (q.Level ?? "").Trim().ToLowerInvariant() == lvlNorm)
+                    var categoryMatched = allActive
+                        .Where(q => IsValidQuestionForExam(q) && IsCategoryMatch(newExam.Category, q.Category))
                         .ToList();
 
-                    // 2. Fallback: đúng category, bất kỳ level
-                    if (matched.Count < request.QuestionCount.Value)
+                    var exactLevelMatches = categoryMatched
+                        .Where(q => string.Equals((q.Level ?? string.Empty).Trim(), level, StringComparison.OrdinalIgnoreCase))
+                        .OrderBy(_ => Guid.NewGuid())
+                        .ToList();
+
+                    var selected = exactLevelMatches.Take(requestedCount).ToList();
+
+                    if (selected.Count < requestedCount)
                     {
-                        var anyLevel = allActive
-                            .Where(q => (q.Category ?? "").Trim().ToLowerInvariant() == catNorm &&
-                                        !matched.Any(m => m.QuestionId == q.QuestionId))
+                        int needed = requestedCount - selected.Count;
+                        var selectedIds = selected.Select(s => s.QuestionId).ToHashSet();
+                        var otherLevelMatches = categoryMatched
+                            .Where(q => !selectedIds.Contains(q.QuestionId))
+                            .OrderBy(_ => Guid.NewGuid())
+                            .Take(needed)
                             .ToList();
-                        matched.AddRange(anyLevel);
+
+                        fallbackLevelCount = otherLevelMatches.Count;
+                        selected.AddRange(otherLevelMatches);
                     }
 
-                    var randomQuestions = matched
-                        .OrderBy(_ => Guid.NewGuid())
-                        .Take(request.QuestionCount.Value)
-                        .ToList();
-
-                    for (int i = 0; i < randomQuestions.Count; i++)
+                    for (int i = 0; i < selected.Count; i++)
                     {
                         await _context.ExamQuestions.AddAsync(new ExamQuestion
                         {
                             ExamId = newExam.ExamId,
-                            QuestionId = randomQuestions[i].QuestionId,
+                            QuestionId = selected[i].QuestionId,
                             OrderIndex = i + 1
                         });
                     }
                     await _context.SaveChangesAsync();
-                }
 
-                if (newExam.Status == "Published")
-                {
-                    var notification = new Notification
+                    assignedCount = selected.Count;
+                    if (assignedCount < requestedCount)
                     {
-                        Title = "Đề thi mới xuất bản",
-                        Message = $"Đề thi \"{newExam.Title}\" ({newExam.Category} - {newExam.Level}) đã được đăng tải. Thử sức ngay!",
-                        Type = "Exam",
-                        TargetId = newExam.ExamId,
-                        IsRead = false,
-                        CreatedAt = DateTime.Now
-                    };
-                    await _context.Notifications.AddAsync(notification);
-                    await _context.SaveChangesAsync();
+                        warning = assignedCount < MinExamQuestionCount
+                            ? $"Ngân hàng chỉ có {assignedCount}/{requestedCount} câu thuộc danh mục '{category}'. Đề đang ở Bản nháp và cần tối thiểu {MinExamQuestionCount} câu mới có thể duyệt đăng."
+                            : $"Ngân hàng chỉ có {assignedCount}/{requestedCount} câu phù hợp cho danh mục '{category}'.";
+                    }
+                    else if (fallbackLevelCount > 0)
+                    {
+                        warning = $"Đã lấy {assignedCount} câu (trong đó {fallbackLevelCount} câu từ cấp độ khác cùng danh mục '{category}' do thiếu câu '{level}').";
+                    }
                 }
 
-                return CreatedAtAction(nameof(GetExamById), new { id = newExam.ExamId }, newExam);
+                await transaction.CommitAsync();
+
+                return CreatedAtAction(nameof(GetExamById), new { id = newExam.ExamId }, new
+                {
+                    newExam.ExamId,
+                    newExam.Title,
+                    newExam.Description,
+                    newExam.Category,
+                    newExam.Level,
+                    newExam.TimeLimit,
+                    newExam.TotalScore,
+                    newExam.Status,
+                    newExam.CreatedBy,
+                    newExam.CreatedAt,
+                    newExam.ApprovedBy,
+                    newExam.ApprovedAt,
+                    QuestionCount = assignedCount,
+                    RequestedQuestionCount = requestedCount,
+                    FallbackLevelCount = fallbackLevelCount,
+                    Warning = warning
+                });
             }
             catch (Exception ex)
             {
                 var innerMsg = ex.InnerException != null ? ex.InnerException.Message : "";
                 return StatusCode(500, new { message = "Lỗi hệ thống khi tạo đề thi.", error = ex.Message, innerError = innerMsg });
+            }
+        }
+
+        [HttpPost("{id}/approve")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> ApproveExam(int id)
+        {
+            try
+            {
+                var existingExam = await _context.Exams.FindAsync(id);
+                if (existingExam == null)
+                    return NotFound(new { message = "Không tìm thấy đề thi." });
+
+                if (existingExam.Status == "Published")
+                    return BadRequest(new { message = "Đề thi này đã được duyệt và xuất bản trước đó." });
+
+                if (existingExam.Status == "Archived")
+                    return BadRequest(new { message = "Đề thi đang ở trạng thái Lưu trữ. Vui lòng chuyển về Bản nháp trước khi duyệt." });
+
+                var normalizedTitle = (existingExam.Title ?? string.Empty).Trim();
+                if (string.IsNullOrWhiteSpace(normalizedTitle))
+                    return BadRequest(new { message = "Tên đề thi không hợp lệ." });
+
+                if (await IsDuplicateExamTitleAsync(normalizedTitle, excludeExamId: id))
+                    return Conflict(new { message = "Tên đề thi bị trùng với đề khác. Vui lòng đổi tên trước khi duyệt." });
+
+                if (!existingExam.TimeLimit.HasValue || existingExam.TimeLimit.Value < MinExamTimeLimitMinutes || existingExam.TimeLimit.Value > MaxExamTimeLimitMinutes)
+                    return BadRequest(new { message = $"Thời gian làm bài phải từ {MinExamTimeLimitMinutes} đến {MaxExamTimeLimitMinutes} phút trước khi duyệt." });
+
+                var linkedQuestions = await (from eq in _context.ExamQuestions.AsNoTracking()
+                                             join q in _context.QuestionBank.AsNoTracking() on eq.QuestionId equals q.QuestionId
+                                             where eq.ExamId == id
+                                             select q).ToListAsync();
+
+                var totalLinks = await _context.ExamQuestions.AsNoTracking().CountAsync(eq => eq.ExamId == id);
+                if (totalLinks != linkedQuestions.Count)
+                    return BadRequest(new { message = "Đề thi chứa câu hỏi không còn tồn tại trong ngân hàng câu hỏi." });
+
+                var invalidQuestions = linkedQuestions.Where(q => !IsValidQuestionForExam(q)).ToList();
+                if (invalidQuestions.Count > 0)
+                    return BadRequest(new { message = $"Đề thi có {invalidQuestions.Count} câu hỏi không hợp lệ hoặc đã bị ngừng sử dụng. Vui lòng kiểm tra lại." });
+
+                if (linkedQuestions.Count < MinExamQuestionCount)
+                {
+                    return BadRequest(new
+                    {
+                        message = $"Đề thi phải có tối thiểu {MinExamQuestionCount} câu hỏi trước khi duyệt đăng (hiện có {linkedQuestions.Count}/{MinExamQuestionCount} câu)."
+                    });
+                }
+
+                if (linkedQuestions.Count > MaxExamQuestionCount)
+                {
+                    return BadRequest(new
+                    {
+                        message = $"Đề thi chỉ được có tối đa {MaxExamQuestionCount} câu hỏi trước khi duyệt đăng (hiện có {linkedQuestions.Count}/{MaxExamQuestionCount} câu)."
+                    });
+                }
+
+                var approverId = await ResolveCurrentAdminUserIdAsync();
+
+                await using var transaction = await _context.Database.BeginTransactionAsync();
+
+                existingExam.TotalScore = FixedExamTotalScore;
+                existingExam.Status = "Published";
+                existingExam.ApprovedBy = approverId;
+                existingExam.ApprovedAt = DateTime.Now;
+
+                _context.Exams.Update(existingExam);
+
+                var notification = new Notification
+                {
+                    Title = "Đề thi mới xuất bản",
+                    Message = $"Đề thi \"{existingExam.Title}\" ({existingExam.Category} - {existingExam.Level}) đã được đăng tải. Thử sức ngay!",
+                    Type = "Exam",
+                    TargetId = existingExam.ExamId,
+                    IsRead = false,
+                    CreatedAt = DateTime.Now
+                };
+                await _context.Notifications.AddAsync(notification);
+                await _context.SaveChangesAsync();
+
+                await transaction.CommitAsync();
+
+                return Ok(new { message = "Duyệt và xuất bản đề thi thành công.", data = existingExam });
+            }
+            catch (Exception ex)
+            {
+                var innerMsg = ex.InnerException != null ? ex.InnerException.Message : "";
+                return StatusCode(500, new { message = "Lỗi hệ thống khi duyệt đề thi.", error = ex.Message, innerError = innerMsg });
             }
         }
 
@@ -277,22 +796,46 @@ namespace QuizApi.Controllers
         {
             try
             {
+                var exam = await _context.Exams.AsNoTracking().FirstOrDefaultAsync(e => e.ExamId == id);
+                if (exam == null)
+                    return NotFound(new { message = "Không tìm thấy đề thi." });
+                if (exam.Status == "Archived")
+                    return Conflict(new { message = "Đề thi đang ở trạng thái Lưu trữ. Vui lòng khôi phục về Bản nháp trước khi thêm câu hỏi." });
+
+                var question = await _context.QuestionBank.AsNoTracking().FirstOrDefaultAsync(q => q.QuestionId == questionId);
+                if (question == null)
+                    return NotFound(new { message = "Không tìm thấy câu hỏi trong ngân hàng." });
+                if (!IsValidQuestionForExam(question))
+                    return BadRequest(new { message = "Câu hỏi không hợp lệ hoặc đã ngừng hoạt động." });
+
                 var exists = await _context.ExamQuestions.AnyAsync(eq => eq.ExamId == id && eq.QuestionId == questionId);
                 if (exists) return BadRequest(new { message = "Câu hỏi đã có trong đề thi." });
 
-                // Determine insertion index. If not provided, append to end.
-                var maxOrder = await _context.ExamQuestions
+                await using var transaction = await _context.Database.BeginTransactionAsync();
+
+                var existingLinks = await _context.ExamQuestions
                     .Where(eq => eq.ExamId == id)
-                    .MaxAsync(eq => (int?)eq.OrderIndex) ?? 0;
+                    .OrderBy(eq => eq.OrderIndex ?? int.MaxValue)
+                    .ThenBy(eq => eq.QuestionId)
+                    .ToListAsync();
 
-                int insertAt = index.HasValue ? Math.Max(1, Math.Min(index.Value, maxOrder + 1)) : (maxOrder + 1);
-
-                // Shift existing items at or after insertAt
-                var toShift = await _context.ExamQuestions.Where(eq => eq.ExamId == id && eq.OrderIndex >= insertAt).ToListAsync();
-                foreach (var s in toShift)
+                if (existingLinks.Count >= MaxExamQuestionCount)
                 {
-                    s.OrderIndex = s.OrderIndex + 1;
-                    _context.ExamQuestions.Update(s);
+                    return BadRequest(new { message = $"Mỗi đề thi chỉ được có tối đa {MaxExamQuestionCount} câu hỏi." });
+                }
+
+                int insertAt = index.HasValue
+                    ? Math.Max(1, Math.Min(index.Value, existingLinks.Count + 1))
+                    : (existingLinks.Count + 1);
+
+                for (int i = 0; i < existingLinks.Count; i++)
+                {
+                    int targetOrder = (i + 1) >= insertAt ? (i + 2) : (i + 1);
+                    if (existingLinks[i].OrderIndex != targetOrder)
+                    {
+                        existingLinks[i].OrderIndex = targetOrder;
+                        _context.ExamQuestions.Update(existingLinks[i]);
+                    }
                 }
 
                 var link = new ExamQuestion
@@ -304,7 +847,9 @@ namespace QuizApi.Controllers
 
                 await _context.ExamQuestions.AddAsync(link);
                 await _context.SaveChangesAsync();
-                return Ok(new { message = "Đã thêm câu hỏi vào đề." });
+                await transaction.CommitAsync();
+
+                return Ok(new { message = "Đã thêm câu hỏi vào đề.", orderIndex = insertAt });
             }
             catch (Exception ex)
             {
@@ -351,10 +896,40 @@ namespace QuizApi.Controllers
         {
             try
             {
-                var link = await _context.ExamQuestions.FirstOrDefaultAsync(eq => eq.ExamId == id && eq.QuestionId == questionId);
+                var exam = await _context.Exams.AsNoTracking().FirstOrDefaultAsync(e => e.ExamId == id);
+                if (exam == null) return NotFound(new { message = "Không tìm thấy đề thi." });
+                if (exam.Status == "Archived")
+                    return Conflict(new { message = "Đề thi đang ở trạng thái Lưu trữ. Vui lòng khôi phục về Bản nháp trước khi gỡ câu hỏi." });
+
+                var links = await _context.ExamQuestions
+                    .Where(eq => eq.ExamId == id)
+                    .OrderBy(eq => eq.OrderIndex ?? int.MaxValue)
+                    .ThenBy(eq => eq.QuestionId)
+                    .ToListAsync();
+
+                var link = links.FirstOrDefault(eq => eq.QuestionId == questionId);
                 if (link == null) return NotFound(new { message = "Không tìm thấy liên kết." });
 
+                if (exam.Status == "Published" && links.Count <= MinExamQuestionCount)
+                {
+                    return BadRequest(new
+                    {
+                        message = $"Đề thi đã đăng phải có tối thiểu {MinExamQuestionCount} câu hỏi. Vui lòng chuyển đề về Bản nháp nếu muốn gỡ thêm."
+                    });
+                }
+
                 _context.ExamQuestions.Remove(link);
+
+                var remaining = links.Where(eq => eq.QuestionId != questionId).ToList();
+                for (int i = 0; i < remaining.Count; i++)
+                {
+                    if (remaining[i].OrderIndex != i + 1)
+                    {
+                        remaining[i].OrderIndex = i + 1;
+                        _context.ExamQuestions.Update(remaining[i]);
+                    }
+                }
+
                 await _context.SaveChangesAsync();
                 return Ok(new { message = "Đã xóa câu hỏi khỏi đề." });
             }
@@ -366,12 +941,16 @@ namespace QuizApi.Controllers
 
         [HttpGet("{id}/available-questions")]
         [Authorize(Roles = "Admin")]
-        public async Task<IActionResult> GetAvailableQuestions(int id)
+        public async Task<IActionResult> GetAvailableQuestions(
+            int id,
+            [FromQuery] bool includeAllLevels = false,
+            [FromQuery] string? level = null,
+            [FromQuery] string? category = null)
         {
             try
             {
-                var exam = await _context.Exams.FindAsync(id);
-                if (exam == null) return NotFound();
+                var exam = await _context.Exams.AsNoTracking().FirstOrDefaultAsync(e => e.ExamId == id);
+                if (exam == null) return NotFound(new { message = "Không tìm thấy đề thi." });
 
                 var currentQuestionIds = await _context.ExamQuestions
                     .Where(eq => eq.ExamId == id)
@@ -380,13 +959,26 @@ namespace QuizApi.Controllers
 
                 // Load candidate questions (exclude ones already in the exam)
                 var candidates = await _context.QuestionBank
+                    .AsNoTracking()
                     .Where(q => !currentQuestionIds.Contains(q.QuestionId) && q.IsActive)
                     .ToListAsync();
 
-                // Filter by fuzzy category match and exact (case-insensitive) level match
-                var matched = candidates.Where(q => IsCategoryMatch(exam.Category ?? string.Empty, q.Category ?? string.Empty)
-                                                    && string.Equals((q.Level ?? string.Empty).Trim(), (exam.Level ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase))
-                                       .ToList();
+                bool filterAllCategories = string.Equals(category, "All", StringComparison.OrdinalIgnoreCase);
+                string targetCategory = string.IsNullOrWhiteSpace(category) ? (exam.Category ?? string.Empty) : category;
+
+                bool filterAllLevels = includeAllLevels || string.Equals(level, "All", StringComparison.OrdinalIgnoreCase);
+                string targetLevel = string.IsNullOrWhiteSpace(level) ? (exam.Level ?? string.Empty) : level;
+
+                var matched = candidates.Where(q =>
+                {
+                    if (!filterAllCategories && !IsCategoryMatch(targetCategory, q.Category))
+                        return false;
+
+                    if (!filterAllLevels && !string.Equals((q.Level ?? string.Empty).Trim(), targetLevel.Trim(), StringComparison.OrdinalIgnoreCase))
+                        return false;
+
+                    return true;
+                }).ToList();
 
                 return Ok(matched);
             }
@@ -398,51 +990,78 @@ namespace QuizApi.Controllers
 
         [HttpPut("{id}")]
         [Authorize(Roles = "Admin")]
-        public async Task<IActionResult> UpdateExam(int id, [FromBody] Exam updatedExam)
+        public async Task<IActionResult> UpdateExam(int id, [FromBody] Exam? updatedExam)
         {
+            if (updatedExam == null)
+                return BadRequest(new { message = "Dữ liệu cập nhật không hợp lệ." });
+
+            if (updatedExam.ExamId != 0 && id != updatedExam.ExamId)
+                return BadRequest(new { message = "ID không khớp." });
+
+            var title = (updatedExam.Title ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(title))
+                return BadRequest(new { message = "Vui lòng nhập tên đề thi." });
+            if (title.Length > 255)
+                return BadRequest(new { message = "Tên đề thi không được vượt quá 255 ký tự." });
+
+            var category = CanonicalizeCategory(updatedExam.Category);
+            if (string.IsNullOrWhiteSpace(category))
+                return BadRequest(new { message = "Vui lòng chọn hoặc nhập danh mục." });
+            if (category.Length > 50)
+                return BadRequest(new { message = "Danh mục không được vượt quá 50 ký tự." });
+
+            if (!TryNormalizeLevel(updatedExam.Level, out var level))
+                return BadRequest(new { message = "Cấp độ không hợp lệ. Chỉ chấp nhận: Sơ cấp, Trung cấp, Cao cấp." });
+
+            if (!updatedExam.TimeLimit.HasValue || updatedExam.TimeLimit.Value < MinExamTimeLimitMinutes || updatedExam.TimeLimit.Value > MaxExamTimeLimitMinutes)
+                return BadRequest(new { message = $"Thời gian làm bài phải từ {MinExamTimeLimitMinutes} đến {MaxExamTimeLimitMinutes} phút." });
+
             try
             {
-                if (id != updatedExam.ExamId)
-                {
-                    return BadRequest(new { message = "ID không khớp." });
-                }
-
                 var existingExam = await _context.Exams.FindAsync(id);
                 if (existingExam == null)
-                {
                     return NotFound(new { message = "Không tìm thấy đề thi." });
+
+                if (existingExam.Status == "Archived")
+                    return Conflict(new { message = "Đề thi đang ở trạng thái Lưu trữ và không thể chỉnh sửa. Vui lòng khôi phục về Bản nháp trước." });
+
+                if (await IsDuplicateExamTitleAsync(title, excludeExamId: id))
+                    return Conflict(new { message = "Tên đề thi đã tồn tại. Vui lòng chọn tên khác." });
+
+                var requestedStatus = string.IsNullOrWhiteSpace(updatedExam.Status)
+                    ? (existingExam.Status ?? "Draft")
+                    : updatedExam.Status;
+
+                if (!TryNormalizeStatus(requestedStatus, out var targetStatus))
+                    return BadRequest(new { message = "Trạng thái không hợp lệ. Chỉ chấp nhận: Draft, Published, Archived." });
+
+                // Trạng thái luôn là Nháp cho đến khi được Duyệt mới thành Đã đăng
+                if (existingExam.Status != "Published" && targetStatus == "Published")
+                {
+                    return BadRequest(new
+                    {
+                        message = "Đề thi chưa được duyệt. Vui lòng sử dụng chức năng Duyệt & Đăng đề thi."
+                    });
                 }
 
-                bool wasPublished = existingExam.Status == "Published";
-                bool isPublished = updatedExam.Status == "Published";
+                existingExam.Title = title;
+                existingExam.Description = string.IsNullOrWhiteSpace(updatedExam.Description) ? null : updatedExam.Description.Trim();
+                existingExam.Category = category;
+                existingExam.Level = level;
+                existingExam.TimeLimit = updatedExam.TimeLimit.Value;
+                existingExam.TotalScore = FixedExamTotalScore; // Tổng điểm luôn luôn là 10
 
-                existingExam.Title = updatedExam.Title;
-                existingExam.Description = updatedExam.Description;
-                existingExam.Category = updatedExam.Category;
-                existingExam.Level = updatedExam.Level;
-                existingExam.TimeLimit = updatedExam.TimeLimit;
-                existingExam.TotalScore = updatedExam.TotalScore;
-                existingExam.Status = updatedExam.Status;
-                existingExam.ApprovedBy = updatedExam.ApprovedBy;
-                existingExam.ApprovedAt = updatedExam.ApprovedAt;
+                // Nếu hạ đề Đã đăng về Bản nháp, reset thông tin duyệt để lần đăng lại phải duyệt lại
+                if (existingExam.Status == "Published" && targetStatus == "Draft")
+                {
+                    existingExam.ApprovedBy = null;
+                    existingExam.ApprovedAt = null;
+                }
+
+                existingExam.Status = targetStatus;
 
                 _context.Exams.Update(existingExam);
                 await _context.SaveChangesAsync();
-
-                if (!wasPublished && isPublished)
-                {
-                    var notification = new Notification
-                    {
-                        Title = "Đề thi mới xuất bản",
-                        Message = $"Đề thi \"{existingExam.Title}\" ({existingExam.Category} - {existingExam.Level}) đã được đăng tải. Thử sức ngay!",
-                        Type = "Exam",
-                        TargetId = existingExam.ExamId,
-                        IsRead = false,
-                        CreatedAt = DateTime.Now
-                    };
-                    await _context.Notifications.AddAsync(notification);
-                    await _context.SaveChangesAsync();
-                }
 
                 return Ok(new { message = "Cập nhật đề thi thành công.", data = existingExam });
             }
@@ -453,52 +1072,111 @@ namespace QuizApi.Controllers
             }
         }
 
+        [HttpPost("{id}/archive")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> ArchiveExam(int id)
+        {
+            try
+            {
+                var exam = await _context.Exams.FindAsync(id);
+                if (exam == null)
+                    return NotFound(new { message = "Không tìm thấy đề thi." });
+
+                if (exam.Status == "Archived")
+                    return BadRequest(new { message = "Đề thi đã ở trạng thái Lưu trữ." });
+
+                exam.Status = "Archived";
+                _context.Exams.Update(exam);
+                await _context.SaveChangesAsync();
+
+                return Ok(new { message = "Đã chuyển đề thi vào Kho lưu trữ.", data = exam });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = "Lỗi hệ thống khi lưu trữ đề thi.", error = ex.Message });
+            }
+        }
+
+        [HttpPost("{id}/restore")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> RestoreExam(int id)
+        {
+            try
+            {
+                var exam = await _context.Exams.FindAsync(id);
+                if (exam == null)
+                    return NotFound(new { message = "Không tìm thấy đề thi." });
+
+                if (exam.Status != "Archived")
+                    return BadRequest(new { message = "Chỉ có thể khôi phục đề thi đang ở trạng thái Lưu trữ (Archived)." });
+
+                exam.Status = "Draft";
+                exam.ApprovedBy = null;
+                exam.ApprovedAt = null;
+                _context.Exams.Update(exam);
+                await _context.SaveChangesAsync();
+
+                return Ok(new { message = "Đã khôi phục đề thi về Bản nháp.", data = exam });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = "Lỗi hệ thống khi khôi phục đề thi.", error = ex.Message });
+            }
+        }
+
         [HttpDelete("{id}")]
         [Authorize(Roles = "Admin")]
         public async Task<IActionResult> DeleteExam(int id)
         {
             try
             {
-                var exam = await _context.Exams.FindAsync(id);
+                await using var transaction = await _context.Database.BeginTransactionAsync();
+
+                var exam = await _context.Exams.FirstOrDefaultAsync(e => e.ExamId == id);
                 if (exam == null)
                 {
+                    await transaction.RollbackAsync();
                     return NotFound(new { message = "Không tìm thấy đề thi để xóa." });
                 }
 
-                // 1. Xóa UserAnswers liên quan đến các ExamResult của đề này
-                var resultIds = await _context.ExamResults
-                    .Where(r => r.ExamId == id)
-                    .Select(r => r.ResultId)
-                    .ToListAsync();
+                // Bảo vệ dữ liệu thi & phiên thi đang diễn ra: cấm xóa cứng nếu đã có bất kỳ ExamResult nào
+                bool hasAnyExamResults = await _context.ExamResults
+                    .AsNoTracking()
+                    .AnyAsync(r => r.ExamId == id);
 
-                if (resultIds.Any())
+                bool hasAnySnapshots = await _context.ExamSnapshotQuestions
+                    .AsNoTracking()
+                    .AnyAsync(s => s.ExamId == id);
+
+                if (hasAnyExamResults || hasAnySnapshots)
                 {
-                    var userAnswers = await _context.UserAnswers
-                        .Where(a => resultIds.Contains(a.ResultId))
-                        .ToListAsync();
-                    if (userAnswers.Any())
-                        _context.UserAnswers.RemoveRange(userAnswers);
-
-                    // 2. Xóa ExamResults
-                    var examResults = await _context.ExamResults
-                        .Where(r => resultIds.Contains(r.ResultId))
-                        .ToListAsync();
-                    _context.ExamResults.RemoveRange(examResults);
+                    await transaction.RollbackAsync();
+                    return Conflict(new
+                    {
+                        message = "Đề thi đã có lượt làm bài hoặc dữ liệu lịch sử của học viên, không thể xóa vĩnh viễn. Hãy chuyển đề sang trạng thái Lưu trữ (Archived).",
+                        code = "EXAM_HAS_ATTEMPTS"
+                    });
                 }
 
-                // 3. Xóa ExamQuestions
+                // Chỉ xóa các liên kết cấu trúc và thông báo của đề chưa từng có lượt thi
                 var examQuestions = await _context.ExamQuestions
                     .Where(eq => eq.ExamId == id)
                     .ToListAsync();
                 if (examQuestions.Any())
                     _context.ExamQuestions.RemoveRange(examQuestions);
 
-                // 4. Xóa Exam
+                var notifications = await _context.Notifications
+                    .Where(n => n.Type == "Exam" && n.TargetId == id)
+                    .ToListAsync();
+                if (notifications.Any())
+                    _context.Notifications.RemoveRange(notifications);
+
                 _context.Exams.Remove(exam);
 
                 await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
 
-                return Ok(new { message = "Xóa đề thi và các liên kết thành công." });
+                return Ok(new { message = "Xóa đề thi thành công." });
             }
             catch (Exception ex)
             {
@@ -999,26 +1677,29 @@ VĂN BẢN ĐỀ THI:
         }
         [HttpGet("{id}/export")]
         [Authorize(Roles = "Admin")]
-        public async Task<IActionResult> ExportExam(int id)
+        public async Task<IActionResult> ExportExam(int id, [FromServices] IHttpClientFactory? httpClientFactory = null)
         {
             try
             {
-                var exam = await _context.Exams.FindAsync(id);
+                var exam = await _context.Exams.AsNoTracking().FirstOrDefaultAsync(e => e.ExamId == id);
                 if (exam == null) return NotFound(new { message = "Không tìm thấy đề thi." });
 
                 var examQuestions = await _context.ExamQuestions
+                    .AsNoTracking()
                     .Where(eq => eq.ExamId == id)
                     .OrderBy(eq => eq.OrderIndex)
                     .ToListAsync();
 
                 var questionIds = examQuestions.Select(eq => eq.QuestionId).ToList();
                 var questionsData = await _context.QuestionBank
+                    .AsNoTracking()
                     .Where(q => questionIds.Contains(q.QuestionId))
                     .ToListAsync();
 
                 var questions = examQuestions
                     .Select(eq => questionsData.FirstOrDefault(q => q.QuestionId == eq.QuestionId))
                     .Where(q => q != null)
+                    .Cast<QuestionBank>()
                     .ToList();
 
                 using (var workbook = new XLWorkbook())
@@ -1037,45 +1718,65 @@ VĂN BẢN ĐỀ THI:
                     headerRow.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
 
                     int row = 2;
-                    foreach (var q in questions)
+                    HttpClient? sharedHttp = null;
+                    try
                     {
-                        worksheet.Cell(row, 1).Value = q.Content;
-                        
-                        var options = new List<string>();
-                        if (!string.IsNullOrEmpty(q.OptionA)) options.Add($"A. {q.OptionA}");
-                        if (!string.IsNullOrEmpty(q.OptionB)) options.Add($"B. {q.OptionB}");
-                        if (!string.IsNullOrEmpty(q.OptionC)) options.Add($"C. {q.OptionC}");
-                        if (!string.IsNullOrEmpty(q.OptionD)) options.Add($"D. {q.OptionD}");
-                        
-                        worksheet.Cell(row, 2).Value = string.Join(Environment.NewLine, options);
-                        worksheet.Cell(row, 3).Value = q.CorrectOption;
-                        worksheet.Cell(row, 4).Value = q.Explanation;
-
-                        if (!string.IsNullOrEmpty(q.ImageUrl))
+                        foreach (var q in questions)
                         {
-                            try
-                            {
-                                var relPath = q.ImageUrl.StartsWith("/") ? q.ImageUrl.Substring(1) : q.ImageUrl;
-                                var imgPath = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", relPath.Replace("/", "\\"));
-                                
-                                if (System.IO.File.Exists(imgPath))
-                                {
-                                    var pic = worksheet.AddPicture(imgPath).MoveTo(worksheet.Cell(row, 5)).WithSize(100, 100);
-                                    worksheet.Row(row).Height = 80;
-                                }
-                                else
-                                {
-                                    worksheet.Cell(row, 5).Value = "Ảnh không tồn tại";
-                                }
-                            }
-                            catch
-                            {
-                                worksheet.Cell(row, 5).Value = "Lỗi tải ảnh";
-                            }
-                        }
+                            worksheet.Cell(row, 1).Value = q.Content;
 
-                        worksheet.Row(row).Style.Alignment.WrapText = true;
-                        row++;
+                            var options = new List<string>();
+                            if (!string.IsNullOrEmpty(q.OptionA)) options.Add($"A. {q.OptionA}");
+                            if (!string.IsNullOrEmpty(q.OptionB)) options.Add($"B. {q.OptionB}");
+                            if (!string.IsNullOrEmpty(q.OptionC)) options.Add($"C. {q.OptionC}");
+                            if (!string.IsNullOrEmpty(q.OptionD)) options.Add($"D. {q.OptionD}");
+
+                            worksheet.Cell(row, 2).Value = string.Join(Environment.NewLine, options);
+                            worksheet.Cell(row, 3).Value = q.CorrectOption;
+                            worksheet.Cell(row, 4).Value = q.Explanation;
+
+                            if (!string.IsNullOrEmpty(q.ImageUrl))
+                            {
+                                try
+                                {
+                                    if (Uri.TryCreate(q.ImageUrl, UriKind.Absolute, out var uri)
+                                        && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+                                    {
+                                        sharedHttp ??= httpClientFactory?.CreateClient() ?? new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+                                        var imgBytes = await sharedHttp.GetByteArrayAsync(uri);
+                                        using var imgStream = new MemoryStream(imgBytes);
+                                        worksheet.AddPicture(imgStream).MoveTo(worksheet.Cell(row, 5)).WithSize(100, 100);
+                                        worksheet.Row(row).Height = 80;
+                                    }
+                                    else
+                                    {
+                                        var relPath = q.ImageUrl.StartsWith("/") ? q.ImageUrl.Substring(1) : q.ImageUrl;
+                                        var imgPath = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", relPath.Replace("/", Path.DirectorySeparatorChar.ToString()));
+
+                                        if (System.IO.File.Exists(imgPath))
+                                        {
+                                            worksheet.AddPicture(imgPath).MoveTo(worksheet.Cell(row, 5)).WithSize(100, 100);
+                                            worksheet.Row(row).Height = 80;
+                                        }
+                                        else
+                                        {
+                                            worksheet.Cell(row, 5).Value = "Ảnh không tồn tại";
+                                        }
+                                    }
+                                }
+                                catch
+                                {
+                                    worksheet.Cell(row, 5).Value = "Lỗi tải ảnh";
+                                }
+                            }
+
+                            worksheet.Row(row).Style.Alignment.WrapText = true;
+                            row++;
+                        }
+                    }
+                    finally
+                    {
+                        if (httpClientFactory == null) sharedHttp?.Dispose();
                     }
 
                     worksheet.Column(1).Width = 50;

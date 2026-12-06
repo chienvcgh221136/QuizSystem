@@ -201,6 +201,12 @@ namespace QuizApi.Controllers
                     return NotFound(new { message = "Không tìm thấy câu hỏi để xóa." });
                 }
 
+                bool isUsedInExam = await _context.ExamQuestions.AsNoTracking().AnyAsync(eq => eq.QuestionId == id);
+                if (isUsedInExam)
+                {
+                    return BadRequest(new { message = "Không thể xóa câu hỏi đang được gắn trong đề thi. Vui lòng gỡ câu hỏi khỏi các đề thi trước." });
+                }
+
                 _context.QuestionBank.Remove(question);
                 await _context.SaveChangesAsync();
 

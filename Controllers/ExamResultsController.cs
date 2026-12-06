@@ -74,11 +74,12 @@ namespace QuizApi.Controllers
 
         private Task<ExamResult?> LockExamResultForUpdateAsync(int resultId, int userId, bool trackEntity)
         {
-            var query = _context.ExamResults
-                .FromSqlInterpolated($@"
+            IQueryable<ExamResult> query = _context.Database.IsSqlServer()
+                ? _context.ExamResults.FromSqlInterpolated($@"
                     SELECT *
                     FROM dbo.ExamResults WITH (UPDLOCK, HOLDLOCK)
-                    WHERE ResultId = {resultId} AND UserId = {userId}");
+                    WHERE ResultId = {resultId} AND UserId = {userId}")
+                : _context.ExamResults.Where(r => r.ResultId == resultId && r.UserId == userId);
 
             if (!trackEntity)
             {
@@ -503,13 +504,6 @@ namespace QuizApi.Controllers
                 if (exam == null)
                     return NotFound(new { message = "Không tìm thấy đề thi." });
 
-                bool isAdmin = User.IsInRole("Admin");
-                if (!isAdmin && exam.Status != "Published")
-                    return BadRequest(new { message = "Đề thi này chưa được công bố." });
-
-                if (!exam.TimeLimit.HasValue || exam.TimeLimit.Value <= 0)
-                    return BadRequest(new { message = "Thời gian làm bài của đề thi không hợp lệ." });
-
                 var existing = await _context.ExamResults
                     .AsNoTracking()
                     .FirstOrDefaultAsync(r => r.ExamId == request.ExamId && r.UserId == userId);
@@ -552,6 +546,14 @@ namespace QuizApi.Controllers
                         status = existing.Status
                     });
                 }
+
+                // Chỉ kiểm tra trạng thái Published khi bắt đầu lượt thi MỚI (người đã có phiên In_Progress vẫn được resume)
+                bool isAdmin = User.IsInRole("Admin");
+                if (!isAdmin && exam.Status != "Published")
+                    return BadRequest(new { message = "Đề thi này chưa được công bố." });
+
+                if (!exam.TimeLimit.HasValue || exam.TimeLimit.Value <= 0)
+                    return BadRequest(new { message = "Thời gian làm bài của đề thi không hợp lệ." });
 
                 // Kiểm tra toàn bộ câu hỏi nguồn trước khi mở transaction ghi dữ liệu
                 var examQuestionCount = await _context.ExamQuestions
