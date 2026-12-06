@@ -132,12 +132,15 @@ namespace QuizApi.Services
 
             foreach (var questionId in sortedIds)
             {
-                var progress = await _context.WrongQuestionProgress
-                    .FromSqlInterpolated($@"
-                        SELECT *
-                        FROM dbo.WrongQuestionProgress WITH (UPDLOCK, HOLDLOCK)
-                        WHERE UserId = {userId} AND QuestionId = {questionId}")
-                    .FirstOrDefaultAsync();
+                var progress = _context.Database.IsSqlServer()
+                    ? await _context.WrongQuestionProgress
+                        .FromSqlInterpolated($@"
+                            SELECT *
+                            FROM dbo.WrongQuestionProgress WITH (UPDLOCK, HOLDLOCK)
+                            WHERE UserId = {userId} AND QuestionId = {questionId}")
+                        .FirstOrDefaultAsync()
+                    : await _context.WrongQuestionProgress
+                        .FirstOrDefaultAsync(p => p.UserId == userId && p.QuestionId == questionId);
 
                 // Idempotency check
                 if (progress != null && progress.LastMissedResultId == resultId)
