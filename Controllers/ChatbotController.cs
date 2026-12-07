@@ -30,12 +30,12 @@ namespace QuizApi.Controllers
 
         private static readonly Dictionary<string, string[]> CategoryAliases = new(StringComparer.OrdinalIgnoreCase)
         {
-            { "C#",         new[] { "c#", "csharp", "c sharp" } },
-            { ".NET Core",  new[] { "dotnet", ".net", ".net core", "dotnet core" } },
-            { "IT",         new[] { "công nghệ thông tin", "cntt", "information technology", "it" } },
-            { "SQL Server", new[] { "sql", "sql server", "database", "db", "t-sql", "tsql" } },
-            { "ASP.NET",    new[] { "asp.net", "aspnet", "asp net" } },
-            { "Toán",       new[] { "toán", "math", "toán học", "mathematics" } },
+            { "ASP.NET Core", new[] { "asp.net core", "aspnet core", "asp net core", "asp.net", "aspnet", "asp net" } },
+            { "C#",           new[] { "c#", "csharp", "c sharp" } },
+            { ".NET Core",    new[] { "dotnet", ".net", ".net core", "dotnet core" } },
+            { "IT",           new[] { "công nghệ thông tin", "cntt", "information technology", "it" } },
+            { "SQL",          new[] { "sql", "sql server", "database", "db", "t-sql", "tsql" } },
+            { "Toán",         new[] { "toán", "math", "toán học", "mathematics" } },
         };
 
         private static bool ContainsAlias(string source, string alias)
@@ -293,7 +293,7 @@ namespace QuizApi.Controllers
         /// Trả về canonical key của category (e.g. "C#", ".NET Core", "IT") dựa trên
         /// tên category hoặc alias. Trả về null nếu không nhận ra.
         /// </summary>
-        private static string? ResolveCanonicalCategory(string category)
+        internal static string? ResolveCanonicalCategory(string category)
         {
             if (string.IsNullOrWhiteSpace(category)) return null;
 
@@ -313,7 +313,7 @@ namespace QuizApi.Controllers
             return category.Trim();
         }
 
-        private static bool IsCategoryMatch(string dbCategory, string requestedCategory)
+        internal static bool IsCategoryMatch(string dbCategory, string requestedCategory)
         {
             if (string.IsNullOrWhiteSpace(dbCategory)) return false;
 
@@ -1550,7 +1550,7 @@ IMPORTANT: Do NOT return the entire previous exam when the user asked to add que
             }
         }
 
-        private (string Category, int Count, string Level) ParseExamIntentLocally(string message)
+        internal static (string Category, int Count, string Level) ParseExamIntentLocally(string message)
         {
             var countMatch = System.Text.RegularExpressions.Regex.Match(message, @"(\d+)\s*câu");
             int count = countMatch.Success ? int.Parse(countMatch.Groups[1].Value) : 10;
