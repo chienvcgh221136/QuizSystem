@@ -7,9 +7,11 @@ using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
+using System.Threading;
 using ClosedXML.Excel;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using QuizApi.Models;
 using QuizApi.Services;
@@ -22,6 +24,7 @@ namespace QuizApi.Controllers
     public class QuestionsController : ControllerBase
     {
         private readonly QuizDbContext _context;
+        private static readonly SemaphoreSlim _excelCommitLock = new(1, 1);
 
         public QuestionsController(QuizDbContext context)
         {
@@ -729,8 +732,38 @@ namespace QuizApi.Controllers
             }
 
             var createdImagePaths = new List<string>();
+            bool semaphoreAcquired = false;
             try
             {
+                semaphoreAcquired = await _excelCommitLock.WaitAsync(TimeSpan.FromSeconds(15), HttpContext?.RequestAborted ?? CancellationToken.None);
+                if (!semaphoreAcquired)
+                {
+                    return Conflict(new { message = "Hệ thống đang xử lý một lượt import khác. Vui lòng thử lại sau giây lát." });
+                }
+
+                await using var transaction = await _context.Database.BeginTransactionAsync();
+
+                if (_context.Database.IsSqlServer())
+                {
+                    var dbConn = _context.Database.GetDbConnection();
+                    await using var lockCmd = dbConn.CreateCommand();
+                    lockCmd.Transaction = transaction.GetDbTransaction();
+                    lockCmd.CommandText = @"
+                        DECLARE @res INT;
+                        EXEC @res = sp_getapplock
+                            @Resource = N'QuizApi_QuestionBank_ExcelImportCommit',
+                            @LockMode = N'Exclusive',
+                            @LockOwner = N'Transaction',
+                            @LockTimeout = 15000;
+                        SELECT @res;";
+                    var lockResult = Convert.ToInt32(await lockCmd.ExecuteScalarAsync());
+                    if (lockResult < 0)
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new { message = "Hệ thống đang xử lý một lượt import khác. Vui lòng thử lại sau giây lát." });
+                    }
+                }
+
                 var existingQuestions = await _context.QuestionBank
                     .AsNoTracking()
                     .Where(q => q.IsActive)
@@ -975,8 +1008,6 @@ namespace QuizApi.Controllers
                     });
                 }
 
-                await using var transaction = await _context.Database.BeginTransactionAsync();
-
                 await _context.QuestionBank.AddRangeAsync(toInsert);
                 await _context.SaveChangesAsync();
 
@@ -1013,17 +1044,34 @@ namespace QuizApi.Controllers
                     insertedQuestionIds = toInsert.Select(q => q.QuestionId).ToList()
                 });
             }
+            catch (OperationCanceledException)
+            {
+                CleanupCreatedImages(createdImagePaths);
+                return StatusCode(499, new { message = "Yêu cầu đã bị hủy." });
+            }
             catch (Exception ex)
             {
-                foreach (var path in createdImagePaths)
-                {
-                    try
-                    {
-                        if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
-                    }
-                    catch { /* ignore cleanup error */ }
-                }
+                CleanupCreatedImages(createdImagePaths);
                 return StatusCode(500, new { message = "Lỗi hệ thống khi lưu danh sách câu hỏi.", error = ex.Message });
+            }
+            finally
+            {
+                if (semaphoreAcquired)
+                {
+                    _excelCommitLock.Release();
+                }
+            }
+        }
+
+        private static void CleanupCreatedImages(IEnumerable<string> paths)
+        {
+            foreach (var path in paths)
+            {
+                try
+                {
+                    if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+                }
+                catch { /* ignore cleanup error */ }
             }
         }
     }

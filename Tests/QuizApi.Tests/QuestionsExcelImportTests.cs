@@ -3,9 +3,12 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 using ClosedXML.Excel;
@@ -18,6 +21,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using QuizApi.Controllers;
 using QuizApi.Models;
+using QuizApi.Services;
 using Xunit;
 
 namespace QuizApi.Tests
@@ -908,6 +912,598 @@ namespace QuizApi.Tests
             var json = ToJsonElement(res.Value);
             Assert.Equal(1, json.GetProperty("invalidCount").GetInt32());
             Assert.Equal("invalid", json.GetProperty("rows")[0].GetProperty("status").GetString());
+        }
+
+        private sealed class StubHttpMessageHandler : HttpMessageHandler
+        {
+            private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+            public List<Uri> RequestedUris { get; } = new();
+
+            public StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+            {
+                _responder = responder;
+            }
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                if (request.RequestUri != null)
+                {
+                    RequestedUris.Add(request.RequestUri);
+                }
+                return Task.FromResult(_responder(request));
+            }
+        }
+
+        private static Task<IPAddress[]> PublicDnsStub(string host, CancellationToken _)
+            => Task.FromResult(new[] { IPAddress.Parse("104.18.0.1") });
+
+        [Theory]
+        [InlineData("http://localhost/secret.png")]
+        [InlineData("http://127.0.0.1:8080/secret.png")]
+        [InlineData("http://169.254.169.254/latest/meta-data/")]
+        [InlineData("http://10.0.0.5/internal.png")]
+        [InlineData("http://172.16.0.10/internal.png")]
+        [InlineData("http://192.168.1.1/internal.png")]
+        [InlineData("http://[::1]/loopback.png")]
+        [InlineData("http://internal.local/secret.png")]
+        public async Task ExportQuestions_BlocksLocalhostAndPrivateIpUrls_WithoutMakingHttpRequest(string blockedUrl)
+        {
+            var handler = new StubHttpMessageHandler(_ => throw new InvalidOperationException("HTTP request should not be sent for blocked host."));
+            using var httpClient = new HttpClient(handler);
+
+            var questions = new List<QuestionBank>
+            {
+                new()
+                {
+                    Content = "Câu hỏi SSRF?",
+                    OptionA = "A",
+                    OptionB = "B",
+                    CorrectOption = "A",
+                    Category = "IT",
+                    Level = "Sơ cấp",
+                    ImageUrl = blockedUrl
+                }
+            };
+
+            var bytes = await QuestionExcelHelper.GenerateQuestionsExportWorkbookCoreAsync(
+                questions,
+                webRootPath: Path.GetTempPath(),
+                customHttpClient: httpClient,
+                dnsResolver: PublicDnsStub);
+
+            Assert.Empty(handler.RequestedUris);
+
+            using var wb = new XLWorkbook(new MemoryStream(bytes));
+            var ws = wb.Worksheet("MauNhapCauHoi");
+            Assert.Empty(ws.Pictures);
+            Assert.Equal(blockedUrl, ws.Cell(2, 10).GetFormattedString());
+        }
+
+        [Fact]
+        public async Task ExportQuestions_BlocksDnsResolutionToPrivateIp()
+        {
+            var handler = new StubHttpMessageHandler(_ => throw new InvalidOperationException("Should not connect when DNS resolves to private IP."));
+            using var httpClient = new HttpClient(handler);
+
+            var questions = new List<QuestionBank>
+            {
+                new()
+                {
+                    Content = "Câu hỏi DNS SSRF?",
+                    OptionA = "A",
+                    OptionB = "B",
+                    CorrectOption = "A",
+                    Category = "IT",
+                    Level = "Sơ cấp",
+                    ImageUrl = "https://evil-rebind.example.com/img.png"
+                }
+            };
+
+            var bytes = await QuestionExcelHelper.GenerateQuestionsExportWorkbookCoreAsync(
+                questions,
+                webRootPath: Path.GetTempPath(),
+                customHttpClient: httpClient,
+                dnsResolver: (_, _) => Task.FromResult(new[] { IPAddress.Parse("10.10.10.10") }));
+
+            Assert.Empty(handler.RequestedUris);
+            using var wb = new XLWorkbook(new MemoryStream(bytes));
+            Assert.Empty(wb.Worksheet("MauNhapCauHoi").Pictures);
+        }
+
+        [Theory]
+        [InlineData("http://127.0.0.1/admin.png")]
+        [InlineData("http://169.254.169.254/latest/meta-data/")]
+        [InlineData("http://192.168.0.1/router.png")]
+        public async Task ExportQuestions_BlocksRedirectToInternalAddress(string redirectTarget)
+        {
+            var handler = new StubHttpMessageHandler(req =>
+            {
+                var res = new HttpResponseMessage(HttpStatusCode.Found);
+                res.Headers.Location = new Uri(redirectTarget);
+                return res;
+            });
+            using var httpClient = new HttpClient(handler);
+
+            var questions = new List<QuestionBank>
+            {
+                new()
+                {
+                    Content = "Câu hỏi redirect SSRF?",
+                    OptionA = "A",
+                    OptionB = "B",
+                    CorrectOption = "A",
+                    Category = "IT",
+                    Level = "Sơ cấp",
+                    ImageUrl = "https://cdn.example.com/start.png"
+                }
+            };
+
+            var bytes = await QuestionExcelHelper.GenerateQuestionsExportWorkbookCoreAsync(
+                questions,
+                webRootPath: Path.GetTempPath(),
+                customHttpClient: httpClient,
+                dnsResolver: PublicDnsStub);
+
+            Assert.Single(handler.RequestedUris);
+            Assert.Equal("https://cdn.example.com/start.png", handler.RequestedUris[0].ToString());
+
+            using var wb = new XLWorkbook(new MemoryStream(bytes));
+            var ws = wb.Worksheet("MauNhapCauHoi");
+            Assert.Empty(ws.Pictures);
+            Assert.Equal("https://cdn.example.com/start.png", ws.Cell(2, 10).GetFormattedString());
+        }
+
+        [Fact]
+        public async Task ExportQuestions_RejectsExternalImageExceedingMaxSize()
+        {
+            var oversizedPayload = new byte[QuestionExcelHelper.MaxImageBytes + 1024];
+            // Add PNG header so only size limit rejects it
+            oversizedPayload[0] = 0x89;
+            oversizedPayload[1] = 0x50;
+            oversizedPayload[2] = 0x4E;
+            oversizedPayload[3] = 0x47;
+
+            var handler = new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(oversizedPayload)
+            });
+            using var httpClient = new HttpClient(handler);
+
+            var questions = new List<QuestionBank>
+            {
+                new()
+                {
+                    Content = "Câu hỏi ảnh quá lớn?",
+                    OptionA = "A",
+                    OptionB = "B",
+                    CorrectOption = "A",
+                    Category = "IT",
+                    Level = "Sơ cấp",
+                    ImageUrl = "https://res.cloudinary.com/demo/image/upload/huge.png"
+                }
+            };
+
+            var bytes = await QuestionExcelHelper.GenerateQuestionsExportWorkbookCoreAsync(
+                questions,
+                webRootPath: Path.GetTempPath(),
+                customHttpClient: httpClient,
+                dnsResolver: PublicDnsStub);
+
+            using var wb = new XLWorkbook(new MemoryStream(bytes));
+            var ws = wb.Worksheet("MauNhapCauHoi");
+            Assert.Empty(ws.Pictures);
+            Assert.Equal("https://res.cloudinary.com/demo/image/upload/huge.png", ws.Cell(2, 10).GetFormattedString());
+        }
+
+        [Fact]
+        public async Task ExportQuestions_EmbedsValidExternalCloudinaryImage()
+        {
+            var pngBytes = Convert.FromBase64String(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+
+            var handler = new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(pngBytes)
+            });
+            using var httpClient = new HttpClient(handler);
+
+            var questions = new List<QuestionBank>
+            {
+                new()
+                {
+                    Content = "Câu hỏi Cloudinary hợp lệ?",
+                    OptionA = "A",
+                    OptionB = "B",
+                    CorrectOption = "A",
+                    Category = "IT",
+                    Level = "Sơ cấp",
+                    ImageUrl = "https://res.cloudinary.com/demo/image/upload/sample.png"
+                }
+            };
+
+            var bytes = await QuestionExcelHelper.GenerateQuestionsExportWorkbookCoreAsync(
+                questions,
+                webRootPath: Path.GetTempPath(),
+                customHttpClient: httpClient,
+                dnsResolver: PublicDnsStub);
+
+            Assert.Single(handler.RequestedUris);
+            using var wb = new XLWorkbook(new MemoryStream(bytes));
+            var ws = wb.Worksheet("MauNhapCauHoi");
+            Assert.Single(ws.Pictures);
+        }
+
+        [Fact]
+        public async Task PreviewExcelImport_RejectsZipBombSingleEntryExceedingLimit()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            var controller = CreateController(db);
+
+            // Tạo file ZIP nhỏ (~30KB nén) nhưng giải nén ra > 25MB (26MB zeros)
+            var zipMs = new MemoryStream();
+            using (var archive = new ZipArchive(zipMs, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                var entry = archive.CreateEntry("xl/sharedStrings.xml", CompressionLevel.Optimal);
+                using var es = entry.Open();
+                var chunk = new byte[1024 * 1024];
+                for (int i = 0; i < 26; i++)
+                {
+                    es.Write(chunk, 0, chunk.Length);
+                }
+            }
+            zipMs.Position = 0;
+            Assert.True(zipMs.Length < QuestionExcelHelper.MaxImportFileBytes);
+
+            var formFile = new FormFile(zipMs, 0, zipMs.Length, "file", "zipbomb.xlsx");
+            var badReq = Assert.IsType<BadRequestObjectResult>(await controller.PreviewExcelImport(formFile));
+            var msg = ToJsonElement(badReq.Value).GetProperty("message").GetString();
+            Assert.Contains("25MB", msg);
+        }
+
+        [Fact]
+        public async Task PreviewExcelImport_RejectsZipWithExcessiveEntryCount()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            var controller = CreateController(db);
+
+            var zipMs = new MemoryStream();
+            using (var archive = new ZipArchive(zipMs, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                for (int i = 0; i <= QuestionExcelHelper.MaxZipEntryCount; i++)
+                {
+                    var entry = archive.CreateEntry($"xl/media/empty_{i}.txt", CompressionLevel.Optimal);
+                    using var es = entry.Open();
+                    es.WriteByte((byte)'x');
+                }
+            }
+            zipMs.Position = 0;
+
+            var formFile = new FormFile(zipMs, 0, zipMs.Length, "file", "many_entries.xlsx");
+            var badReq = Assert.IsType<BadRequestObjectResult>(await controller.PreviewExcelImport(formFile));
+            var msg = ToJsonElement(badReq.Value).GetProperty("message").GetString();
+            Assert.Contains("quá nhiều thành phần nén", msg);
+        }
+
+        [Fact]
+        public async Task CommitExcelImport_ConcurrentRequests_DoNotInsertDuplicates()
+        {
+            await using var conn = CreateConnection();
+            await using var db1 = CreateContext(conn);
+            await using var db2 = CreateContext(conn);
+            var controller1 = CreateController(db1);
+            var controller2 = CreateController(db2);
+
+            var req = new CommitExcelImportRequest
+            {
+                Items = new List<ExcelImportCommitItem>
+                {
+                    new()
+                    {
+                        Content = "Câu hỏi đồng thời 1?",
+                        OptionA = "A",
+                        OptionB = "B",
+                        CorrectOption = "A",
+                        Category = "IT",
+                        Level = "Sơ cấp"
+                    }
+                }
+            };
+
+            var results = await Task.WhenAll(
+                controller1.CommitExcelImport(req),
+                controller2.CommitExcelImport(req));
+
+            var insertedCounts = results
+                .Select(r => ToJsonElement(Assert.IsType<OkObjectResult>(r).Value).GetProperty("insertedCount").GetInt32())
+                .ToList();
+
+            Assert.Equal(1, insertedCounts.Sum());
+            Assert.Equal(1, await db1.QuestionBank.CountAsync());
+        }
+
+        private sealed class StreamingChunkedContent : HttpContent
+        {
+            private readonly int _chunkSize;
+            private readonly int _totalChunks;
+            public long BytesRead { get; private set; }
+
+            public StreamingChunkedContent(int chunkSize, int totalChunks)
+            {
+                _chunkSize = chunkSize;
+                _totalChunks = totalChunks;
+            }
+
+            protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+                => throw new NotSupportedException();
+
+            protected override Task<Stream> CreateContentReadStreamAsync()
+                => Task.FromResult<Stream>(new ChunkedStream(this));
+
+            protected override bool TryComputeLength(out long length)
+            {
+                length = 0;
+                return false; // Simulate missing/chunked Content-Length
+            }
+
+            private sealed class ChunkedStream : Stream
+            {
+                private readonly StreamingChunkedContent _owner;
+                private int _chunkIndex;
+
+                public ChunkedStream(StreamingChunkedContent owner) => _owner = owner;
+
+                public override bool CanRead => true;
+                public override bool CanSeek => false;
+                public override bool CanWrite => false;
+                public override long Length => throw new NotSupportedException();
+                public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+                public override void Flush() { }
+                public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+                public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+                public override void SetLength(long value) => throw new NotSupportedException();
+                public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+                public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+                {
+                    if (_chunkIndex >= _owner._totalChunks) return ValueTask.FromResult(0);
+                    int toWrite = Math.Min(buffer.Length, _owner._chunkSize);
+                    buffer.Span[..toWrite].Fill(0x41);
+                    if (_chunkIndex == 0 && toWrite >= 4)
+                    {
+                        buffer.Span[0] = 0x89;
+                        buffer.Span[1] = 0x50;
+                        buffer.Span[2] = 0x4E;
+                        buffer.Span[3] = 0x47;
+                    }
+                    _chunkIndex++;
+                    _owner.BytesRead += toWrite;
+                    return ValueTask.FromResult(toWrite);
+                }
+            }
+        }
+
+        [Fact]
+        public async Task ExportQuestions_AbortsStreamingResponseExceedingMaxSize_WhenContentLengthMissing()
+        {
+            // 100MB stream, must abort right after > 5MB without reading the full 100MB
+            var chunkedContent = new StreamingChunkedContent(chunkSize: 1024 * 1024, totalChunks: 1280);
+            var handler = new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = chunkedContent
+            });
+            using var httpClient = new HttpClient(handler);
+
+            var result = await QuestionExcelHelper.DownloadSafeExternalImageAsync(
+                new Uri("https://cdn.example.com/stream.png"),
+                httpClient,
+                PublicDnsStub);
+
+            Assert.Null(result);
+            Assert.True(
+                chunkedContent.BytesRead <= QuestionExcelHelper.MaxImageBytes + 81920,
+                $"Stream should have aborted near 5MB, but read {chunkedContent.BytesRead} bytes.");
+        }
+
+        [Fact]
+        public async Task CreateSafeExternalImageHttpClient_ConnectCallback_BlocksDnsRebindingToPrivateIp()
+        {
+            int dnsCalls = 0;
+            Task<IPAddress[]> RebindingDns(string host, CancellationToken _)
+            {
+                int call = Interlocked.Increment(ref dnsCalls);
+                // 1st call (pre-flight) returns public IP; 2nd call (ConnectCallback) rebinds to loopback
+                return Task.FromResult(new[]
+                {
+                    call == 1 ? IPAddress.Parse("93.184.216.34") : IPAddress.Loopback
+                });
+            }
+
+            using var safeClient = QuestionExcelHelper.CreateSafeExternalImageHttpClient(RebindingDns);
+            var ex = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                QuestionExcelHelper.DownloadSafeExternalImageAsync(
+                    new Uri("http://rebind-test.example.com/img.png"),
+                    safeClient,
+                    RebindingDns));
+
+            var inner = Assert.IsType<InvalidOperationException>(ex.InnerException);
+            Assert.Contains("chống SSRF", inner.Message);
+            Assert.Equal(2, dnsCalls);
+        }
+
+        [Fact]
+        public async Task PreviewExcelImport_RejectsZipBombTotalUncompressedExceeding100MB()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            var controller = CreateController(db);
+
+            // 5 entries x 22MB = 110MB uncompressed (> 100MB limit), each < 25MB single entry limit
+            var zipMs = new MemoryStream();
+            using (var archive = new ZipArchive(zipMs, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                var chunk = new byte[1024 * 1024];
+                for (int e = 0; e < 5; e++)
+                {
+                    var entry = archive.CreateEntry($"xl/media/pad_{e}.bin", CompressionLevel.Optimal);
+                    using var es = entry.Open();
+                    for (int i = 0; i < 22; i++)
+                    {
+                        es.Write(chunk, 0, chunk.Length);
+                    }
+                }
+            }
+            zipMs.Position = 0;
+            Assert.True(zipMs.Length < QuestionExcelHelper.MaxImportFileBytes);
+
+            var formFile = new FormFile(zipMs, 0, zipMs.Length, "file", "total_bomb.xlsx");
+            var badReq = Assert.IsType<BadRequestObjectResult>(await controller.PreviewExcelImport(formFile));
+            var msg = ToJsonElement(badReq.Value).GetProperty("message").GetString();
+            Assert.Contains("100MB", msg);
+        }
+
+        [Fact]
+        public async Task ExportQuestions_ValidLocalImage_WorksWithAndWithoutTrailingWebRootSeparator()
+        {
+            var pngBytes = Convert.FromBase64String(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+
+            var tempRoot = Path.Combine(Path.GetTempPath(), $"quiz_export_valid_{Guid.NewGuid():N}");
+            var uploadsDir = Path.Combine(tempRoot, "uploads", "question-images");
+            Directory.CreateDirectory(uploadsDir);
+            var imgFile = Path.Combine(uploadsDir, "sample.png");
+            await File.WriteAllBytesAsync(imgFile, pngBytes);
+
+            try
+            {
+                var questions = new List<QuestionBank>
+                {
+                    new()
+                    {
+                        Content = "Câu hỏi ảnh local?",
+                        OptionA = "A",
+                        OptionB = "B",
+                        CorrectOption = "A",
+                        Category = "IT",
+                        Level = "Sơ cấp",
+                        ImageUrl = "/uploads/question-images/sample.png"
+                    }
+                };
+
+                // 1) webRoot WITHOUT trailing separator
+                var bytesNoSep = await QuestionExcelHelper.GenerateQuestionsExportWorkbookAsync(
+                    questions,
+                    webRootPath: tempRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                using (var wb1 = new XLWorkbook(new MemoryStream(bytesNoSep)))
+                {
+                    Assert.Single(wb1.Worksheet("MauNhapCauHoi").Pictures);
+                }
+
+                // 2) webRoot WITH trailing separator
+                var bytesWithSep = await QuestionExcelHelper.GenerateQuestionsExportWorkbookAsync(
+                    questions,
+                    webRootPath: tempRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar);
+                using (var wb2 = new XLWorkbook(new MemoryStream(bytesWithSep)))
+                {
+                    Assert.Single(wb2.Worksheet("MauNhapCauHoi").Pictures);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+
+        [Theory]
+        [InlineData("/uploads/../../outside.png")]
+        [InlineData("../outside.png")]
+        [InlineData(@"\uploads\..\..\outside.png")]
+        [InlineData(@"..\outside.png")]
+        [InlineData("/uploads/../../{SIBLING_DIR}/outside.png")]
+        public async Task ExportQuestions_BlocksLocalPathTraversalAndSiblingPrefixEscape(string traversalTemplate)
+        {
+            var pngBytes = Convert.FromBase64String(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+
+            var parentDir = Path.Combine(Path.GetTempPath(), $"quiz_trav_{Guid.NewGuid():N}");
+            var webRoot = Path.Combine(parentDir, "wwwroot");
+            var siblingDirName = "wwwroot_secret";
+            var siblingDir = Path.Combine(parentDir, siblingDirName);
+            Directory.CreateDirectory(Path.Combine(webRoot, "uploads"));
+            Directory.CreateDirectory(siblingDir);
+
+            // Place real PNGs outside webRoot (in parentDir and in siblingDir sharing "wwwroot" prefix)
+            await File.WriteAllBytesAsync(Path.Combine(parentDir, "outside.png"), pngBytes);
+            await File.WriteAllBytesAsync(Path.Combine(siblingDir, "outside.png"), pngBytes);
+
+            try
+            {
+                var imageUrl = traversalTemplate.Replace("{SIBLING_DIR}", siblingDirName);
+                var questions = new List<QuestionBank>
+                {
+                    new()
+                    {
+                        Content = "Câu hỏi path traversal?",
+                        OptionA = "A",
+                        OptionB = "B",
+                        CorrectOption = "A",
+                        Category = "IT",
+                        Level = "Sơ cấp",
+                        ImageUrl = imageUrl
+                    }
+                };
+
+                var bytes = await QuestionExcelHelper.GenerateQuestionsExportWorkbookAsync(questions, webRootPath: webRoot);
+                using var wb = new XLWorkbook(new MemoryStream(bytes));
+                var ws = wb.Worksheet("MauNhapCauHoi");
+                Assert.Empty(ws.Pictures);
+                Assert.Equal("Ảnh không tồn tại", ws.Cell(2, 10).GetFormattedString());
+            }
+            finally
+            {
+                if (Directory.Exists(parentDir)) Directory.Delete(parentDir, recursive: true);
+            }
+        }
+
+        [Fact]
+        public async Task ExportQuestions_BlocksRootedLocalImagePathOutsideWebRoot()
+        {
+            var pngBytes = Convert.FromBase64String(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+
+            var parentDir = Path.Combine(Path.GetTempPath(), $"quiz_rooted_{Guid.NewGuid():N}");
+            var webRoot = Path.Combine(parentDir, "wwwroot");
+            var outsideFile = Path.Combine(parentDir, "rooted_outside.png");
+            Directory.CreateDirectory(webRoot);
+            await File.WriteAllBytesAsync(outsideFile, pngBytes);
+
+            try
+            {
+                var questions = new List<QuestionBank>
+                {
+                    new()
+                    {
+                        Content = "Câu hỏi rooted path?",
+                        OptionA = "A",
+                        OptionB = "B",
+                        CorrectOption = "A",
+                        Category = "IT",
+                        Level = "Sơ cấp",
+                        ImageUrl = outsideFile
+                    }
+                };
+
+                var bytes = await QuestionExcelHelper.GenerateQuestionsExportWorkbookAsync(questions, webRootPath: webRoot);
+                using var wb = new XLWorkbook(new MemoryStream(bytes));
+                var ws = wb.Worksheet("MauNhapCauHoi");
+                Assert.Empty(ws.Pictures);
+                Assert.Equal("Ảnh không tồn tại", ws.Cell(2, 10).GetFormattedString());
+            }
+            finally
+            {
+                if (Directory.Exists(parentDir)) Directory.Delete(parentDir, recursive: true);
+            }
         }
     }
 }

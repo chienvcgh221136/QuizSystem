@@ -3,10 +3,14 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 using System.Xml.Linq;
 using ClosedXML.Excel;
 using QuizApi.Models;
@@ -67,6 +71,11 @@ namespace QuizApi.Services
         public const long MaxImportFileBytes = 20 * 1024 * 1024;
         public const int MaxImageBytes = 5 * 1024 * 1024;
         public const int MaxExamQuestionCount = 100;
+        public const int MaxZipEntryCount = 2000;
+        public const long MaxZipTotalUncompressedBytes = 100 * 1024 * 1024;
+        public const long MaxZipSingleEntryBytes = 25 * 1024 * 1024;
+        private const int MaxExternalImageRedirects = 3;
+        private static readonly TimeSpan ExternalImageTimeout = TimeSpan.FromSeconds(8);
 
         private static readonly Dictionary<string, string> CategoryCanonicalMap = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -396,10 +405,25 @@ namespace QuizApi.Services
             return stream.ToArray();
         }
 
-        public static async Task<byte[]> GenerateQuestionsExportWorkbookAsync(
+        public static Task<byte[]> GenerateQuestionsExportWorkbookAsync(
             IReadOnlyList<QuestionBank> questions,
             string? webRootPath = null,
             IHttpClientFactory? httpClientFactory = null)
+        {
+            return GenerateQuestionsExportWorkbookCoreAsync(
+                questions,
+                webRootPath,
+                httpClientFactory,
+                customHttpClient: null,
+                dnsResolver: null);
+        }
+
+        internal static async Task<byte[]> GenerateQuestionsExportWorkbookCoreAsync(
+            IReadOnlyList<QuestionBank> questions,
+            string? webRootPath = null,
+            IHttpClientFactory? httpClientFactory = null,
+            HttpClient? customHttpClient = null,
+            Func<string, CancellationToken, Task<IPAddress[]>>? dnsResolver = null)
         {
             using var workbook = new XLWorkbook();
 
@@ -410,7 +434,7 @@ namespace QuizApi.Services
                 ? Path.Combine(Directory.GetCurrentDirectory(), "wwwroot")
                 : webRootPath;
 
-            HttpClient? sharedHttp = null;
+            HttpClient? ownedSafeHttp = null;
             try
             {
                 int row = 2;
@@ -435,22 +459,37 @@ namespace QuizApi.Services
                             byte[]? imgBytes = null;
                             if (isExternalUrl && uri != null)
                             {
-                                sharedHttp ??= httpClientFactory?.CreateClient() ?? new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
-                                imgBytes = await sharedHttp.GetByteArrayAsync(uri);
+                                var httpClient = customHttpClient ?? (ownedSafeHttp ??= CreateSafeExternalImageHttpClient(dnsResolver));
+                                imgBytes = await DownloadSafeExternalImageAsync(uri, httpClient, dnsResolver);
                             }
                             else
                             {
-                                var relPath = q.ImageUrl.StartsWith("/") ? q.ImageUrl[1..] : q.ImageUrl;
-                                var imgPath = Path.Combine(
-                                    effectiveWebRoot,
-                                    relPath.Replace('/', Path.DirectorySeparatorChar));
-                                if (File.Exists(imgPath))
+                                var relPath = q.ImageUrl.TrimStart('/', '\\');
+                                var normalizedWebRoot = Path.GetFullPath(effectiveWebRoot)
+                                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                                    + Path.DirectorySeparatorChar;
+                                var pathComparison = OperatingSystem.IsWindows()
+                                    ? StringComparison.OrdinalIgnoreCase
+                                    : StringComparison.Ordinal;
+                                var imgPath = Path.GetFullPath(Path.Combine(
+                                    normalizedWebRoot,
+                                    relPath.Replace('/', Path.DirectorySeparatorChar)
+                                           .Replace('\\', Path.DirectorySeparatorChar)));
+                                if (imgPath.StartsWith(normalizedWebRoot, pathComparison) &&
+                                    File.Exists(imgPath))
                                 {
-                                    imgBytes = await File.ReadAllBytesAsync(imgPath);
+                                    var fileInfo = new FileInfo(imgPath);
+                                    var linkTarget = fileInfo.ResolveLinkTarget(returnFinalTarget: true);
+                                    bool safeTarget = linkTarget == null ||
+                                        Path.GetFullPath(linkTarget.FullName).StartsWith(normalizedWebRoot, pathComparison);
+                                    if (safeTarget && fileInfo.Length > 0 && fileInfo.Length <= MaxImageBytes)
+                                    {
+                                        imgBytes = await File.ReadAllBytesAsync(imgPath);
+                                    }
                                 }
                             }
 
-                            if (imgBytes != null && imgBytes.Length > 0)
+                            if (imgBytes != null && imgBytes.Length > 0 && TryDetectImageFormat(imgBytes, out _, out _))
                             {
                                 using var imgStream = new MemoryStream(imgBytes);
                                 ws.AddPicture(imgStream)
@@ -475,7 +514,7 @@ namespace QuizApi.Services
             }
             finally
             {
-                if (httpClientFactory == null) sharedHttp?.Dispose();
+                ownedSafeHttp?.Dispose();
             }
 
             AddGuideSheet(workbook);
@@ -483,6 +522,256 @@ namespace QuizApi.Services
             using var stream = new MemoryStream();
             workbook.SaveAs(stream);
             return stream.ToArray();
+        }
+
+        internal static HttpClient CreateSafeExternalImageHttpClient(
+            Func<string, CancellationToken, Task<IPAddress[]>>? dnsResolver = null)
+        {
+            var handler = new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false,
+                ConnectTimeout = TimeSpan.FromSeconds(5),
+                ConnectCallback = async (context, cancellationToken) =>
+                {
+                    var host = context.DnsEndPoint.Host;
+                    var addresses = await ResolveAndValidateHostIpsAsync(host, dnsResolver, cancellationToken);
+
+                    Exception? lastException = null;
+                    foreach (var ip in addresses)
+                    {
+                        var socket = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+                        {
+                            NoDelay = true
+                        };
+                        try
+                        {
+                            await socket.ConnectAsync(new IPEndPoint(ip, context.DnsEndPoint.Port), cancellationToken);
+                            return new NetworkStream(socket, ownsSocket: true);
+                        }
+                        catch (Exception ex)
+                        {
+                            lastException = ex;
+                            socket.Dispose();
+                        }
+                    }
+
+                    throw lastException ?? new HttpRequestException($"Không thể kết nối tới host '{host}'.");
+                }
+            };
+
+            return new HttpClient(handler)
+            {
+                Timeout = ExternalImageTimeout
+            };
+        }
+
+        internal static bool IsBlockedIpAddress(IPAddress address)
+        {
+            if (address.IsIPv4MappedToIPv6)
+            {
+                address = address.MapToIPv4();
+            }
+
+            if (IPAddress.IsLoopback(address) ||
+                address.Equals(IPAddress.Any) ||
+                address.Equals(IPAddress.IPv6Any) ||
+                address.Equals(IPAddress.None) ||
+                address.Equals(IPAddress.Broadcast) ||
+                address.Equals(IPAddress.IPv6None) ||
+                address.Equals(IPAddress.IPv6Loopback))
+            {
+                return true;
+            }
+
+            if (address.AddressFamily == AddressFamily.InterNetwork)
+            {
+                var bytes = address.GetAddressBytes();
+                byte b0 = bytes[0];
+                byte b1 = bytes[1];
+                byte b2 = bytes[2];
+
+                if (b0 == 0) return true; // 0.0.0.0/8
+                if (b0 == 10) return true; // 10.0.0.0/8 (RFC 1918)
+                if (b0 == 100 && b1 >= 64 && b1 <= 127) return true; // 100.64.0.0/10 (CGNAT)
+                if (b0 == 127) return true; // 127.0.0.0/8 (loopback)
+                if (b0 == 169 && b1 == 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+                if (b0 == 172 && b1 >= 16 && b1 <= 31) return true; // 172.16.0.0/12 (RFC 1918)
+                if (b0 == 192 && b1 == 0 && b2 == 0) return true; // 192.0.0.0/24
+                if (b0 == 192 && b1 == 0 && b2 == 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+                if (b0 == 192 && b1 == 168) return true; // 192.168.0.0/16 (RFC 1918)
+                if (b0 == 198 && (b1 == 18 || b1 == 19)) return true; // 198.18.0.0/15 (benchmarking)
+                if (b0 == 198 && b1 == 51 && b2 == 100) return true; // 198.51.100.0/24 (TEST-NET-2)
+                if (b0 == 203 && b1 == 0 && b2 == 113) return true; // 203.0.113.0/24 (TEST-NET-3)
+                if (b0 >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
+                return false;
+            }
+
+            if (address.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                if (address.IsIPv6LinkLocal ||
+                    address.IsIPv6Multicast ||
+                    address.IsIPv6SiteLocal ||
+                    address.IsIPv6Teredo ||
+                    address.IsIPv6UniqueLocal)
+                {
+                    return true;
+                }
+
+                var bytes = address.GetAddressBytes();
+                // fc00::/7 (Unique Local)
+                if ((bytes[0] & 0xFE) == 0xFC) return true;
+                // fe80::/10 (Link-local)
+                if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) return true;
+                // ff00::/8 (Multicast)
+                if (bytes[0] == 0xFF) return true;
+                // 2001:db8::/32 (Documentation)
+                if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8) return true;
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsBlockedHostName(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return true;
+            var trimmed = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (trimmed == "localhost" ||
+                trimmed.EndsWith(".localhost", StringComparison.Ordinal) ||
+                trimmed.EndsWith(".local", StringComparison.Ordinal) ||
+                trimmed.EndsWith(".internal", StringComparison.Ordinal) ||
+                trimmed.EndsWith(".arpa", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            // Single-label non-IP hostnames (e.g. "redis", "sqlserver", "metadata")
+            if (!IPAddress.TryParse(trimmed, out _) && !trimmed.Contains('.', StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        internal static async Task<IPAddress[]> ResolveAndValidateHostIpsAsync(
+            string host,
+            Func<string, CancellationToken, Task<IPAddress[]>>? dnsResolver = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (IsBlockedHostName(host))
+            {
+                throw new InvalidOperationException($"Host '{host}' bị chặn vì thuộc phạm vi nội bộ.");
+            }
+
+            IPAddress[] addresses;
+            if (IPAddress.TryParse(host, out var literalIp))
+            {
+                addresses = new[] { literalIp };
+            }
+            else
+            {
+                addresses = dnsResolver != null
+                    ? await dnsResolver(host, cancellationToken)
+                    : await Dns.GetHostAddressesAsync(host, cancellationToken);
+            }
+
+            if (addresses == null || addresses.Length == 0)
+            {
+                throw new InvalidOperationException($"Không thể phân giải địa chỉ IP cho '{host}'.");
+            }
+
+            foreach (var ip in addresses)
+            {
+                if (IsBlockedIpAddress(ip))
+                {
+                    throw new InvalidOperationException($"Địa chỉ IP '{ip}' của host '{host}' bị chặn để chống SSRF.");
+                }
+            }
+
+            return addresses;
+        }
+
+        internal static async Task<byte[]?> DownloadSafeExternalImageAsync(
+            Uri initialUri,
+            HttpClient httpClient,
+            Func<string, CancellationToken, Task<IPAddress[]>>? dnsResolver = null,
+            CancellationToken cancellationToken = default)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(ExternalImageTimeout);
+
+            var currentUri = initialUri;
+            for (int hop = 0; hop <= MaxExternalImageRedirects; hop++)
+            {
+                if (currentUri == null ||
+                    !currentUri.IsAbsoluteUri ||
+                    (currentUri.Scheme != Uri.UriSchemeHttp && currentUri.Scheme != Uri.UriSchemeHttps) ||
+                    !string.IsNullOrEmpty(currentUri.UserInfo))
+                {
+                    return null;
+                }
+
+                await ResolveAndValidateHostIpsAsync(currentUri.DnsSafeHost, dnsResolver, cts.Token);
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
+                using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+
+                int statusCode = (int)response.StatusCode;
+                if (statusCode is 301 or 302 or 303 or 307 or 308)
+                {
+                    if (hop == MaxExternalImageRedirects) return null;
+                    var location = response.Headers.Location;
+                    if (location == null) return null;
+                    currentUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+                    continue;
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    return null;
+                }
+
+                if (response.Content.Headers.ContentLength.HasValue &&
+                    response.Content.Headers.ContentLength.Value > MaxImageBytes)
+                {
+                    return null;
+                }
+
+                await using var responseStream = await response.Content.ReadAsStreamAsync(cts.Token);
+                var bytes = await ReadStreamBytesWithLimitAsync(responseStream, MaxImageBytes, cts.Token);
+                if (bytes == null || bytes.Length == 0 || !TryDetectImageFormat(bytes, out _, out _))
+                {
+                    return null;
+                }
+
+                return bytes;
+            }
+
+            return null;
+        }
+
+        private static async Task<byte[]?> ReadStreamBytesWithLimitAsync(
+            Stream stream,
+            int maxBytes,
+            CancellationToken cancellationToken)
+        {
+            var buffer = new byte[81920];
+            using var ms = new MemoryStream();
+            int totalRead = 0;
+            while (true)
+            {
+                int read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken);
+                if (read == 0) break;
+
+                totalRead += read;
+                if (totalRead > maxBytes)
+                {
+                    return null;
+                }
+                ms.Write(buffer, 0, read);
+            }
+            return ms.ToArray();
         }
 
         private static string NormalizeHeaderKey(string? raw)
@@ -558,6 +847,124 @@ namespace QuizApi.Services
             return string.Join('/', stack.Reverse());
         }
 
+        private static readonly XmlReaderSettings SafeXmlReaderSettings = new()
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            MaxCharactersFromEntities = 0,
+            MaxCharactersInDocument = 20_000_000
+        };
+
+        private static XDocument LoadSafeXmlDocument(Stream stream)
+        {
+            using var reader = XmlReader.Create(stream, SafeXmlReaderSettings);
+            return XDocument.Load(reader);
+        }
+
+        private static bool TryCopyStreamWithLimit(Stream source, Stream destination, long maxBytes)
+        {
+            var buffer = new byte[81920];
+            long total = 0;
+            while (true)
+            {
+                int read = source.Read(buffer, 0, buffer.Length);
+                if (read == 0) break;
+                total += read;
+                if (total > maxBytes) return false;
+                destination.Write(buffer, 0, read);
+            }
+            return true;
+        }
+
+        private static byte[] ReadBytesCapped(Stream source, int maxBytes)
+        {
+            var buffer = new byte[81920];
+            using var ms = new MemoryStream();
+            int total = 0;
+            while (true)
+            {
+                int toRead = Math.Min(buffer.Length, maxBytes - total);
+                if (toRead <= 0) break;
+                int read = source.Read(buffer, 0, toRead);
+                if (read == 0) break;
+                ms.Write(buffer, 0, read);
+                total += read;
+            }
+            return ms.ToArray();
+        }
+
+        internal static bool ValidateExcelZipArchive(Stream zipStream, out string? errorMessage)
+        {
+            errorMessage = null;
+            try
+            {
+                zipStream.Position = 0;
+                using var archive = new ZipArchive(zipStream, ZipArchiveMode.Read, leaveOpen: true);
+
+                if (archive.Entries.Count == 0)
+                {
+                    errorMessage = "File Excel không hợp lệ hoặc không chứa dữ liệu.";
+                    return false;
+                }
+
+                if (archive.Entries.Count > MaxZipEntryCount)
+                {
+                    errorMessage = $"File Excel chứa quá nhiều thành phần nén ({archive.Entries.Count} > {MaxZipEntryCount}) và đã bị từ chối.";
+                    return false;
+                }
+
+                long totalUncompressed = 0;
+                var scratch = new byte[81920];
+
+                foreach (var entry in archive.Entries)
+                {
+                    if (entry.Length > MaxZipSingleEntryBytes)
+                    {
+                        errorMessage = "Một thành phần trong file Excel vượt quá dung lượng giải nén tối đa cho phép (25MB).";
+                        return false;
+                    }
+
+                    // Stream-read actual decompressed bytes to defeat spoofed ZIP header sizes
+                    long entryActual = 0;
+                    using var entryStream = entry.Open();
+                    while (true)
+                    {
+                        int read = entryStream.Read(scratch, 0, scratch.Length);
+                        if (read == 0) break;
+                        entryActual += read;
+                        if (entryActual > MaxZipSingleEntryBytes)
+                        {
+                            errorMessage = "Một thành phần trong file Excel vượt quá dung lượng giải nén tối đa cho phép (25MB).";
+                            return false;
+                        }
+
+                        totalUncompressed += read;
+                        if (totalUncompressed > MaxZipTotalUncompressedBytes)
+                        {
+                            errorMessage = "Tổng dung lượng giải nén của file Excel vượt quá giới hạn an toàn (100MB).";
+                            return false;
+                        }
+                    }
+                }
+
+                return true;
+            }
+            catch (InvalidDataException)
+            {
+                errorMessage = "File Excel không đúng định dạng nén .xlsx hoặc đã bị hỏng.";
+                return false;
+            }
+            catch (Exception)
+            {
+                errorMessage = "Không thể kiểm tra cấu trúc nén của file Excel.";
+                return false;
+            }
+            finally
+            {
+                if (zipStream.CanSeek) zipStream.Position = 0;
+            }
+        }
+
         /// <summary>
         /// Trích xuất ảnh chèn theo kiểu Excel 365 "Place in Cell" (xl/metadata.xml + xl/richData/*).
         /// </summary>
@@ -587,8 +994,8 @@ namespace QuizApi.Services
                 }
 
                 XDocument wbDoc, wbRelsDoc;
-                using (var s = workbookEntry.Open()) wbDoc = XDocument.Load(s);
-                using (var s = workbookRelsEntry.Open()) wbRelsDoc = XDocument.Load(s);
+                using (var s = workbookEntry.Open()) wbDoc = LoadSafeXmlDocument(s);
+                using (var s = workbookRelsEntry.Open()) wbRelsDoc = LoadSafeXmlDocument(s);
 
                 var sheetElem = wbDoc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "sheet" &&
@@ -610,7 +1017,7 @@ namespace QuizApi.Services
                 if (sheetEntry == null) return result;
 
                 XDocument richRelRelsDoc;
-                using (var s = richRelRelsEntry.Open()) richRelRelsDoc = XDocument.Load(s);
+                using (var s = richRelRelsEntry.Open()) richRelRelsDoc = LoadSafeXmlDocument(s);
                 var relIdToTarget = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (var rel in richRelRelsDoc.Descendants().Where(e => e.Name.LocalName == "Relationship"))
                 {
@@ -623,7 +1030,7 @@ namespace QuizApi.Services
                 }
 
                 XDocument richRelDoc;
-                using (var s = richRelEntry.Open()) richRelDoc = XDocument.Load(s);
+                using (var s = richRelEntry.Open()) richRelDoc = LoadSafeXmlDocument(s);
                 var relIdxToRid = richRelDoc.Descendants()
                     .Where(e => e.Name.LocalName == "rel")
                     .Select(e => e.Attributes().FirstOrDefault(a => a.Name.LocalName == "id")?.Value ?? string.Empty)
@@ -635,7 +1042,7 @@ namespace QuizApi.Services
                 if (structEntry != null)
                 {
                     XDocument structDoc;
-                    using (var s = structEntry.Open()) structDoc = XDocument.Load(s);
+                    using (var s = structEntry.Open()) structDoc = LoadSafeXmlDocument(s);
                     var structs = structDoc.Descendants().Where(e => e.Name.LocalName == "s").ToList();
                     for (int si = 0; si < structs.Count; si++)
                     {
@@ -652,11 +1059,11 @@ namespace QuizApi.Services
                 }
 
                 XDocument richValDoc;
-                using (var s = richValueEntry.Open()) richValDoc = XDocument.Load(s);
+                using (var s = richValueEntry.Open()) richValDoc = LoadSafeXmlDocument(s);
                 var rvList = richValDoc.Descendants().Where(e => e.Name.LocalName == "rv").ToList();
 
                 XDocument metaDoc;
-                using (var s = metadataEntry.Open()) metaDoc = XDocument.Load(s);
+                using (var s = metadataEntry.Open()) metaDoc = LoadSafeXmlDocument(s);
 
                 var metaTypes = metaDoc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "metadataTypes")
@@ -712,14 +1119,12 @@ namespace QuizApi.Services
                     var mediaEntry = GetZipEntryIgnoreCase(archive, mediaPath);
                     if (mediaEntry == null) return null;
 
-                    using var ms = new MemoryStream();
                     using var mediaStream = mediaEntry.Open();
-                    mediaStream.CopyTo(ms);
-                    return ms.ToArray();
+                    return ReadBytesCapped(mediaStream, MaxImageBytes + 1);
                 }
 
                 XDocument sheetDoc;
-                using (var s = sheetEntry.Open()) sheetDoc = XDocument.Load(s);
+                using (var s = sheetEntry.Open()) sheetDoc = LoadSafeXmlDocument(s);
 
                 var bestColByRow = new Dictionary<int, int>();
                 foreach (var c in sheetDoc.Descendants().Where(e => e.Name.LocalName == "c"))
@@ -760,7 +1165,18 @@ namespace QuizApi.Services
 
             using var excelBuffer = new MemoryStream();
             if (stream.CanSeek) stream.Position = 0;
-            stream.CopyTo(excelBuffer);
+            if (!TryCopyStreamWithLimit(stream, excelBuffer, MaxImportFileBytes))
+            {
+                parseResult.HeaderError = "File Excel vượt quá dung lượng tối đa 20MB.";
+                return parseResult;
+            }
+            excelBuffer.Position = 0;
+
+            if (!ValidateExcelZipArchive(excelBuffer, out var zipError))
+            {
+                parseResult.HeaderError = zipError;
+                return parseResult;
+            }
             excelBuffer.Position = 0;
 
             using var workbook = new XLWorkbook(excelBuffer);
@@ -831,9 +1247,7 @@ namespace QuizApi.Services
                     using var picStream = pic.ImageStream;
                     if (picStream == null) continue;
                     if (picStream.CanSeek) picStream.Position = 0;
-                    using var picMs = new MemoryStream();
-                    picStream.CopyTo(picMs);
-                    var bytes = picMs.ToArray();
+                    var bytes = ReadBytesCapped(picStream, MaxImageBytes + 1);
                     if (bytes.Length > 0)
                     {
                         embeddedImagesByRow[picRow] = bytes;
