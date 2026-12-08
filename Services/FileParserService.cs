@@ -129,33 +129,54 @@ namespace QuizApi.Services
             return result;
         }
 
-        public Task<ParsedDocument> ExtractFromDocxAsync(Stream stream)
+        public async Task<ParsedDocument> ExtractFromDocxAsync(Stream stream)
         {
             var result = new ParsedDocument();
             try
             {
                 using var ms = new MemoryStream();
-                stream.CopyTo(ms);
+                await stream.CopyToAsync(ms);
                 ms.Position = 0;
+
                 var doc = new Spire.Doc.Document();
                 doc.LoadFromStream(ms, FileFormat.Docx);
-                var images = doc.SaveToImages(Spire.Doc.Documents.ImageType.Bitmap);
-                foreach (var img in images)
+                try
                 {
-                    using var imgStream = new MemoryStream();
-                    img.Save(imgStream, System.Drawing.Imaging.ImageFormat.Png);
-                    imgStream.Position = 0;
-                    using var skBitmap = SKBitmap.Decode(imgStream);
-                    if (skBitmap != null) result.PageImages.Add(BitmapToJpegBase64(skBitmap));
-                    img.Dispose();
+                    if (OperatingSystem.IsWindows())
+                    {
+                        var images = doc.SaveToImages(Spire.Doc.Documents.ImageType.Bitmap);
+                        foreach (var img in images)
+                        {
+                            using var imgStream = new MemoryStream();
+                            img.Save(imgStream, System.Drawing.Imaging.ImageFormat.Png);
+                            imgStream.Position = 0;
+                            using var skBitmap = SKBitmap.Decode(imgStream);
+                            if (skBitmap != null) result.PageImages.Add(BitmapToJpegBase64(skBitmap));
+                            img.Dispose();
+                        }
+                    }
+                    else
+                    {
+                        using var pdfStream = new MemoryStream();
+                        doc.SaveToStream(pdfStream, FileFormat.PDF);
+                        pdfStream.Position = 0;
+                        return await ExtractFromPdfAsync(pdfStream);
+                    }
                 }
-                doc.Close();
+                finally
+                {
+                    doc.Close();
+                }
+            }
+            catch (PlatformNotSupportedException ex)
+            {
+                throw new InvalidOperationException("Môi trường máy chủ hiện tại không hỗ trợ render trang Word thành ảnh. Vui lòng chuyển sang tệp PDF.", ex);
             }
             catch (Exception ex)
             {
                 throw new InvalidOperationException($"Không thể xử lý Word thành ảnh trang: {ex.Message}", ex);
             }
-            return Task.FromResult(result);
+            return result;
         }
 
         // ═══════════════════════════════════════════════════════════════════════
@@ -182,11 +203,35 @@ namespace QuizApi.Services
                 using var document = PdfDocument.Open(ms);
                 foreach (var page in document.GetPages())
                 {
-                    // Chèn text của trang
-                    var pageText = page.Text?.Trim() ?? string.Empty;
+                    // Nhóm từ thành từng dòng theo tọa độ Y (từ trên xuống dưới)
+                    var pageItems = new List<(double y, double x, bool isImage, string? text, byte[]? bytes, string? ext)>();
+
+                    var words = page.GetWords()?.ToList() ?? new List<Word>();
+                    if (words.Count > 0)
+                    {
+                        var lines = words
+                            .GroupBy(w => Math.Round(w.BoundingBox.Bottom / 4.0) * 4.0)
+                            .OrderByDescending(g => g.Key);
+
+                        foreach (var line in lines)
+                        {
+                            var lineText = string.Join(" ", line.OrderBy(w => w.BoundingBox.Left).Select(w => w.Text)).Trim();
+                            if (!string.IsNullOrWhiteSpace(lineText))
+                            {
+                                pageItems.Add((line.Key, line.Min(w => w.BoundingBox.Left), false, lineText, null, null));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var pageText = page.Text?.Trim() ?? string.Empty;
+                        if (!string.IsNullOrWhiteSpace(pageText))
+                        {
+                            pageItems.Add((double.MaxValue, 0, false, pageText, null, null));
+                        }
+                    }
 
                     // Lấy tất cả ảnh embedded trong trang này
-                    var pageImages = new List<(double x, double y, byte[] bytes, string ext)>();
                     foreach (var img in page.GetImages())
                     {
                         try
@@ -210,35 +255,33 @@ namespace QuizApi.Services
                             if (img.Bounds.Width < MinImageDimension || img.Bounds.Height < MinImageDimension)
                                 continue;
 
-                            pageImages.Add((img.Bounds.Left, img.Bounds.Bottom, rawBytes, ext));
+                            // Dùng Top hoặc trung điểm Y của ảnh để đặt gần đúng dòng văn bản tương ứng
+                            double anchorY = img.Bounds.Top;
+                            pageItems.Add((anchorY, img.Bounds.Left, true, null, rawBytes, ext));
                         }
                         catch { /* bỏ qua ảnh lỗi */ }
                     }
 
-                    // Gộp text + placeholder ảnh theo thứ tự xuất hiện trên trang
-                    // (PDF tọa độ Y tăng từ dưới lên, nên dùng Bottom để so sánh)
-                    if (pageImages.Count == 0)
+                    // Sắp xếp toàn bộ dòng chữ + ảnh từ trên xuống dưới (PDF Y tăng từ dưới lên)
+                    foreach (var item in pageItems.OrderByDescending(i => i.y).ThenBy(i => i.x))
                     {
-                        sb.AppendLine(pageText);
-                    }
-                    else
-                    {
-                        // Sắp xếp ảnh theo vị trí Y (từ trên xuống dưới trên trang)
-                        pageImages.Sort((a, b) => b.y.CompareTo(a.y));
-
-                        // Chèn text và placeholder xen kẽ
-                        sb.AppendLine(pageText);
-                        foreach (var (x, y, bytes, ext) in pageImages)
+                        if (!item.isImage)
                         {
-                            imgIndex++;
-                            var key = $"IMG_{imgIndex}";
-                            sb.AppendLine($"[{key}]");
-
-                            // Chuyển bytes → JPEG Base64
-                            var base64 = ConvertImageBytesToJpegBase64(bytes, ext);
-                            if (!string.IsNullOrEmpty(base64))
-                                result.Images[key] = base64;
+                            sb.AppendLine(item.text);
                         }
+                        else if (item.bytes != null)
+                        {
+                            var base64 = ConvertImageBytesToJpegBase64(item.bytes, item.ext ?? "jpg");
+                            if (!string.IsNullOrEmpty(base64))
+                            {
+                                imgIndex++;
+                                var key = $"IMG_{imgIndex}";
+                                result.Images[key] = base64;
+                                sb.AppendLine($"[{key}]");
+                            }
+                        }
+
+                        if (sb.Length > MaxTextLength) break;
                     }
 
                     if (sb.Length > MaxTextLength) break;
@@ -249,7 +292,10 @@ namespace QuizApi.Services
                 throw new InvalidOperationException($"Không thể phân tích PDF: {ex.Message}", ex);
             }
 
-            result.Text = sb.ToString().Trim();
+            var text = sb.ToString().Trim();
+            if (text.Length > MaxTextLength)
+                text = text.Substring(0, MaxTextLength) + "\n...[Nội dung bị cắt bớt]";
+            result.Text = text;
             return result;
         }
 
@@ -270,69 +316,33 @@ namespace QuizApi.Services
                 ms.Position = 0;
 
                 using var wordDoc = WordprocessingDocument.Open(ms, false);
-                var body = wordDoc.MainDocumentPart?.Document?.Body;
-                if (body == null) return Task.FromResult(result);
+                var mainPart = wordDoc.MainDocumentPart;
+                var body = mainPart?.Document?.Body;
+                if (body == null || mainPart == null) return Task.FromResult(result);
 
                 // Duyệt từng phần tử con trực tiếp của body (Paragraph hoặc Table)
                 foreach (var element in body.ChildElements)
                 {
                     if (element is DocumentFormat.OpenXml.Wordprocessing.Paragraph para)
                     {
-                        bool hasImage = false;
-
-                        // Kiểm tra paragraph có chứa ảnh không
-                        foreach (var drawing in para.Descendants<DocumentFormat.OpenXml.Wordprocessing.Drawing>())
-                        {
-                            // Lấy relationship ID của ảnh
-                            var blip = drawing.Descendants<DocumentFormat.OpenXml.Drawing.Blip>().FirstOrDefault();
-                            if (blip?.Embed?.Value == null) continue;
-
-                            var rid = blip.Embed.Value;
-                            if (wordDoc.MainDocumentPart?.GetPartById(rid) is ImagePart imagePart)
-                            {
-                                try
-                                {
-                                    using var imgStream = imagePart.GetStream();
-                                    using var imgMs = new MemoryStream();
-                                    imgStream.CopyTo(imgMs);
-                                    var bytes = imgMs.ToArray();
-
-                                    if (bytes.Length < 100) continue;
-
-                                    imgIndex++;
-                                    var key = $"IMG_{imgIndex}";
-
-                                    var contentType = imagePart.ContentType; // e.g. "image/png"
-                                    var ext = contentType.Contains("png") ? "png" : "jpg";
-
-                                    var base64 = ConvertImageBytesToJpegBase64(bytes, ext);
-                                    if (!string.IsNullOrEmpty(base64))
-                                    {
-                                        result.Images[key] = base64;
-                                        sb.AppendLine($"[{key}]");
-                                        hasImage = true;
-                                    }
-                                }
-                                catch { /* bỏ qua ảnh lỗi */ }
-                            }
-                        }
-
-                        // Thêm text của paragraph (nếu có)
-                        if (!hasImage)
-                        {
-                            var paraText = para.InnerText;
-                            if (!string.IsNullOrWhiteSpace(paraText))
-                                sb.AppendLine(paraText);
-                        }
+                        AppendParagraphWithImages(para, mainPart, sb, result.Images, ref imgIndex);
                     }
                     else if (element is DocumentFormat.OpenXml.Wordprocessing.Table table)
                     {
-                        // Bảng: đọc text từng ô
                         foreach (var row in table.Descendants<DocumentFormat.OpenXml.Wordprocessing.TableRow>())
                         {
                             var cells = new List<string>();
                             foreach (var cell in row.Descendants<DocumentFormat.OpenXml.Wordprocessing.TableCell>())
-                                cells.Add(cell.InnerText);
+                            {
+                                var cellSb = new StringBuilder();
+                                foreach (var cellPara in cell.Descendants<DocumentFormat.OpenXml.Wordprocessing.Paragraph>())
+                                {
+                                    AppendParagraphWithImages(cellPara, mainPart, cellSb, result.Images, ref imgIndex);
+                                }
+                                var cellText = cellSb.ToString().Trim();
+                                if (!string.IsNullOrEmpty(cellText))
+                                    cells.Add(cellText);
+                            }
                             if (cells.Count > 0)
                                 sb.AppendLine(string.Join(" | ", cells));
                         }
@@ -346,8 +356,58 @@ namespace QuizApi.Services
                 throw new InvalidOperationException($"Không thể phân tích Word: {ex.Message}", ex);
             }
 
-            result.Text = sb.ToString().Trim();
+            var text = sb.ToString().Trim();
+            if (text.Length > MaxTextLength)
+                text = text.Substring(0, MaxTextLength) + "\n...[Nội dung bị cắt bớt]";
+            result.Text = text;
             return Task.FromResult(result);
+        }
+
+        private static void AppendParagraphWithImages(
+            DocumentFormat.OpenXml.Wordprocessing.Paragraph para,
+            MainDocumentPart mainPart,
+            StringBuilder sb,
+            Dictionary<string, string> images,
+            ref int imgIndex)
+        {
+            var paraText = para.InnerText?.Trim();
+            if (!string.IsNullOrWhiteSpace(paraText))
+            {
+                sb.AppendLine(paraText);
+            }
+
+            foreach (var drawing in para.Descendants<DocumentFormat.OpenXml.Wordprocessing.Drawing>())
+            {
+                var blip = drawing.Descendants<DocumentFormat.OpenXml.Drawing.Blip>().FirstOrDefault();
+                if (blip?.Embed?.Value == null) continue;
+
+                var rid = blip.Embed.Value;
+                if (mainPart.GetPartById(rid) is ImagePart imagePart)
+                {
+                    try
+                    {
+                        using var imgStream = imagePart.GetStream();
+                        using var imgMs = new MemoryStream();
+                        imgStream.CopyTo(imgMs);
+                        var bytes = imgMs.ToArray();
+
+                        if (bytes.Length < 100) continue;
+
+                        var contentType = imagePart.ContentType ?? string.Empty;
+                        var ext = contentType.Contains("png", StringComparison.OrdinalIgnoreCase) ? "png" : "jpg";
+
+                        var base64 = ConvertImageBytesToJpegBase64(bytes, ext);
+                        if (!string.IsNullOrEmpty(base64))
+                        {
+                            imgIndex++;
+                            var key = $"IMG_{imgIndex}";
+                            images[key] = base64;
+                            sb.AppendLine($"[{key}]");
+                        }
+                    }
+                    catch { /* bỏ qua ảnh lỗi */ }
+                }
+            }
         }
 
         // ─── Helpers ──────────────────────────────────────────────────────────

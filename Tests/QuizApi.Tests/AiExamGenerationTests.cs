@@ -1,0 +1,1329 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Security.Claims;
+using System.Text.Json;
+using System.Threading.Tasks;
+using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Wordprocessing;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using QuizApi.Controllers;
+using QuizApi.Models;
+using QuizApi.Services;
+using SkiaSharp;
+using Xunit;
+using A = DocumentFormat.OpenXml.Drawing;
+using DW = DocumentFormat.OpenXml.Drawing.Wordprocessing;
+using PIC = DocumentFormat.OpenXml.Drawing.Pictures;
+
+namespace QuizApi.Tests
+{
+    public class AiExamGenerationTests
+    {
+        private static SqliteConnection CreateConnection()
+        {
+            var connection = new SqliteConnection("DataSource=:memory:");
+            connection.Open();
+
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = @"
+                PRAGMA foreign_keys = ON;
+
+                CREATE TABLE Users (
+                    UserId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Username TEXT NOT NULL UNIQUE,
+                    PasswordHash TEXT NOT NULL,
+                    FullName TEXT NOT NULL,
+                    Email TEXT NULL,
+                    Role TEXT NOT NULL,
+                    IsActive INTEGER NOT NULL DEFAULT 1,
+                    CreatedAt TEXT NOT NULL
+                );
+
+                CREATE TABLE QuestionBank (
+                    QuestionId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Category TEXT NOT NULL,
+                    Level TEXT NOT NULL,
+                    Content TEXT NOT NULL,
+                    OptionA TEXT NOT NULL,
+                    OptionB TEXT NOT NULL,
+                    OptionC TEXT NULL,
+                    OptionD TEXT NULL,
+                    CorrectOption TEXT NOT NULL,
+                    Explanation TEXT NULL,
+                    ImageUrl TEXT NULL,
+                    ScorePerQuestion REAL NOT NULL DEFAULT 1.0,
+                    IsActive INTEGER NOT NULL DEFAULT 1,
+                    CreatedAt TEXT NOT NULL
+                );
+
+                CREATE TABLE Exams (
+                    ExamId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Title TEXT NOT NULL,
+                    Description TEXT NULL,
+                    Category TEXT NULL,
+                    Level TEXT NULL,
+                    TimeLimit INTEGER NOT NULL,
+                    TotalScore REAL NOT NULL,
+                    Status TEXT NOT NULL,
+                    CreatedBy TEXT NOT NULL,
+                    CreatedAt TEXT NOT NULL,
+                    ApprovedBy INTEGER NULL,
+                    ApprovedAt TEXT NULL,
+                    FOREIGN KEY (ApprovedBy) REFERENCES Users(UserId) ON DELETE NO ACTION
+                );
+
+                CREATE TABLE ExamQuestions (
+                    ExamId INTEGER NOT NULL,
+                    QuestionId INTEGER NOT NULL,
+                    OrderIndex INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (ExamId, QuestionId),
+                    FOREIGN KEY (ExamId) REFERENCES Exams(ExamId) ON DELETE CASCADE,
+                    FOREIGN KEY (QuestionId) REFERENCES QuestionBank(QuestionId) ON DELETE NO ACTION
+                );
+
+                CREATE TABLE ExamResults (
+                    ResultId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ExamId INTEGER NOT NULL,
+                    UserId INTEGER NOT NULL,
+                    StartTime TEXT NOT NULL,
+                    SubmitTime TEXT NULL,
+                    Score REAL NULL,
+                    Status TEXT NOT NULL,
+                    SnapshotVersion INTEGER NOT NULL DEFAULT 0,
+                    ScoringVersion TEXT NULL,
+                    TotalQuestions INTEGER NULL,
+                    CorrectAnswers INTEGER NULL,
+                    Percentage TEXT NULL,
+                    TimeLimitMinutes INTEGER NULL
+                );
+
+                CREATE TABLE ExamSnapshotQuestions (
+                    SnapshotQuestionId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ResultId INTEGER NOT NULL,
+                    ExamId INTEGER NOT NULL,
+                    QuestionId INTEGER NOT NULL,
+                    QuestionContent TEXT NOT NULL,
+                    OptionA TEXT NOT NULL,
+                    OptionB TEXT NOT NULL,
+                    OptionC TEXT NULL,
+                    OptionD TEXT NULL,
+                    CorrectOption TEXT NOT NULL,
+                    QuestionOrder INTEGER NOT NULL,
+                    ImageUrl TEXT NULL,
+                    Explanation TEXT NULL,
+                    SnapshotVersion INTEGER NOT NULL DEFAULT 1,
+                    CreatedAt TEXT NOT NULL
+                );
+
+                CREATE TABLE ChatMessages (
+                    MessageId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Username TEXT NOT NULL,
+                    UserMessage TEXT NOT NULL,
+                    AiResponse TEXT NOT NULL,
+                    SentAt TEXT NOT NULL,
+                    Metadata TEXT NULL
+                );
+
+                CREATE TABLE Notifications (
+                    NotificationId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Title TEXT NOT NULL,
+                    Message TEXT NOT NULL,
+                    Type TEXT NOT NULL DEFAULT 'Exam',
+                    TargetId INTEGER NULL,
+                    IsRead INTEGER NOT NULL DEFAULT 0,
+                    CreatedAt TEXT NOT NULL,
+                    UserId INTEGER NULL
+                );
+            ";
+            cmd.ExecuteNonQuery();
+            return connection;
+        }
+
+        private static QuizDbContext CreateContext(SqliteConnection connection)
+        {
+            var options = new DbContextOptionsBuilder<QuizDbContext>()
+                .UseSqlite(connection)
+                .Options;
+            return new QuizDbContext(options);
+        }
+
+        private static async Task<User> SeedAdminAsync(QuizDbContext db, string username = "admin")
+        {
+            var admin = new User
+            {
+                Username = username,
+                PasswordHash = "hash",
+                FullName = "Admin User",
+                Role = "Admin",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(admin);
+            await db.SaveChangesAsync();
+            return admin;
+        }
+
+        private static async Task<List<QuestionBank>> SeedQuestionsAsync(
+            QuizDbContext db,
+            string category,
+            string level,
+            int count)
+        {
+            var list = new List<QuestionBank>();
+            for (int i = 1; i <= count; i++)
+            {
+                list.Add(new QuestionBank
+                {
+                    Category = category,
+                    Level = level,
+                    Content = $"{category} ({level}) Câu {i}",
+                    OptionA = "Lựa chọn A",
+                    OptionB = "Lựa chọn B",
+                    OptionC = "Lựa chọn C",
+                    OptionD = "Lựa chọn D",
+                    CorrectOption = "A",
+                    ScorePerQuestion = 1.0,
+                    IsActive = true,
+                    CreatedAt = DateTime.UtcNow
+                });
+            }
+            db.QuestionBank.AddRange(list);
+            await db.SaveChangesAsync();
+            return list;
+        }
+
+        private static ChatbotController CreateChatbotController(
+            QuizDbContext db,
+            IGroqChatClient groqClient,
+            string username = "admin")
+        {
+            var controller = new ChatbotController(groqClient, db, new FileParserService());
+            controller.ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity(new[]
+                    {
+                        new Claim(ClaimTypes.NameIdentifier, "1"),
+                        new Claim(ClaimTypes.Name, username),
+                        new Claim(ClaimTypes.Role, "Admin")
+                    }, "TestAuth"))
+                }
+            };
+            return controller;
+        }
+
+        private sealed class QueuedFakeGroqChatClient : IGroqChatClient
+        {
+            private readonly Queue<string> _responses = new();
+            public List<(string SystemPrompt, List<ChatMessage> History, string UserPrompt)> CapturedCalls { get; } = new();
+
+            public QueuedFakeGroqChatClient(IEnumerable<string> responses)
+            {
+                foreach (var r in responses)
+                    _responses.Enqueue(r);
+            }
+
+            public Task<string> ChatAsync(
+                string systemPrompt,
+                List<ChatMessage> history,
+                string userPrompt,
+                int? maxTokens = null,
+                System.Threading.CancellationToken cancellationToken = default)
+            {
+                CapturedCalls.Add((systemPrompt, history ?? new List<ChatMessage>(), userPrompt));
+                return Task.FromResult(_responses.Count > 0 ? _responses.Dequeue() : "{}");
+            }
+        }
+
+        private sealed class FakeWebHostEnvironment : Microsoft.AspNetCore.Hosting.IWebHostEnvironment
+        {
+            public string ApplicationName { get; set; } = "QuizApi.Tests";
+            public Microsoft.Extensions.FileProviders.IFileProvider WebRootFileProvider { get; set; } = new Microsoft.Extensions.FileProviders.NullFileProvider();
+            public string WebRootPath { get; set; } = string.Empty;
+            public string EnvironmentName { get; set; } = "Development";
+            public string ContentRootPath { get; set; } = string.Empty;
+            public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } = new Microsoft.Extensions.FileProviders.NullFileProvider();
+        }
+
+        private sealed class QueuedFakeGroqVisionClient : IGroqVisionClient
+        {
+            private readonly Queue<string> _responses = new();
+            public List<(string SystemPrompt, int ImageCount)> CapturedCalls { get; } = new();
+
+            public QueuedFakeGroqVisionClient(IEnumerable<string> responses)
+            {
+                foreach (var r in responses)
+                    _responses.Enqueue(r);
+            }
+
+            public Task<string> ChatWithVisionAsync(
+                string systemPrompt,
+                List<string> base64Images,
+                System.Threading.CancellationToken cancellationToken = default)
+            {
+                CapturedCalls.Add((systemPrompt, base64Images?.Count ?? 0));
+                return Task.FromResult(_responses.Count > 0 ? _responses.Dequeue() : "[]");
+            }
+        }
+
+        private static ExamsController CreateExamsController(
+            QuizDbContext db,
+            int adminUserId = 1,
+            string adminUsername = "admin",
+            IGroqVisionClient? visionClient = null)
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["GroqSettings:ApiKey"] = "test-groq-key",
+                    ["Cloudinary:CloudName"] = "test-cloud",
+                    ["Cloudinary:ApiKey"] = "test-key",
+                    ["Cloudinary:ApiSecret"] = "test-secret"
+                })
+                .Build();
+
+            var controller = new ExamsController(
+                db,
+                new FileParserService(),
+                visionClient ?? new GroqService(new HttpClient(), config),
+                new CloudinaryService(config));
+
+            controller.ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity(new[]
+                    {
+                        new Claim(ClaimTypes.NameIdentifier, adminUserId.ToString()),
+                        new Claim(ClaimTypes.Name, adminUsername),
+                        new Claim(ClaimTypes.Role, "Admin")
+                    }, "TestAuth"))
+                }
+            };
+            return controller;
+        }
+
+        private static JsonElement ToJsonElement(object? value)
+        {
+            var json = JsonSerializer.Serialize(value);
+            return JsonDocument.Parse(json).RootElement;
+        }
+
+        [Fact]
+        public void ParseRequestedQuestionIndexes_IgnoresQuestionCountPhrases_AndParsesMultiIndexes()
+        {
+            Assert.Empty(ChatbotController.ParseRequestedQuestionIndexes("thêm 5 câu nữa"));
+            Assert.Empty(ChatbotController.ParseRequestedQuestionIndexes("tăng lên 20 câu hỏi"));
+            Assert.Empty(ChatbotController.ParseRequestedQuestionIndexes("Tạo đề SQL 15 câu trung cấp"));
+
+            var indexes = ChatbotController.ParseRequestedQuestionIndexes("Sửa câu 1, 3 và 5 trong đề thi");
+            Assert.Equal(new[] { 1, 3, 5 }, indexes);
+
+            var single = ChatbotController.ParseRequestedQuestionIndexes("Đổi câu số 2 cho khó hơn");
+            Assert.Equal(new[] { 2 }, single);
+        }
+
+        [Fact]
+        public async Task Ask_DbMatchedPrompt_ReturnsDraftWithoutAutoPublishingToDatabase()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "SQL", "Trung cấp", 12);
+            var fakeGroq = new FakeGroqChatClient();
+            var controller = CreateChatbotController(db, fakeGroq);
+
+            var res = await controller.Ask(new ChatRequest { Message = "Tạo đề SQL 10 câu trung cấp" });
+
+            var ok = Assert.IsType<OkObjectResult>(res);
+            var payload = ToJsonElement(ok.Value);
+            Assert.Equal("create_exam", payload.GetProperty("intent").GetString());
+            Assert.True(payload.GetProperty("hasDraft").GetBoolean());
+            Assert.True(payload.GetProperty("createdByAI").GetBoolean());
+            Assert.Equal("Draft", payload.GetProperty("status").GetString());
+            Assert.Equal(10.0, payload.GetProperty("totalScore").GetDouble());
+            Assert.Equal(10, payload.GetProperty("questions").GetArrayLength());
+
+            // Không được tự ý ghi Exams hay bắn Notification khi chưa bấm Lưu nháp / Xuất bản
+            Assert.Empty(await db.Exams.ToListAsync());
+            Assert.Empty(await db.Notifications.ToListAsync());
+            Assert.Empty(fakeGroq.CapturedCalls);
+        }
+
+        [Fact]
+        public async Task Ask_UnknownTopicPrompt_CallsGroqOnlyToResolveCategory_AndRefusesToInventQuestions()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "C#", "Trung cấp", 15);
+
+            var fakeGroq = new FakeGroqChatClient
+            {
+                ResponseToReturn = JsonSerializer.Serialize(new
+                {
+                    intent = "resolve_exam_request",
+                    category = "Quantum Computing",
+                    level = "Sơ cấp",
+                    questionCount = 10,
+                    message = "Chủ đề Quantum Computing"
+                })
+            };
+            var controller = CreateChatbotController(db, fakeGroq);
+
+            // 1. Tên chủ đề không có trong CategoryAliases -> gọi Groq chỉ để nhận diện chủ đề, sau đó từ chối bịa câu vì kho không có
+            var res = await controller.Ask(new ChatRequest { Message = "Tạo đề Lập trình lượng tử Qubit 10 câu sơ cấp" });
+
+            var ok = Assert.IsType<OkObjectResult>(res);
+            var payload = ToJsonElement(ok.Value);
+            Assert.Single(fakeGroq.CapturedCalls);
+            Assert.False(payload.GetProperty("hasDraft").GetBoolean());
+            Assert.Contains("Ngân hàng câu hỏi", payload.GetProperty("message").GetString());
+            Assert.Contains("Quantum Computing", payload.GetProperty("message").GetString());
+            Assert.Empty(await db.Exams.ToListAsync());
+
+            // 2. Tên chủ đề khớp alias (Toán) nhưng chưa có trong kho -> từ chối ngay không cần gọi Groq
+            var mathRes = await controller.Ask(new ChatRequest { Message = "Tạo đề Toán 10 câu sơ cấp" });
+            var mathPayload = ToJsonElement(Assert.IsType<OkObjectResult>(mathRes).Value);
+            Assert.False(mathPayload.GetProperty("hasDraft").GetBoolean());
+            Assert.Contains("Toán", mathPayload.GetProperty("message").GetString());
+            Assert.Single(fakeGroq.CapturedCalls);
+        }
+
+        [Fact]
+        public async Task Ask_ModifyQuestionWithExamKeyword_ReplacesFromQuestionBankAndPreservesImages()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            var mathQs = await SeedQuestionsAsync(db, "Toán", "Trung cấp", 4);
+
+            // Seed previous exam draft in ChatMessages with imageUrl on Q1 and Q3 (using Q1..Q3 from QuestionBank)
+            var previousMetadata = JsonSerializer.Serialize(new
+            {
+                intent = "create_exam",
+                title = "Đề thi hình học",
+                category = "Toán",
+                level = "Trung cấp",
+                timeLimit = 30,
+                totalScore = 10.0,
+                questions = new object[]
+                {
+                    new { id = mathQs[0].QuestionId, text = mathQs[0].Content, type = "Multiple Choice", level = "Trung cấp", options = new[] { "A1", "B1", "C1", "D1" }, answer = "A", imageUrl = "https://cdn.example/img1.jpg" },
+                    new { id = mathQs[1].QuestionId, text = mathQs[1].Content, type = "Multiple Choice", level = "Trung cấp", options = new[] { "A2", "B2", "C2", "D2" }, answer = "B" },
+                    new { id = mathQs[2].QuestionId, text = mathQs[2].Content, type = "Multiple Choice", level = "Trung cấp", options = new[] { "A3", "B3", "C3", "D3" }, answer = "C", imageUrl = "https://cdn.example/img3.jpg" }
+                }
+            });
+            db.ChatMessages.Add(new ChatMessage
+            {
+                Username = "admin",
+                UserMessage = "Tạo đề toán",
+                AiResponse = "Đã tạo đề",
+                Metadata = previousMetadata,
+                SentAt = DateTime.UtcNow.AddMinutes(-1)
+            });
+            await db.SaveChangesAsync();
+
+            var fakeGroq = new FakeGroqChatClient();
+            var controller = CreateChatbotController(db, fakeGroq);
+
+            var res = await controller.Ask(new ChatRequest { Message = "Đổi câu 2 trong đề thi vừa tạo" });
+
+            var ok = Assert.IsType<OkObjectResult>(res);
+            var payload = ToJsonElement(ok.Value);
+            Assert.Empty(fakeGroq.CapturedCalls);
+            Assert.True(payload.GetProperty("hasDraft").GetBoolean());
+            var qs = payload.GetProperty("questions");
+            Assert.Equal(3, qs.GetArrayLength());
+            Assert.Equal(mathQs[0].Content, qs[0].GetProperty("text").GetString());
+            Assert.Equal("https://cdn.example/img1.jpg", qs[0].GetProperty("imageUrl").GetString());
+            // Q2 bắt buộc phải được đổi sang câu thứ 4 có thật trong QuestionBank
+            Assert.Equal(mathQs[3].QuestionId, qs[1].GetProperty("id").GetInt32());
+            Assert.Equal(mathQs[3].Content, qs[1].GetProperty("text").GetString());
+            Assert.Equal(mathQs[2].Content, qs[2].GetProperty("text").GetString());
+            Assert.Equal("https://cdn.example/img3.jpg", qs[2].GetProperty("imageUrl").GetString());
+            Assert.Empty(await db.Exams.ToListAsync());
+        }
+
+        [Fact]
+        public async Task Ask_And_UploadFile_RejectFileAttachmentWhilePaused()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "C#", "Trung cấp", 10);
+
+            var fakeGroq = new FakeGroqChatClient();
+            var controller = CreateChatbotController(db, fakeGroq);
+
+            var askRes = await controller.Ask(new ChatRequest
+            {
+                Message = "Tạo đề thi từ tài liệu này",
+                FileName = "vatly.pdf",
+                FileContent = "Nội dung tài liệu đính kèm"
+            });
+
+            var ok = Assert.IsType<OkObjectResult>(askRes);
+            var payload = ToJsonElement(ok.Value);
+            Assert.False(payload.GetProperty("hasDraft").GetBoolean());
+            Assert.Contains("tạm ngưng", payload.GetProperty("message").GetString());
+            Assert.Empty(fakeGroq.CapturedCalls);
+
+            using var dummyStream = new MemoryStream(new byte[] { 1, 2, 3, 4 });
+            IFormFile dummyFile = new FormFile(dummyStream, 0, dummyStream.Length, "file", "test.pdf");
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Cloudinary:CloudName"] = "test",
+                    ["Cloudinary:ApiKey"] = "key",
+                    ["Cloudinary:ApiSecret"] = "secret"
+                })
+                .Build();
+            var uploadRes = await controller.UploadFile(dummyFile, new CloudinaryService(config));
+            Assert.IsType<BadRequestObjectResult>(uploadRes);
+        }
+
+        [Fact]
+        public async Task CreateFullExam_And_UpdateFullExam_RequireExistingQuestionBankIdsForAiExams_AndEnforceApproveFlow()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            var admin = await SeedAdminAsync(db);
+            var existingQs = await SeedQuestionsAsync(db, "C#", "Trung cấp", 11);
+            var controller = CreateExamsController(db, admin.UserId, admin.Username!);
+
+            // 1. Reject empty questions (prevents division by zero)
+            var emptyRes = await controller.CreateFullExam(new CreateFullExamRequest
+            {
+                Title = "Đề Rỗng",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                Questions = new List<FullQuestionRequest>()
+            });
+            Assert.IsType<BadRequestObjectResult>(emptyRes);
+
+            // 2. Reject invalid TimeLimit (< 15)
+            var badTimeRes = await controller.CreateFullExam(new CreateFullExamRequest
+            {
+                Title = "Đề Quá Ngắn",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 5,
+                Questions = new List<FullQuestionRequest>
+                {
+                    new() { Text = "Q1?", Options = new() { "A1", "B1" }, Answer = "A" }
+                }
+            });
+            Assert.IsType<BadRequestObjectResult>(badTimeRes);
+
+            // 3. Reject AI exam containing any question NOT in QuestionBank (no QuestionId)
+            var invalidAiMixed = existingQs.Take(9).Select(q => new FullQuestionRequest
+            {
+                QuestionId = q.QuestionId,
+                Text = q.Content,
+                Options = new List<string> { q.OptionA, q.OptionB, q.OptionC!, q.OptionD! },
+                Answer = q.CorrectOption
+            }).ToList();
+            invalidAiMixed.Add(new FullQuestionRequest
+            {
+                QuestionId = null,
+                Text = "AI Tự Bịa Câu 10?",
+                Options = new List<string> { "Opt1", "Opt2", "Opt3", "Opt4" },
+                Answer = "B"
+            });
+            var rejectedAiRes = await controller.CreateFullExam(new CreateFullExamRequest
+            {
+                Title = "Đề AI Bịa Câu",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 25,
+                CreatedByAI = true,
+                Questions = invalidAiMixed
+            });
+            Assert.IsType<BadRequestObjectResult>(rejectedAiRes);
+
+            // 4. CreateFullExam with 10 valid existing QuestionBank IDs forces Draft, TotalScore=10, CreatedBy="AI", creates 0 new QuestionBank rows
+            var validAiQuestions = existingQs.Take(10).Select(q => new FullQuestionRequest
+            {
+                QuestionId = q.QuestionId,
+                Text = q.Content,
+                Options = new List<string> { q.OptionA, q.OptionB, q.OptionC!, q.OptionD! },
+                Answer = q.CorrectOption
+            }).ToList();
+
+            var createRes = await controller.CreateFullExam(new CreateFullExamRequest
+            {
+                Title = "Đề AI C#",
+                Category = "C#",
+                Level = "Intermediate",
+                TimeLimit = 25,
+                TotalScore = 100, // phải bị ép về 10
+                Status = "Published", // phải bị ép về Draft
+                CreatedByAI = true,
+                Questions = validAiQuestions
+            });
+
+            var okCreate = Assert.IsType<OkObjectResult>(createRes);
+            var createPayload = ToJsonElement(okCreate.Value);
+            int examId = createPayload.GetProperty("examId").GetInt32();
+
+            var savedExam = await db.Exams.SingleAsync(e => e.ExamId == examId);
+            Assert.Equal("Draft", savedExam.Status);
+            Assert.Equal(10.0, savedExam.TotalScore);
+            Assert.Equal("AI", savedExam.CreatedBy);
+            Assert.Equal("Trung cấp", savedExam.Level);
+            // Vẫn đúng 11 câu ban đầu trong QuestionBank (tuyệt đối không thêm câu tự bịa)
+            Assert.Equal(11, await db.QuestionBank.CountAsync());
+            Assert.Equal(10, await db.ExamQuestions.CountAsync(eq => eq.ExamId == examId));
+
+            // 5. UpdateFullExam updates Draft swapping Q10 -> Q11 (existing QuestionBank row)
+            validAiQuestions[9] = new FullQuestionRequest
+            {
+                QuestionId = existingQs[10].QuestionId,
+                Text = existingQs[10].Content,
+                Options = new List<string> { existingQs[10].OptionA, existingQs[10].OptionB, existingQs[10].OptionC!, existingQs[10].OptionD! },
+                Answer = existingQs[10].CorrectOption
+            };
+            var updateRes = await controller.UpdateFullExam(examId, new CreateFullExamRequest
+            {
+                Title = "Đề AI C# V2",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                CreatedByAI = true,
+                Questions = validAiQuestions
+            });
+            Assert.IsType<OkObjectResult>(updateRes);
+            Assert.Equal("Đề AI C# V2", (await db.Exams.AsNoTracking().SingleAsync(e => e.ExamId == examId)).Title);
+
+            // 6. ApproveExam publishes and sets ApprovedBy + Notification
+            var approveRes = await controller.ApproveExam(examId);
+            Assert.IsType<OkObjectResult>(approveRes);
+            var publishedExam = await db.Exams.AsNoTracking().SingleAsync(e => e.ExamId == examId);
+            Assert.Equal("Published", publishedExam.Status);
+            Assert.Equal(admin.UserId, publishedExam.ApprovedBy);
+            Assert.Single(await db.Notifications.ToListAsync());
+
+            // 7. UpdateFullExam is blocked once Published
+            var blockedUpdate = await controller.UpdateFullExam(examId, new CreateFullExamRequest
+            {
+                Title = "Đề AI C# V3",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                Questions = validAiQuestions
+            });
+            Assert.IsType<BadRequestObjectResult>(blockedUpdate);
+        }
+
+        [Fact]
+        public async Task FileParserService_DocxParagraphWithTextAndImage_PreservesBothTextAndPlaceholder()
+        {
+            using var ms = new MemoryStream();
+            using (var doc = WordprocessingDocument.Create(ms, WordprocessingDocumentType.Document, true))
+            {
+                var mainPart = doc.AddMainDocumentPart();
+                mainPart.Document = new Document(new Body());
+
+                // Tạo ảnh PNG 100x100 (> MinImageDimension 80) bằng SkiaSharp
+                using var bitmap = new SKBitmap(100, 100);
+                using var canvas = new SKCanvas(bitmap);
+                canvas.Clear(SKColors.Blue);
+                using var skImage = SKImage.FromBitmap(bitmap);
+                using var pngData = skImage.Encode(SKEncodedImageFormat.Png, 100);
+
+                var imagePart = mainPart.AddImagePart(ImagePartType.Png);
+                using (var imgStream = new MemoryStream(pngData.ToArray()))
+                {
+                    imagePart.FeedData(imgStream);
+                }
+                string relId = mainPart.GetIdOfPart(imagePart);
+
+                var drawing = new Drawing(
+                    new DW.Inline(
+                        new DW.Extent { Cx = 952500L, Cy = 952500L },
+                        new DW.DocProperties { Id = 1U, Name = "Pic1" },
+                        new A.Graphic(
+                            new A.GraphicData(
+                                new PIC.Picture(
+                                    new PIC.NonVisualPictureProperties(
+                                        new PIC.NonVisualDrawingProperties { Id = 0U, Name = "img.png" },
+                                        new PIC.NonVisualPictureDrawingProperties()),
+                                    new PIC.BlipFill(
+                                        new A.Blip { Embed = relId },
+                                        new A.Stretch(new A.FillRectangle())),
+                                    new PIC.ShapeProperties(
+                                        new A.Transform2D(
+                                            new A.Offset { X = 0L, Y = 0L },
+                                            new A.Extents { Cx = 952500L, Cy = 952500L }),
+                                        new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle }))
+                            ) { Uri = "http://schemas.openxmlformats.org/drawingml/2006/picture" })
+                    ));
+
+                var para = new Paragraph(
+                    new Run(new Text("Câu 1: Hình dưới đây là màu gì?")),
+                    new Run(drawing));
+
+                mainPart.Document.Body!.Append(para);
+                mainPart.Document.Save();
+            }
+
+            ms.Position = 0;
+            var parser = new FileParserService();
+            var parsed = await parser.ExtractTextAndImagesFromDocxAsync(ms);
+
+            Assert.Contains("Câu 1: Hình dưới đây là màu gì?", parsed.Text);
+            Assert.Contains("[IMG_1]", parsed.Text);
+            Assert.True(parsed.Images.ContainsKey("IMG_1"));
+        }
+
+        [Fact]
+        public void ParseLevelDistribution_ParsesMixedVietnameseAndExplicitTotal()
+        {
+            var (dist1, total1) = ChatbotController.ParseLevelDistribution(
+                "Tạo đề C# gồm 5 câu sơ cấp, 3 câu trung cấp, 2 câu cao cấp");
+            Assert.Equal(5, dist1["Sơ cấp"]);
+            Assert.Equal(3, dist1["Trung cấp"]);
+            Assert.Equal(2, dist1["Cao cấp"]);
+            Assert.Null(total1);
+
+            var (dist2, total2) = ChatbotController.ParseLevelDistribution(
+                "Soạn đề SQL 20 câu: 10 dễ, 6 trung bình, 4 khó");
+            Assert.Equal(10, dist2["Sơ cấp"]);
+            Assert.Equal(6, dist2["Trung cấp"]);
+            Assert.Equal(4, dist2["Cao cấp"]);
+            Assert.Equal(20, total2);
+
+            var (dist3, total3) = ChatbotController.ParseLevelDistribution(
+                "Tạo đề Toán 15 câu gồm sơ cấp: 5, trung cấp: 5, cao cấp: 5");
+            Assert.Equal(5, dist3["Sơ cấp"]);
+            Assert.Equal(5, dist3["Trung cấp"]);
+            Assert.Equal(5, dist3["Cao cấp"]);
+            Assert.Equal(15, total3);
+        }
+
+        [Fact]
+        public async Task Ask_MixedLevelDistribution_DbFastPath_ReturnsExactPerLevelCountsAndUniqueTitle()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "SQL", "Sơ cấp", 6);
+            await SeedQuestionsAsync(db, "SQL", "Trung cấp", 6);
+            await SeedQuestionsAsync(db, "SQL", "Cao cấp", 6);
+
+            // Seed đề trùng tên để kiểm tra tự động đặt tên không trùng
+            db.Exams.Add(new Exam
+            {
+                Title = "Đề thi SQL (Hỗn hợp)",
+                Category = "SQL",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                TotalScore = 10,
+                Status = "Draft",
+                CreatedBy = "AI",
+                CreatedAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+
+            var fakeGroq = new FakeGroqChatClient();
+            var controller = CreateChatbotController(db, fakeGroq);
+
+            var res = await controller.Ask(new ChatRequest
+            {
+                Message = "Tạo đề SQL gồm 4 câu sơ cấp, 3 câu trung cấp, 3 câu cao cấp"
+            });
+
+            var ok = Assert.IsType<OkObjectResult>(res);
+            var payload = ToJsonElement(ok.Value);
+            Assert.Empty(fakeGroq.CapturedCalls);
+            Assert.True(payload.GetProperty("hasDraft").GetBoolean());
+            Assert.Equal("Đề thi SQL (Hỗn hợp) (2)", payload.GetProperty("title").GetString());
+            Assert.Equal("Sơ cấp", payload.GetProperty("level").GetString());
+            Assert.Equal(10.0, payload.GetProperty("totalScore").GetDouble());
+
+            var qs = payload.GetProperty("questions");
+            Assert.Equal(10, qs.GetArrayLength());
+            Assert.Equal(4, qs.EnumerateArray().Count(q => q.GetProperty("level").GetString() == "Sơ cấp"));
+            Assert.Equal(3, qs.EnumerateArray().Count(q => q.GetProperty("level").GetString() == "Trung cấp"));
+            Assert.Equal(3, qs.EnumerateArray().Count(q => q.GetProperty("level").GetString() == "Cao cấp"));
+        }
+
+        [Theory]
+        [InlineData("Tạo đề SQL 5 câu")]
+        [InlineData("Tạo đề SQL 120 câu")]
+        [InlineData("Tạo đề SQL gồm 3 câu sơ cấp, 2 câu trung cấp")]
+        [InlineData("Tạo đề SQL 20 câu gồm 5 câu sơ cấp, 5 câu trung cấp")]
+        public async Task Ask_ViolatingManualCountRules_ReturnsFriendlyMessageWithoutDraft(string prompt)
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "SQL", "Sơ cấp", 10);
+            await SeedQuestionsAsync(db, "SQL", "Trung cấp", 10);
+
+            var fakeGroq = new FakeGroqChatClient();
+            var controller = CreateChatbotController(db, fakeGroq);
+
+            var res = await controller.Ask(new ChatRequest { Message = prompt });
+
+            var ok = Assert.IsType<OkObjectResult>(res);
+            var payload = ToJsonElement(ok.Value);
+            Assert.False(payload.GetProperty("hasDraft").GetBoolean());
+            Assert.Empty(fakeGroq.CapturedCalls);
+            Assert.Empty(await db.Exams.ToListAsync());
+        }
+
+        [Fact]
+        public async Task Ask_MixedLevelAiResolvedTopic_SelectsFromQuestionBankWithIdsAndPersistsWithoutCreatingBankRows()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            var admin = await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "Python", "Sơ cấp", 5);
+            await SeedQuestionsAsync(db, "Python", "Trung cấp", 5);
+            await SeedQuestionsAsync(db, "Python", "Cao cấp", 5);
+
+            var fakeGroq = new FakeGroqChatClient();
+            var chatController = CreateChatbotController(db, fakeGroq);
+            var askRes = await chatController.Ask(new ChatRequest
+            {
+                Message = "Tạo đề Python gồm 4 câu sơ cấp, 4 câu trung cấp, 2 câu cao cấp"
+            });
+
+            var okAsk = Assert.IsType<OkObjectResult>(askRes);
+            var askPayload = ToJsonElement(okAsk.Value);
+            Assert.Empty(fakeGroq.CapturedCalls);
+            Assert.True(askPayload.GetProperty("hasDraft").GetBoolean());
+
+            var fullQuestions = askPayload.GetProperty("questions").EnumerateArray().Select(q => new FullQuestionRequest
+            {
+                QuestionId = q.GetProperty("id").GetInt32(),
+                Text = q.GetProperty("text").GetString()!,
+                Level = q.GetProperty("level").GetString(),
+                Options = q.GetProperty("options").EnumerateArray().Select(o => o.GetString()!).ToList(),
+                Answer = q.GetProperty("answer").GetString()!
+            }).ToList();
+
+            Assert.All(fullQuestions, fq => Assert.True(fq.QuestionId > 0));
+
+            var examsController = CreateExamsController(db, admin.UserId, admin.Username!);
+            var saveRes = await examsController.CreateFullExam(new CreateFullExamRequest
+            {
+                Title = askPayload.GetProperty("title").GetString()!,
+                Description = askPayload.GetProperty("description").GetString(),
+                Category = askPayload.GetProperty("category").GetString()!,
+                Level = askPayload.GetProperty("level").GetString()!,
+                TimeLimit = askPayload.GetProperty("timeLimit").GetInt32(),
+                CreatedByAI = true,
+                Questions = fullQuestions
+            });
+
+            Assert.IsType<OkObjectResult>(saveRes);
+            // Không sinh thêm câu mới nào ngoài 15 câu ban đầu trong QuestionBank
+            Assert.Equal(15, await db.QuestionBank.CountAsync());
+            Assert.Equal(10, await db.ExamQuestions.CountAsync());
+        }
+
+        [Fact]
+        public async Task CreateFullExam_EnforcesMin10Questions_ValidPerQuestionLevel_AndNoDuplicatesInExam()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            var admin = await SeedAdminAsync(db);
+            var controller = CreateExamsController(db, admin.UserId, admin.Username!);
+
+            List<FullQuestionRequest> BuildQuestions(int count) => Enumerable.Range(1, count).Select(i => new FullQuestionRequest
+            {
+                Text = $"Unique Question {i}?",
+                Options = new List<string> { "A", "B", "C", "D" },
+                Answer = "A",
+                Level = "Trung cấp"
+            }).ToList();
+
+            // 1. Reject < 10 questions (9 questions)
+            var tooFew = await controller.CreateFullExam(new CreateFullExamRequest
+            {
+                Title = "Đề 9 câu",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 20,
+                Questions = BuildQuestions(9)
+            });
+            Assert.IsType<BadRequestObjectResult>(tooFew);
+
+            // 2. Reject invalid per-question level
+            var badLevelQs = BuildQuestions(10);
+            badLevelQs[3].Level = "Siêu khó";
+            var badLevel = await controller.CreateFullExam(new CreateFullExamRequest
+            {
+                Title = "Đề sai level câu",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 20,
+                Questions = badLevelQs
+            });
+            Assert.IsType<BadRequestObjectResult>(badLevel);
+
+            // 3. Reject duplicate question inside same exam
+            var dupQs = BuildQuestions(10);
+            dupQs[5].Text = dupQs[0].Text;
+            var dupRes = await controller.CreateFullExam(new CreateFullExamRequest
+            {
+                Title = "Đề trùng câu nội bộ",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 20,
+                Questions = dupQs
+            });
+            Assert.IsType<BadRequestObjectResult>(dupRes);
+        }
+
+        [Fact]
+        public void NormalizeQuestionFingerprint_AndNearDuplicateDetection_HandlesPrefixesOptionsAndNumbersCorrectly()
+        {
+            var fp1 = ChatbotController.NormalizeQuestionFingerprint("Câu 1: Thủ đô của Việt Nam là thành phố nào?");
+            var fp2 = ChatbotController.NormalizeQuestionFingerprint("2. Thu do cua Viet Nam la thanh pho nao");
+            var fp3 = ChatbotController.NormalizeQuestionFingerprint("Q10) Thủ đô của Việt Nam là thành phố nào?");
+
+            Assert.Equal(fp1, fp2);
+            Assert.Equal(fp1, fp3);
+            Assert.True(ChatbotController.AreQuestionsNearDuplicate(fp1, fp2));
+
+            // Câu hỏi dài gần như y hệt chỉ thêm/bớt từ đệm (không khác số) -> phát hiện trùng
+            var longA = ChatbotController.NormalizeQuestionFingerprint("Ngôn ngữ lập trình nào sau đây hỗ trợ lập trình hướng đối tượng mạnh mẽ?");
+            var longB = ChatbotController.NormalizeQuestionFingerprint("Ngôn ngữ lập trình nào hỗ trợ lập trình hướng đối tượng mạnh mẽ?");
+            Assert.True(ChatbotController.AreQuestionsNearDuplicate(longA, longB));
+
+            // Câu hỏi khác tham số số ("Câu 1" vs "Câu 2", "2x+1" vs "2x+3") -> KHÔNG bị đánh nhầm là trùng
+            var numA = ChatbotController.NormalizeQuestionFingerprint("SQL (Sơ cấp) Câu 1");
+            var numB = ChatbotController.NormalizeQuestionFingerprint("SQL (Sơ cấp) Câu 2");
+            var sameOptSig = ChatbotController.BuildQuestionOptionSignature(new[] { "A", "B", "C", "D" });
+            Assert.False(ChatbotController.AreQuestionsNearDuplicate(numA, numB, sameOptSig, sameOptSig));
+
+            // Đảo thứ tự đáp án vẫn ra chữ ký đáp án giống hệt nhau
+            var optSig1 = ChatbotController.BuildQuestionOptionSignature(new[] { "A. Hà Nội", "B. Đà Nẵng", "C. Huế", "D. Cần Thơ" });
+            var optSig2 = ChatbotController.BuildQuestionOptionSignature(new[] { "D. Cần Thơ", "C. Huế", "A. Hà Nội", "B. Đà Nẵng" });
+            Assert.Equal(optSig1, optSig2);
+        }
+
+        [Fact]
+        public async Task Ask_InsufficientDbQuestions_NeverUsesAiInventedQuestions_AndReportsExactShortage()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            // Chỉ seed 1 câu cho Docker trong QuestionBank (yêu cầu tạo 10 câu)
+            await SeedQuestionsAsync(db, "Docker", "Trung cấp", 1);
+
+            // Ngay cả khi AI cố tình trả về 10 câu tự nghĩ, hệ thống phải BỎ QUA hoàn toàn và báo thiếu 9 câu trong kho
+            var fakeQuestions = Enumerable.Range(1, 10).Select(i => new
+            {
+                text = $"AI bịa Docker {i}?",
+                type = "Multiple Choice",
+                level = "Trung cấp",
+                options = new[] { "A", "B", "C", "D" },
+                answer = "A"
+            }).ToList();
+
+            var fakeGroq = new QueuedFakeGroqChatClient(new[]
+            {
+                JsonSerializer.Serialize(new
+                {
+                    intent = "create_exam",
+                    title = "Đề Docker",
+                    category = "Docker",
+                    level = "Trung cấp",
+                    questions = fakeQuestions,
+                    message = "Đã bịa đề."
+                })
+            });
+            var controller = CreateChatbotController(db, fakeGroq);
+
+            var result = await controller.Ask(new ChatRequest { Message = "Tạo đề thi Docker 10 câu trung cấp" });
+            var payload = ToJsonElement(Assert.IsType<OkObjectResult>(result).Value);
+
+            Assert.False(payload.GetProperty("hasDraft").GetBoolean());
+            var msg = payload.GetProperty("message").GetString()!;
+            Assert.Contains("thiếu 9 câu", msg);
+            Assert.Contains("100% câu hỏi phải nằm trong Ngân hàng câu hỏi", msg);
+            Assert.Empty(fakeGroq.CapturedCalls);
+        }
+
+        [Fact]
+        public async Task Ask_ConsecutiveExamsOnSameDbTopic_BlocksWhenUnusedDbQuestionsExhaustedInsteadOfInventing()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "Vật lý", "Sơ cấp", 12);
+
+            var queuedGroq = new QueuedFakeGroqChatClient(Array.Empty<string>());
+            var controller = CreateChatbotController(db, queuedGroq);
+
+            // Lần 1: DB có 12 câu chưa dùng -> lấy 10 câu hợp lệ có ID trong kho
+            var res1 = await controller.Ask(new ChatRequest { Message = "Tạo đề Vật lý 10 câu sơ cấp" });
+            var payload1 = ToJsonElement(Assert.IsType<OkObjectResult>(res1).Value);
+            Assert.True(payload1.GetProperty("hasDraft").GetBoolean());
+            Assert.Empty(queuedGroq.CapturedCalls);
+
+            var exam1Ids = payload1.GetProperty("questions").EnumerateArray()
+                .Select(q => q.GetProperty("id").GetInt32())
+                .ToHashSet();
+            Assert.Equal(10, exam1Ids.Count);
+
+            // Lần 2: Kho tổng có 12 câu (>= 10), chỉ còn 2 câu chưa dùng -> ưu tiên lấy hết 2 câu chưa dùng trước + bù 8 câu khác từ kho (không trùng trong đề 2, 100% QuestionBank)
+            var res2 = await controller.Ask(new ChatRequest { Message = "Tạo đề Vật lý 10 câu sơ cấp" });
+            var payload2 = ToJsonElement(Assert.IsType<OkObjectResult>(res2).Value);
+
+            Assert.True(payload2.GetProperty("hasDraft").GetBoolean());
+            var exam2Ids = payload2.GetProperty("questions").EnumerateArray()
+                .Select(q => q.GetProperty("id").GetInt32())
+                .ToList();
+            Assert.Equal(10, exam2Ids.Count);
+            Assert.Equal(10, exam2Ids.Distinct().Count());
+            // Cả 2 câu chưa dùng ở lần 1 bắt buộc phải được ưu tiên chọn vào đề 2
+            var unusedFromRun1 = exam2Ids.Where(id => !exam1Ids.Contains(id)).ToList();
+            Assert.Equal(2, unusedFromRun1.Count);
+            Assert.Contains("8 câu lấy lại", payload2.GetProperty("warning").GetString());
+            Assert.Empty(queuedGroq.CapturedCalls);
+        }
+
+        [Fact]
+        public async Task Ask_MixedLevelWithPriorExamUsage_ReusesFromBankInsteadOfBlockingWhenBankHasEnoughTotal()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            // Mô phỏng đúng case trong thực tế: C# có 8 câu Sơ cấp, 8 câu Trung cấp, 8 câu Cao cấp
+            var easyQs = await SeedQuestionsAsync(db, "C#", "Sơ cấp", 8);
+            var midQs = await SeedQuestionsAsync(db, "C#", "Trung cấp", 8);
+            var hardQs = await SeedQuestionsAsync(db, "C#", "Cao cấp", 8);
+
+            // 5 câu Sơ cấp đã nằm trong 1 đề cũ (chỉ còn 3 câu Sơ cấp chưa dùng)
+            var oldExam = new Exam
+            {
+                Title = "Đề C# Cũ",
+                Category = "C#",
+                Level = "Sơ cấp",
+                TimeLimit = 20,
+                TotalScore = 10,
+                Status = "Published",
+                CreatedBy = "admin",
+                CreatedAt = DateTime.UtcNow.AddDays(-1)
+            };
+            db.Exams.Add(oldExam);
+            await db.SaveChangesAsync();
+
+            for (int i = 0; i < 5; i++)
+            {
+                db.ExamQuestions.Add(new ExamQuestion
+                {
+                    ExamId = oldExam.ExamId,
+                    QuestionId = easyQs[i].QuestionId,
+                    OrderIndex = i + 1
+                });
+            }
+            await db.SaveChangesAsync();
+
+            var groq = new QueuedFakeGroqChatClient(Array.Empty<string>());
+            var controller = CreateChatbotController(db, groq);
+
+            var res = await controller.Ask(new ChatRequest
+            {
+                Message = "Tạo đề C# gồm 4 câu sơ cấp, 4 câu trung cấp, 2 câu cao cấp"
+            });
+            var payload = ToJsonElement(Assert.IsType<OkObjectResult>(res).Value);
+
+            Assert.True(payload.GetProperty("hasDraft").GetBoolean());
+            var questions = payload.GetProperty("questions").EnumerateArray().ToList();
+            Assert.Equal(10, questions.Count);
+            Assert.Equal(4, questions.Count(q => q.GetProperty("level").GetString() == "Sơ cấp"));
+            Assert.Equal(4, questions.Count(q => q.GetProperty("level").GetString() == "Trung cấp"));
+            Assert.Equal(2, questions.Count(q => q.GetProperty("level").GetString() == "Cao cấp"));
+
+            // Toàn bộ 3 câu Sơ cấp chưa dùng phải được ưu tiên lấy hết trước khi dùng lại 1 câu từ đề cũ
+            var pickedEasyIds = questions
+                .Where(q => q.GetProperty("level").GetString() == "Sơ cấp")
+                .Select(q => q.GetProperty("id").GetInt32())
+                .ToHashSet();
+            Assert.Contains(easyQs[5].QuestionId, pickedEasyIds);
+            Assert.Contains(easyQs[6].QuestionId, pickedEasyIds);
+            Assert.Contains(easyQs[7].QuestionId, pickedEasyIds);
+            Assert.Equal(4, pickedEasyIds.Count);
+            Assert.Contains("1 câu lấy lại", payload.GetProperty("warning").GetString());
+        }
+
+        [Fact]
+        public async Task Ask_OmittedDifficultyWithMixedPool_SucceedsAcrossLevelsInsteadOfDefaultingToSingleShortLevel()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            // Mô phỏng đúng kho ASP.NET Core 35 câu nhưng không cấp độ nào đủ 10 riêng lẻ (5 Sơ cấp + 7 Trung cấp + 23? Không, 8+7+20 or 5+7+23 -> thực tế nếu mỗi level <10 hay Trung cấp <10, vd 4 Sơ cấp + 7 Trung cấp + 9 Cao cấp? Hoặc 4+4+2=10; dùng 4 Sơ cấp + 6 Trung cấp? Hoặc 4+5+6=15: không mức nào đạt 10!)
+            await SeedQuestionsAsync(db, "ASP.NET Core", "Sơ cấp", 4);
+            await SeedQuestionsAsync(db, "ASP.NET Core", "Trung cấp", 5);
+            await SeedQuestionsAsync(db, "ASP.NET Core", "Cao cấp", 6);
+
+            // Kiểm tra từ "đề" trong tiếng Việt không bị hiểu nhầm thành "dễ" (Sơ cấp) và "kho" không bị hiểu nhầm thành "khó" (Cao cấp)
+            Assert.False(ChatbotController.TryResolveExplicitLevel("Tạo đề ASP.NET CORE 10 câu từ kho", out _));
+            Assert.True(ChatbotController.TryResolveExplicitLevel("Tạo đề C# 10 câu dễ", out var easyLvl));
+            Assert.Equal("Sơ cấp", easyLvl);
+
+            var groq = new QueuedFakeGroqChatClient(Array.Empty<string>());
+            var controller = CreateChatbotController(db, groq);
+
+            var res = await controller.Ask(new ChatRequest { Message = "Tạo đề ASP.NET CORE 10 câu" });
+            var payload = ToJsonElement(Assert.IsType<OkObjectResult>(res).Value);
+
+            Assert.True(payload.GetProperty("hasDraft").GetBoolean());
+            Assert.Equal("ASP.NET Core", payload.GetProperty("category").GetString());
+            Assert.Equal(10, payload.GetProperty("questions").GetArrayLength());
+            Assert.Empty(groq.CapturedCalls);
+        }
+
+        [Fact]
+        public async Task Ask_ModifyAddQuestions_TakesUnusedUniqueQuestionsFromBankOnly()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            var historyQs = await SeedQuestionsAsync(db, "Lịch sử", "Trung cấp", 13);
+
+            var initialQuestions = historyQs.Take(10).Select(q => new
+            {
+                id = q.QuestionId,
+                text = q.Content,
+                type = "Multiple Choice",
+                level = q.Level,
+                options = new[] { q.OptionA, q.OptionB, q.OptionC!, q.OptionD! },
+                answer = q.CorrectOption
+            }).ToList();
+
+            db.ChatMessages.Add(new ChatMessage
+            {
+                Username = "admin",
+                UserMessage = "Tạo đề Lịch sử 10 câu",
+                AiResponse = "Đã tạo đề.",
+                SentAt = DateTime.UtcNow.AddMinutes(-2),
+                Metadata = JsonSerializer.Serialize(new
+                {
+                    intent = "create_exam",
+                    title = "Đề Lịch sử",
+                    category = "Lịch sử",
+                    level = "Trung cấp",
+                    timeLimit = 20,
+                    totalScore = 10,
+                    createdByAI = true,
+                    questions = initialQuestions
+                })
+            });
+            await db.SaveChangesAsync();
+
+            var groq = new QueuedFakeGroqChatClient(Array.Empty<string>());
+            var controller = CreateChatbotController(db, groq);
+
+            var res = await controller.Ask(new ChatRequest { Message = "Thêm 2 câu hỏi nữa vào đề" });
+            var payload = ToJsonElement(Assert.IsType<OkObjectResult>(res).Value);
+
+            Assert.True(payload.GetProperty("hasDraft").GetBoolean());
+            Assert.Empty(groq.CapturedCalls);
+
+            var finalQuestions = payload.GetProperty("questions").EnumerateArray().ToList();
+            Assert.Equal(12, finalQuestions.Count);
+
+            var finalIds = finalQuestions.Select(q => q.GetProperty("id").GetInt32()).ToList();
+            var allowedPoolIds = historyQs.Select(q => q.QuestionId).ToHashSet();
+            Assert.Equal(12, finalIds.Distinct().Count());
+            Assert.All(finalIds, id => Assert.Contains(id, allowedPoolIds));
+        }
+
+        [Fact]
+        public async Task Ask_ModifyExceedingRemainingBankQuestions_ReportsShortageInsteadOfInventing()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            var geoQs = await SeedQuestionsAsync(db, "Địa lý", "Trung cấp", 11);
+
+            var initialQuestions = geoQs.Take(10).Select(q => new
+            {
+                id = q.QuestionId,
+                text = q.Content,
+                type = "Multiple Choice",
+                level = q.Level,
+                options = new[] { q.OptionA, q.OptionB, q.OptionC!, q.OptionD! },
+                answer = q.CorrectOption
+            }).ToList();
+
+            db.ChatMessages.Add(new ChatMessage
+            {
+                Username = "admin",
+                UserMessage = "Tạo đề Địa lý 10 câu",
+                AiResponse = "Đã tạo đề.",
+                SentAt = DateTime.UtcNow.AddMinutes(-2),
+                Metadata = JsonSerializer.Serialize(new
+                {
+                    intent = "create_exam",
+                    title = "Đề Địa lý",
+                    category = "Địa lý",
+                    level = "Trung cấp",
+                    timeLimit = 20,
+                    totalScore = 10,
+                    createdByAI = true,
+                    questions = initialQuestions
+                })
+            });
+            await db.SaveChangesAsync();
+
+            var groq = new QueuedFakeGroqChatClient(Array.Empty<string>());
+            var controller = CreateChatbotController(db, groq);
+
+            // Kho chỉ còn 1 câu chưa dùng nhưng yêu cầu thêm 3 câu -> phải báo thiếu 2 câu
+            var res = await controller.Ask(new ChatRequest { Message = "Thêm 3 câu hỏi nữa vào đề" });
+            var payload = ToJsonElement(Assert.IsType<OkObjectResult>(res).Value);
+
+            Assert.False(payload.GetProperty("hasDraft").GetBoolean());
+            Assert.Contains("thiếu 2 câu", payload.GetProperty("message").GetString());
+            Assert.Empty(groq.CapturedCalls);
+        }
+
+        [Fact]
+        public async Task ParseDocumentWithVisionSmart_MultiChunkDocx_DeduplicatesRepeatedQuestionsAcrossChunks()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            // Tạo PNG >= MinImageDimension (80px) để ExtractTextAndImagesFromDocxAsync nhận đủ 5 ảnh -> tách 2 chunk Vision
+            byte[] pngBytes;
+            using (var bmp = new SKBitmap(100, 100))
+            {
+                using (var canvas = new SKCanvas(bmp))
+                {
+                    canvas.Clear(SKColors.White);
+                    using var paint = new SKPaint { Color = SKColors.Navy, StrokeWidth = 3 };
+                    canvas.DrawLine(0, 0, 99, 99, paint);
+                    canvas.DrawCircle(50, 50, 25, paint);
+                }
+                using var img = SKImage.FromBitmap(bmp);
+                using var data = img.Encode(SKEncodedImageFormat.Png, 100);
+                pngBytes = data.ToArray();
+            }
+
+            using var docxMs = new MemoryStream();
+            using (var doc = WordprocessingDocument.Create(docxMs, WordprocessingDocumentType.Document, true))
+            {
+                var mainPart = doc.AddMainDocumentPart();
+                mainPart.Document = new Document(new Body());
+                var body = mainPart.Document.Body!;
+
+                for (int i = 1; i <= 5; i++)
+                {
+                    var imgPart = mainPart.AddImagePart(ImagePartType.Png);
+                    using (var imgStream = new MemoryStream(pngBytes))
+                        imgPart.FeedData(imgStream);
+                    var relId = mainPart.GetIdOfPart(imgPart);
+
+                    var drawing = new Drawing(
+                        new DW.Inline(
+                            new DW.Extent { Cx = 100000L, Cy = 100000L },
+                            new DW.DocProperties { Id = (uint)i, Name = $"Img{i}" },
+                            new A.Graphic(
+                                new A.GraphicData(
+                                    new PIC.Picture(
+                                        new PIC.NonVisualPictureProperties(
+                                            new PIC.NonVisualDrawingProperties { Id = 0U, Name = $"Img{i}.png" },
+                                            new PIC.NonVisualPictureDrawingProperties()),
+                                        new PIC.BlipFill(
+                                            new A.Blip { Embed = relId },
+                                            new A.Stretch(new A.FillRectangle())),
+                                        new PIC.ShapeProperties(
+                                            new A.Transform2D(
+                                                new A.Offset { X = 0L, Y = 0L },
+                                                new A.Extents { Cx = 100000L, Cy = 100000L }),
+                                            new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle })))
+                                { Uri = "http://schemas.openxmlformats.org/drawingml/2006/picture" })));
+
+                    body.AppendChild(new Paragraph(new Run(new Text($"Câu hỏi hình ảnh số {i}: "), drawing)));
+                }
+                mainPart.Document.Save();
+            }
+
+            docxMs.Position = 0;
+            IFormFile formFile = new FormFile(docxMs, 0, docxMs.Length, "file", "multi-chunk.docx");
+
+            var chunk1Json = JsonSerializer.Serialize(new[]
+            {
+                new { Text = "Hàm f(x) đạt cực đại tại điểm nào?", Options = new[] { "x = 1", "x = 2", "x = 3", "x = 4" }, Answer = "A", ImageKey = (string?)"IMG_1" },
+                new { Text = "Giá trị nhỏ nhất của đồ thị trên [0; 2] là bao nhiêu?", Options = new[] { "-1", "0", "1", "2" }, Answer = "B", ImageKey = (string?)"IMG_2" }
+            });
+            var chunk2Json = JsonSerializer.Serialize(new[]
+            {
+                // Chunk 2 lặp lại câu 2 với tiền tố đánh số khác + bổ sung câu 3
+                new { Text = "Câu 2: Giá trị nhỏ nhất của đồ thị trên [0; 2] là bao nhiêu?", Options = new[] { "-1", "0", "1", "2" }, Answer = "B", ImageKey = (string?)"IMG_2" },
+                new { Text = "Tiệm cận đứng của đồ thị hàm phân thức là đường thẳng nào?", Options = new[] { "x = -1", "x = 0", "x = 1", "y = 1" }, Answer = "A", ImageKey = (string?)"IMG_5" }
+            });
+
+            var visionClient = new QueuedFakeGroqVisionClient(new[] { chunk1Json, chunk2Json });
+            var controller = CreateExamsController(db, visionClient: visionClient);
+            var tempRoot = Path.Combine(Path.GetTempPath(), $"quiz-vision-test-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempRoot);
+            var fakeEnv = new FakeWebHostEnvironment { WebRootPath = tempRoot, ContentRootPath = tempRoot };
+
+            try
+            {
+                var res = await controller.ParseDocumentWithVisionSmart(formFile, fakeEnv);
+                var payload = ToJsonElement(Assert.IsType<OkObjectResult>(res).Value);
+
+                Assert.Equal(2, visionClient.CapturedCalls.Count);
+                Assert.Equal(3, payload.GetProperty("totalQuestions").GetInt32());
+                Assert.Equal(3, payload.GetProperty("questions").GetArrayLength());
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot))
+                    Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+
+        [Theory]
+        [InlineData("{\"intent\":\"chat\",\"message\":\"Hôm nay trời nắng đẹp!\"}")]
+        [InlineData("Paris là thủ đô của nước Pháp.")]
+        public async Task Ask_UnrelatedQuestion_ReturnsExamOnlyNotice(string groqRawResponse)
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "C#", "Trung cấp", 10);
+
+            var groq = new QueuedFakeGroqChatClient(new[] { groqRawResponse });
+            var controller = CreateChatbotController(db, groq);
+
+            var res = await controller.Ask(new ChatRequest { Message = "Hôm nay thời tiết thế nào?" });
+            var payload = ToJsonElement(Assert.IsType<OkObjectResult>(res).Value);
+
+            Assert.False(payload.GetProperty("hasDraft").GetBoolean());
+            Assert.Equal(ChatbotController.ExamOnlyAssistantNotice, payload.GetProperty("message").GetString());
+            Assert.Single(groq.CapturedCalls);
+            Assert.Contains("ONLY task is creating/editing exams", groq.CapturedCalls[0].SystemPrompt);
+
+            var saved = await db.ChatMessages.SingleAsync();
+            Assert.Equal(ChatbotController.ExamOnlyAssistantNotice, saved.AiResponse);
+        }
+    }
+}

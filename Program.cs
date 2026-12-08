@@ -126,6 +126,8 @@ builder.Services.AddHttpClient<QuizApi.Services.GroqService>(client =>
 builder.Services.AddHttpClient();
 builder.Services.AddScoped<QuizApi.Services.GroqService>();
 builder.Services.AddScoped<QuizApi.Services.IGroqChatClient>(sp => sp.GetRequiredService<QuizApi.Services.GroqService>());
+builder.Services.AddScoped<QuizApi.Services.IGroqVisionClient>(sp => sp.GetRequiredService<QuizApi.Services.GroqService>());
+builder.Services.AddScoped<QuizApi.Services.IGroqTutorClient>(sp => sp.GetRequiredService<QuizApi.Services.GroqService>());
 builder.Services.AddScoped<QuizApi.Services.FileParserService>();
 builder.Services.AddScoped<QuizApi.Services.WrongQuestionService>();
 builder.Services.AddSingleton<QuizApi.Services.CloudinaryService>();
@@ -135,6 +137,7 @@ builder.Services.AddSingleton<QuizApi.Services.CloudinaryService>();
 builder.Services.AddRateLimiter(options =>
 {
     ConfigureWrongQuestionsAskAiRateLimiter(options);
+    ConfigureChatbotTutorRateLimiter(options);
     ConfigureAuthLoginRateLimiter(options);
     ConfigureAuthChangePasswordRateLimiter(options);
     options.OnRejected = async (context, cancellationToken) =>
@@ -549,6 +552,43 @@ public partial class Program
             });
             await context.HttpContext.Response.WriteAsync(payload, context.HttpContext.RequestAborted);
         };
+    }
+
+    public static void ConfigureChatbotTutorRateLimiter(RateLimiterOptions options)
+    {
+        options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+
+        options.AddPolicy("ChatbotTutorPolicy", httpContext =>
+        {
+            var userIdClaim = httpContext.User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (int.TryParse(userIdClaim, out var uid) && uid > 0)
+            {
+                return RateLimitPartition.GetFixedWindowLimiter(
+                    partitionKey: $"tutor:user:{uid}",
+                    factory: _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = 15,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0,
+                        AutoReplenishment = true
+                    });
+            }
+
+            var username = httpContext.User.Identity?.Name;
+            var partitionKey = !string.IsNullOrWhiteSpace(username)
+                ? $"tutor:name:{username}"
+                : $"tutor:ip:{httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown"}";
+
+            return RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: partitionKey,
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = 15,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueLimit = 0,
+                    AutoReplenishment = true
+                });
+        });
     }
 
     public static void ConfigureAuthLoginRateLimiter(RateLimiterOptions options)

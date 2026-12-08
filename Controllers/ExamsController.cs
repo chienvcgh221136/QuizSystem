@@ -24,16 +24,20 @@ namespace QuizApi.Controllers
 
     public class FullQuestionRequest
     {
+        public int? QuestionId { get; set; }
         public string Text { get; set; } = string.Empty;
         public string Type { get; set; } = "Multiple Choice";
+        public string? Level { get; set; }
         public List<string> Options { get; set; } = new();
         public string Answer { get; set; } = string.Empty;
+        public string? Explanation { get; set; }
         public string? ImageUrl { get; set; }  // URL Cloudinary hoặc đường dẫn ảnh
     }
 
     public class CreateFullExamRequest
     {
         public string Title { get; set; } = string.Empty;
+        public string? Description { get; set; }
         public string Category { get; set; } = string.Empty;
         public string Level { get; set; } = "Trung cấp";
         public int TimeLimit { get; set; } = 30;
@@ -51,10 +55,10 @@ namespace QuizApi.Controllers
     {
         private readonly QuizDbContext _context;
         private readonly FileParserService _fileParser;
-        private readonly GroqService _groqService;
+        private readonly IGroqVisionClient _groqService;
         private readonly CloudinaryService _cloudinary;
 
-        public ExamsController(QuizDbContext context, FileParserService fileParser, GroqService groqService, CloudinaryService cloudinary)
+        public ExamsController(QuizDbContext context, FileParserService fileParser, IGroqVisionClient groqService, CloudinaryService cloudinary)
         {
             _context    = context;
             _fileParser = fileParser;
@@ -76,8 +80,29 @@ namespace QuizApi.Controllers
         private static readonly Dictionary<string, string> LevelCanonicalMap = new(StringComparer.OrdinalIgnoreCase)
         {
             { "Sơ cấp", "Sơ cấp" },
+            { "So cap", "Sơ cấp" },
+            { "Cơ bản", "Sơ cấp" },
+            { "Co ban", "Sơ cấp" },
+            { "Dễ", "Sơ cấp" },
+            { "De", "Sơ cấp" },
+            { "Easy", "Sơ cấp" },
+            { "Beginner", "Sơ cấp" },
+            { "Basic", "Sơ cấp" },
+            { "Elementary", "Sơ cấp" },
             { "Trung cấp", "Trung cấp" },
-            { "Cao cấp", "Cao cấp" }
+            { "Trung cap", "Trung cấp" },
+            { "Trung bình", "Trung cấp" },
+            { "Trung binh", "Trung cấp" },
+            { "Medium", "Trung cấp" },
+            { "Intermediate", "Trung cấp" },
+            { "Cao cấp", "Cao cấp" },
+            { "Cao cap", "Cao cấp" },
+            { "Khó", "Cao cấp" },
+            { "Kho", "Cao cấp" },
+            { "Nâng cao", "Cao cấp" },
+            { "Nang cao", "Cao cấp" },
+            { "Hard", "Cao cấp" },
+            { "Advanced", "Cao cấp" }
         };
 
         private static readonly Dictionary<string, string> StatusCanonicalMap = new(StringComparer.OrdinalIgnoreCase)
@@ -1185,109 +1210,325 @@ namespace QuizApi.Controllers
             }
         }
 
-        [HttpPost("full")]
-        [Authorize(Roles = "Admin")]
-        public async Task<IActionResult> CreateFullExam([FromBody] CreateFullExamRequest request)
+        private static string NormalizeFullQuestionAnswer(string? answer, List<string> options)
         {
-            using var transaction = await _context.Database.BeginTransactionAsync();
-            try
+            if (string.IsNullOrWhiteSpace(answer)) return "A";
+            var a = answer.Trim();
+            if (a.Length == 1)
             {
-                var newExam = new Exam
-                {
-                    Title = request.Title,
-                    Category = request.Category,
-                    Level = request.Level,
-                    TimeLimit = request.TimeLimit,
-                    TotalScore = request.TotalScore,
-                    Status = request.Status,
-                    CreatedBy = request.CreatedByAI ? "AI" : (User.Identity?.Name ?? "admin"),
-                    CreatedAt = DateTime.Now
-                };
+                var single = char.ToUpperInvariant(a[0]);
+                if (single is >= 'A' and <= 'D') return single.ToString();
+            }
 
-                await _context.Exams.AddAsync(newExam);
-                await _context.SaveChangesAsync();
+            if (a.Length >= 2 && char.ToUpperInvariant(a[0]) is >= 'A' and <= 'D' && (a[1] == '.' || a[1] == ')' || a[1] == ':'))
+            {
+                return char.ToUpperInvariant(a[0]).ToString();
+            }
 
-                int order = 1;
-                foreach (var qReq in request.Questions)
+            for (int i = 0; i < options.Count && i < 4; i++)
+            {
+                var opt = (options[i] ?? string.Empty).Trim();
+                if (string.Equals(opt, a, StringComparison.OrdinalIgnoreCase))
+                    return ((char)('A' + i)).ToString();
+            }
+
+            for (int i = 0; i < options.Count && i < 4; i++)
+            {
+                var opt = (options[i] ?? string.Empty).Trim();
+                if (!string.IsNullOrEmpty(opt) && a.IndexOf(opt, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return ((char)('A' + i)).ToString();
+            }
+
+            if (a.StartsWith("OPTION ", StringComparison.OrdinalIgnoreCase) && a.Length >= 8)
+            {
+                var optChar = char.ToUpperInvariant(a[7]);
+                if (optChar is >= 'A' and <= 'D') return optChar.ToString();
+            }
+
+            return a;
+        }
+
+        private async Task<(IActionResult? Error, string Title, string Category, string Level, int TimeLimit, List<(FullQuestionRequest Raw, QuestionFieldValidationResult Validated)> Questions)>
+            ValidateFullExamRequestAsync(CreateFullExamRequest? request, int? excludeExamId = null, bool forceRequireBankQuestions = false)
+        {
+            if (request == null)
+                return (BadRequest(new { message = "Dữ liệu đề thi không hợp lệ." }), string.Empty, string.Empty, string.Empty, 0, new());
+
+            var title = (request.Title ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(title))
+                return (BadRequest(new { message = "Vui lòng nhập tên đề thi." }), string.Empty, string.Empty, string.Empty, 0, new());
+            if (title.Length > 255)
+                return (BadRequest(new { message = "Tên đề thi không được vượt quá 255 ký tự." }), string.Empty, string.Empty, string.Empty, 0, new());
+
+            if (await IsDuplicateExamTitleAsync(title, excludeExamId))
+                return (Conflict(new { message = "Tên đề thi đã tồn tại. Vui lòng chọn tên khác." }), string.Empty, string.Empty, string.Empty, 0, new());
+
+            var category = CanonicalizeCategory(request.Category);
+            if (string.IsNullOrWhiteSpace(category))
+                return (BadRequest(new { message = "Vui lòng chọn hoặc nhập danh mục." }), string.Empty, string.Empty, string.Empty, 0, new());
+            if (category.Length > 50)
+                return (BadRequest(new { message = "Danh mục không được vượt quá 50 ký tự." }), string.Empty, string.Empty, string.Empty, 0, new());
+
+            if (!TryNormalizeLevel(request.Level, out var level))
+                return (BadRequest(new { message = "Cấp độ không hợp lệ. Chỉ chấp nhận: Sơ cấp, Trung cấp, Cao cấp." }), string.Empty, string.Empty, string.Empty, 0, new());
+
+            if (request.TimeLimit < MinExamTimeLimitMinutes || request.TimeLimit > MaxExamTimeLimitMinutes)
+                return (BadRequest(new { message = $"Thời gian làm bài phải từ {MinExamTimeLimitMinutes} đến {MaxExamTimeLimitMinutes} phút." }), string.Empty, string.Empty, string.Empty, 0, new());
+
+            if (request.Questions == null || request.Questions.Count < MinExamQuestionCount)
+                return (BadRequest(new { message = $"Theo quy định tạo đề, mỗi đề thi phải có tối thiểu {MinExamQuestionCount} câu hỏi (hiện có {request.Questions?.Count ?? 0} câu)." }), string.Empty, string.Empty, string.Empty, 0, new());
+
+            if (request.Questions.Count > MaxExamQuestionCount)
+                return (BadRequest(new { message = $"Mỗi đề thi chỉ được có tối đa {MaxExamQuestionCount} câu hỏi (hiện có {request.Questions.Count} câu)." }), string.Empty, string.Empty, string.Empty, 0, new());
+
+            bool requireExistingBankQuestions = forceRequireBankQuestions || request.CreatedByAI;
+            HashSet<int>? activeBankIds = null;
+            HashSet<int>? seenBankIds = null;
+            if (requireExistingBankQuestions)
+            {
+                var ids = await _context.QuestionBank
+                    .AsNoTracking()
+                    .Where(q => q.IsActive)
+                    .Select(q => q.QuestionId)
+                    .ToListAsync();
+                activeBankIds = ids.ToHashSet();
+                seenBankIds = new HashSet<int>();
+            }
+
+            var validatedQuestions = new List<(FullQuestionRequest Raw, QuestionFieldValidationResult Validated)>(request.Questions.Count);
+            var seenSignatures = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < request.Questions.Count; i++)
+            {
+                var qReq = request.Questions[i];
+                if (qReq == null)
+                    return (BadRequest(new { message = $"Câu {i + 1}: Dữ liệu câu hỏi không hợp lệ." }), string.Empty, string.Empty, string.Empty, 0, new());
+
+                if (requireExistingBankQuestions)
                 {
-                    // Sanitize Answer: Ensure it is "A", "B", "C", or "D"
-                    string NormalizeAnswer(string? answer, List<string> options)
+                    if (!qReq.QuestionId.HasValue || qReq.QuestionId.Value <= 0 || activeBankIds == null || !activeBankIds.Contains(qReq.QuestionId.Value))
                     {
-                        if (string.IsNullOrWhiteSpace(answer)) return "A";
-                        var a = answer.Trim();
-                        // If starts with letter A-D (with optional punctuation), use it
-                        if (a.Length > 0)
-                        {
-                            var first = char.ToUpperInvariant(a[0]);
-                            if (first >= 'A' && first <= 'D') return first.ToString();
-                        }
-
-                        // Try to match exact option text (case-insensitive, trimmed)
-                        for (int i = 0; i < options.Count; i++)
-                        {
-                            var opt = (options[i] ?? string.Empty).Trim();
-                            if (string.Equals(opt, a, StringComparison.OrdinalIgnoreCase)) return ((char)('A' + i)).ToString();
-                        }
-
-                        // Try contains (option text within answer)
-                        for (int i = 0; i < options.Count; i++)
-                        {
-                            var opt = (options[i] ?? string.Empty).Trim();
-                            if (!string.IsNullOrEmpty(opt) && a.IndexOf(opt, StringComparison.OrdinalIgnoreCase) >= 0) return ((char)('A' + i)).ToString();
-                        }
-
-                        // Fallback to first option
-                        return "A";
+                        return (BadRequest(new { message = $"Câu {i + 1}: Đề thi AI bắt buộc sử dụng 100% câu hỏi đã có trong Ngân hàng câu hỏi (thiếu hoặc không tìm thấy mã câu hỏi hợp lệ)." }), string.Empty, string.Empty, string.Empty, 0, new());
                     }
+                    if (seenBankIds != null && !seenBankIds.Add(qReq.QuestionId.Value))
+                    {
+                        return (BadRequest(new { message = $"Câu {i + 1}: Trùng mã câu hỏi #{qReq.QuestionId.Value} với một câu khác trong cùng đề thi." }), string.Empty, string.Empty, string.Empty, 0, new());
+                    }
+                }
 
-                    string sanitizedAnswer = NormalizeAnswer(qReq.Answer, qReq.Options);
+                string questionLevel = level;
+                if (!string.IsNullOrWhiteSpace(qReq.Level))
+                {
+                    if (!TryNormalizeLevel(qReq.Level, out questionLevel))
+                        return (BadRequest(new { message = $"Câu {i + 1}: Cấp độ '{qReq.Level}' không hợp lệ. Chỉ chấp nhận: Sơ cấp, Trung cấp, Cao cấp." }), string.Empty, string.Empty, string.Empty, 0, new());
+                }
+
+                var options = qReq.Options ?? new List<string>();
+                string optA = options.Count > 0 ? options[0] : string.Empty;
+                string optB = options.Count > 1 ? options[1] : string.Empty;
+                string? optC = options.Count > 2 ? options[2] : null;
+                string? optD = options.Count > 3 ? options[3] : null;
+                string normalizedAnswer = NormalizeFullQuestionAnswer(qReq.Answer, options);
+
+                var validated = QuestionExcelHelper.ValidateAndNormalize(
+                    qReq.Text,
+                    optA,
+                    optB,
+                    optC,
+                    optD,
+                    normalizedAnswer,
+                    category,
+                    questionLevel,
+                    qReq.Explanation,
+                    qReq.ImageUrl);
+
+                if (!validated.IsValid)
+                {
+                    return (BadRequest(new { message = $"Câu {i + 1}: {string.Join(" ", validated.Errors)}" }), string.Empty, string.Empty, string.Empty, 0, new());
+                }
+
+                var sig = QuestionExcelHelper.BuildDuplicateSignature(
+                    validated.Content,
+                    validated.OptionA,
+                    validated.OptionB,
+                    validated.OptionC,
+                    validated.OptionD,
+                    validated.ImageUrl);
+                if (seenSignatures.TryGetValue(sig, out int firstIndex))
+                {
+                    return (BadRequest(new { message = $"Câu {i + 1} bị trùng lặp nội dung và đáp án với câu {firstIndex + 1} trong cùng đề thi." }), string.Empty, string.Empty, string.Empty, 0, new());
+                }
+                seenSignatures[sig] = i;
+
+                validatedQuestions.Add((qReq, validated));
+            }
+
+            return (null, title, category, level, request.TimeLimit, validatedQuestions);
+        }
+
+        private async Task<int> ResolveAndAttachFullQuestionsAsync(
+            int examId,
+            IReadOnlyList<(FullQuestionRequest Raw, QuestionFieldValidationResult Validated)> items,
+            bool requireExistingBankQuestions = false)
+        {
+            var existingQuestions = await _context.QuestionBank
+                .AsNoTracking()
+                .Where(q => q.IsActive)
+                .Select(q => new
+                {
+                    q.QuestionId,
+                    q.Content,
+                    q.OptionA,
+                    q.OptionB,
+                    q.OptionC,
+                    q.OptionD,
+                    q.ImageUrl
+                })
+                .ToListAsync();
+
+            var activeById = existingQuestions.ToDictionary(q => q.QuestionId);
+            var sigToId = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var q in existingQuestions)
+            {
+                var sig = QuestionExcelHelper.BuildDuplicateSignature(
+                    q.Content, q.OptionA, q.OptionB, q.OptionC, q.OptionD, q.ImageUrl);
+                if (!sigToId.ContainsKey(sig))
+                {
+                    sigToId[sig] = q.QuestionId;
+                }
+            }
+
+            var attachedIds = new HashSet<int>();
+            double scorePerQuestion = Math.Round(FixedExamTotalScore / items.Count, 4);
+            int order = 1;
+
+            foreach (var (raw, validated) in items)
+            {
+                var sig = QuestionExcelHelper.BuildDuplicateSignature(
+                    validated.Content,
+                    validated.OptionA,
+                    validated.OptionB,
+                    validated.OptionC,
+                    validated.OptionD,
+                    validated.ImageUrl);
+
+                int resolvedQuestionId = 0;
+
+                if (raw.QuestionId.HasValue &&
+                    raw.QuestionId.Value > 0 &&
+                    activeById.TryGetValue(raw.QuestionId.Value, out var byId))
+                {
+                    if (requireExistingBankQuestions)
+                    {
+                        resolvedQuestionId = byId.QuestionId;
+                    }
+                    else
+                    {
+                        var existingSig = QuestionExcelHelper.BuildDuplicateSignature(
+                            byId.Content, byId.OptionA, byId.OptionB, byId.OptionC, byId.OptionD, byId.ImageUrl);
+                        if (string.Equals(existingSig, sig, StringComparison.Ordinal))
+                        {
+                            resolvedQuestionId = byId.QuestionId;
+                        }
+                    }
+                }
+
+                if (!requireExistingBankQuestions && resolvedQuestionId == 0 && sigToId.TryGetValue(sig, out var matchedId))
+                {
+                    resolvedQuestionId = matchedId;
+                }
+
+                if (resolvedQuestionId == 0)
+                {
+                    if (requireExistingBankQuestions)
+                    {
+                        throw new InvalidOperationException("Đề thi AI bắt buộc gắn 100% câu hỏi đã có sẵn trong Ngân hàng câu hỏi.");
+                    }
 
                     var newQuestion = new QuestionBank
                     {
-                        Content = qReq.Text,
-                        Category = request.Category,
-                        Level = request.Level,
-                        OptionA = qReq.Options.Count > 0 ? qReq.Options[0] : "",
-                        OptionB = qReq.Options.Count > 1 ? qReq.Options[1] : "",
-                        OptionC = qReq.Options.Count > 2 ? qReq.Options[2] : "",
-                        OptionD = qReq.Options.Count > 3 ? qReq.Options[3] : "",
-                        CorrectOption = sanitizedAnswer,
-                        ScorePerQuestion = (double)request.TotalScore / request.Questions.Count,
-                        ImageUrl = qReq.ImageUrl,  // Lưu URL ảnh Cloudinary
+                        Content = validated.Content,
+                        Category = validated.Category,
+                        Level = validated.Level,
+                        OptionA = validated.OptionA,
+                        OptionB = validated.OptionB,
+                        OptionC = validated.OptionC,
+                        OptionD = validated.OptionD,
+                        CorrectOption = validated.CorrectOption,
+                        Explanation = validated.Explanation,
+                        ScorePerQuestion = scorePerQuestion,
+                        ImageUrl = validated.ImageUrl,
+                        IsActive = true,
                         CreatedAt = DateTime.Now
                     };
 
                     await _context.QuestionBank.AddAsync(newQuestion);
                     await _context.SaveChangesAsync();
 
-                    await _context.ExamQuestions.AddAsync(new ExamQuestion
-                    {
-                        ExamId = newExam.ExamId,
-                        QuestionId = newQuestion.QuestionId,
-                        OrderIndex = order++
-                    });
+                    resolvedQuestionId = newQuestion.QuestionId;
+                    sigToId[sig] = resolvedQuestionId;
                 }
 
+                if (!attachedIds.Add(resolvedQuestionId))
+                {
+                    continue;
+                }
+
+                await _context.ExamQuestions.AddAsync(new ExamQuestion
+                {
+                    ExamId = examId,
+                    QuestionId = resolvedQuestionId,
+                    OrderIndex = order++
+                });
+            }
+
+            await _context.SaveChangesAsync();
+            return attachedIds.Count;
+        }
+
+        [HttpPost("full")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> CreateFullExam([FromBody] CreateFullExamRequest? request)
+        {
+            var validation = await ValidateFullExamRequestAsync(request);
+            if (validation.Error != null)
+                return validation.Error;
+
+            await using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                var newExam = new Exam
+                {
+                    Title = validation.Title,
+                    Description = string.IsNullOrWhiteSpace(request!.Description) ? null : request.Description.Trim(),
+                    Category = validation.Category,
+                    Level = validation.Level,
+                    TimeLimit = validation.TimeLimit,
+                    TotalScore = FixedExamTotalScore,
+                    Status = "Draft", // Luôn lưu Nháp, chỉ xuất bản qua bước Duyệt (ApproveExam)
+                    CreatedBy = request.CreatedByAI ? "AI" : (User.Identity?.Name ?? "admin"),
+                    CreatedAt = DateTime.Now,
+                    ApprovedBy = null,
+                    ApprovedAt = null
+                };
+
+                await _context.Exams.AddAsync(newExam);
                 await _context.SaveChangesAsync();
 
-                if (newExam.Status == "Published")
-                {
-                    var notification = new Notification
-                    {
-                        Title = "Đề thi mới xuất bản",
-                        Message = $"Đề thi \"{newExam.Title}\" ({newExam.Category} - {newExam.Level}) đã được đăng tải. Thử sức ngay!",
-                        Type = "Exam",
-                        TargetId = newExam.ExamId,
-                        IsRead = false,
-                        CreatedAt = DateTime.Now
-                    };
-                    await _context.Notifications.AddAsync(notification);
-                    await _context.SaveChangesAsync();
-                }
+                int attachedCount = await ResolveAndAttachFullQuestionsAsync(
+                    newExam.ExamId,
+                    validation.Questions,
+                    requireExistingBankQuestions: request.CreatedByAI);
 
                 await transaction.CommitAsync();
 
-                return Ok(new { message = "Đã lưu bộ đề thi thành công!", examId = newExam.ExamId });
+                return Ok(new
+                {
+                    message = "Đã lưu bản thảo đề thi thành công!",
+                    examId = newExam.ExamId,
+                    status = newExam.Status,
+                    totalScore = newExam.TotalScore,
+                    questionCount = attachedCount
+                });
             }
             catch (Exception ex)
             {
@@ -1295,6 +1536,77 @@ namespace QuizApi.Controllers
                 var innerMsg = ex.InnerException != null ? ex.InnerException.Message : "";
                 Console.WriteLine($"[CreateFullExam Error] {ex.Message}. Inner: {innerMsg}");
                 return StatusCode(500, new { message = "Lỗi khi lưu bộ đề đầy đủ.", error = ex.Message, innerError = innerMsg });
+            }
+        }
+
+        [HttpPut("{id}/full")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> UpdateFullExam(int id, [FromBody] CreateFullExamRequest? request)
+        {
+            var existingExam = await _context.Exams.FirstOrDefaultAsync(e => e.ExamId == id);
+            if (existingExam == null)
+                return NotFound(new { message = "Không tìm thấy đề thi." });
+
+            if (existingExam.Status == "Archived")
+                return Conflict(new { message = "Đề thi đang ở trạng thái Lưu trữ và không thể chỉnh sửa." });
+
+            if (existingExam.Status != "Draft")
+                return BadRequest(new { message = "Chỉ có thể cập nhật toàn bộ câu hỏi khi đề thi đang ở Bản nháp." });
+
+            bool hasAttempts = await _context.ExamResults.AsNoTracking().AnyAsync(r => r.ExamId == id)
+                || await _context.ExamSnapshotQuestions.AsNoTracking().AnyAsync(s => s.ExamId == id);
+            if (hasAttempts)
+                return Conflict(new { message = "Đề thi đã có lượt thi hoặc snapshot, không thể ghi đè danh sách câu hỏi." });
+
+            bool isAiExam = request?.CreatedByAI == true ||
+                            string.Equals(existingExam.CreatedBy, "AI", StringComparison.OrdinalIgnoreCase);
+            var validation = await ValidateFullExamRequestAsync(request, excludeExamId: id, forceRequireBankQuestions: isAiExam);
+            if (validation.Error != null)
+                return validation.Error;
+
+            await using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                existingExam.Title = validation.Title;
+                existingExam.Description = string.IsNullOrWhiteSpace(request!.Description) ? existingExam.Description : request.Description.Trim();
+                existingExam.Category = validation.Category;
+                existingExam.Level = validation.Level;
+                existingExam.TimeLimit = validation.TimeLimit;
+                existingExam.TotalScore = FixedExamTotalScore;
+                if (request.CreatedByAI)
+                    existingExam.CreatedBy = "AI";
+
+                _context.Exams.Update(existingExam);
+
+                var oldLinks = await _context.ExamQuestions.Where(eq => eq.ExamId == id).ToListAsync();
+                if (oldLinks.Count > 0)
+                {
+                    _context.ExamQuestions.RemoveRange(oldLinks);
+                    await _context.SaveChangesAsync();
+                }
+
+                int attachedCount = await ResolveAndAttachFullQuestionsAsync(
+                    id,
+                    validation.Questions,
+                    requireExistingBankQuestions: isAiExam);
+
+                await transaction.CommitAsync();
+
+                return Ok(new
+                {
+                    message = "Đã cập nhật bản thảo đề thi thành công!",
+                    examId = existingExam.ExamId,
+                    status = existingExam.Status,
+                    totalScore = existingExam.TotalScore,
+                    questionCount = attachedCount
+                });
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                var innerMsg = ex.InnerException != null ? ex.InnerException.Message : "";
+                Console.WriteLine($"[UpdateFullExam Error] {ex.Message}. Inner: {innerMsg}");
+                return StatusCode(500, new { message = "Lỗi khi cập nhật bản thảo đề thi.", error = ex.Message, innerError = innerMsg });
             }
         }
 
@@ -1357,6 +1669,8 @@ Quy tắc bắt buộc:
                 // 3. Chia nhỏ ảnh thành các chunk (tối đa 4 trang/request) để tránh overload API
                 const int chunkSize = 4;
                 var allQuestions = new List<JsonElement>();
+                var acceptedSignatures = new List<(string Fingerprint, string OptionSig)>();
+                var exactFingerprints = new HashSet<string>(StringComparer.Ordinal);
                 var pageImages = parsed.PageImages;
 
                 for (int i = 0; i < pageImages.Count; i += chunkSize)
@@ -1379,6 +1693,8 @@ Quy tắc bắt buộc:
                             {
                                 foreach (var element in chunkDoc.RootElement.EnumerateArray())
                                 {
+                                    if (!TryAcceptVisionQuestionElement(element, acceptedSignatures, exactFingerprints))
+                                        continue;
                                     allQuestions.Add(element.Clone());
                                 }
                             }
@@ -1402,6 +1718,42 @@ Quy tắc bắt buộc:
             {
                 return StatusCode(500, new { message = "Lỗi khi xử lý file với Vision AI.", error = ex.Message });
             }
+        }
+
+        private static bool TryAcceptVisionQuestionElement(
+            JsonElement qElem,
+            List<(string Fingerprint, string OptionSig)> acceptedSignatures,
+            HashSet<string> exactFingerprints)
+        {
+            if (qElem.ValueKind != JsonValueKind.Object) return false;
+
+            string? text = null;
+            if (qElem.TryGetProperty("Text", out var tProp) && tProp.ValueKind == JsonValueKind.String)
+                text = tProp.GetString();
+            else if (qElem.TryGetProperty("text", out var tLowerProp) && tLowerProp.ValueKind == JsonValueKind.String)
+                text = tLowerProp.GetString();
+
+            var fp = ChatbotController.NormalizeQuestionFingerprint(text);
+            if (string.IsNullOrEmpty(fp)) return false;
+
+            var optTexts = new List<string?>();
+            if ((qElem.TryGetProperty("Options", out var oProp) || qElem.TryGetProperty("options", out oProp))
+                && oProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var opt in oProp.EnumerateArray())
+                {
+                    if (opt.ValueKind == JsonValueKind.String)
+                        optTexts.Add(opt.GetString());
+                }
+            }
+
+            var sig = (fp, ChatbotController.BuildQuestionOptionSignature(optTexts));
+            if (ChatbotController.IsDuplicateAgainstSignatures(sig, acceptedSignatures, exactFingerprints))
+                return false;
+
+            acceptedSignatures.Add(sig);
+            exactFingerprints.Add(sig.fp);
+            return true;
         }
 
         /// <summary>
@@ -1614,8 +1966,10 @@ VĂN BẢN ĐỀ THI:
                     }
                 }
 
-                // ── BƯỚC 6: Merge JSON từ tất cả chunk ────────────────────────
+                // ── BƯỚC 6: Merge JSON từ tất cả chunk (lọc trùng xuyên chunk) ──────
                 var allQuestions = new List<object>();
+                var acceptedSignatures = new List<(string Fingerprint, string OptionSig)>();
+                var exactFingerprints = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var raw in allRawResponses)
                 {
                     var cleaned = ExtractJsonArray(raw);
@@ -1627,6 +1981,9 @@ VĂN BẢN ĐỀ THI:
 
                         foreach (var qElem in jsonDoc.RootElement.EnumerateArray())
                         {
+                            if (!TryAcceptVisionQuestionElement(qElem, acceptedSignatures, exactFingerprints))
+                                continue;
+
                             string? imageUrl = null;
                             if (!isPageMode && qElem.TryGetProperty("ImageKey", out var imgKeyProp))
                             {
