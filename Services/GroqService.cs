@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -20,7 +23,26 @@ namespace QuizApi.Services
             CancellationToken cancellationToken = default);
     }
 
-    public class GroqService : IGroqChatClient
+    public interface IGroqVisionClient
+    {
+        Task<string> ChatWithVisionAsync(
+            string systemPrompt,
+            List<string> base64JpegImages,
+            CancellationToken cancellationToken = default);
+    }
+
+    public interface IGroqTutorClient
+    {
+        IAsyncEnumerable<string> StreamChatAsync(
+            string systemPrompt,
+            List<ChatMessage> history,
+            string userMessage,
+            int? maxTokens = null,
+            string? imageDataUrl = null,
+            CancellationToken cancellationToken = default);
+    }
+
+    public class GroqService : IGroqChatClient, IGroqVisionClient, IGroqTutorClient
     {
         private readonly HttpClient _httpClient;
         private readonly string _apiKey;
@@ -106,7 +128,10 @@ namespace QuizApi.Services
         /// </summary>
         /// <param name="systemPrompt">Hướng dẫn AI về cách xử lý dữ liệu.</param>
         /// <param name="base64JpegImages">Danh sách chuỗi Base64 thuần (không có data URI prefix) của từng ảnh trang.</param>
-        public async Task<string> ChatWithVisionAsync(string systemPrompt, List<string> base64JpegImages)
+        public async Task<string> ChatWithVisionAsync(
+            string systemPrompt,
+            List<string> base64JpegImages,
+            CancellationToken cancellationToken = default)
         {
             // Xây dựng mảng content theo chuẩn OpenAI multimodal
             var contentItems = new List<object>();
@@ -146,7 +171,124 @@ namespace QuizApi.Services
                 max_tokens = 8000
             };
 
-            return await SendRequestAsync(requestBody);
+            return await SendRequestAsync(requestBody, cancellationToken);
+        }
+
+        public async IAsyncEnumerable<string> StreamChatAsync(
+            string systemPrompt,
+            List<ChatMessage> history,
+            string userMessage,
+            int? maxTokens = null,
+            string? imageDataUrl = null,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            var messagesList = new List<object>
+            {
+                new { role = "system", content = systemPrompt }
+            };
+
+            if (history != null)
+            {
+                foreach (var msg in history)
+                {
+                    messagesList.Add(new { role = "user", content = msg.UserMessage });
+                    messagesList.Add(new { role = "assistant", content = msg.AiResponse });
+                }
+            }
+
+            bool hasImage = !string.IsNullOrWhiteSpace(imageDataUrl);
+            if (hasImage)
+            {
+                messagesList.Add(new
+                {
+                    role = "user",
+                    content = new object[]
+                    {
+                        new { type = "text", text = userMessage },
+                        new { type = "image_url", image_url = new { url = imageDataUrl } }
+                    }
+                });
+            }
+            else
+            {
+                messagesList.Add(new { role = "user", content = userMessage });
+            }
+
+            string targetModel = hasImage ? VisionModel : _model;
+            object requestBody = maxTokens.HasValue
+                ? new
+                {
+                    model = targetModel,
+                    messages = messagesList.ToArray(),
+                    max_tokens = maxTokens.Value,
+                    stream = true
+                }
+                : new
+                {
+                    model = targetModel,
+                    messages = messagesList.ToArray(),
+                    stream = true
+                };
+
+            var jsonRequest = JsonSerializer.Serialize(requestBody);
+            using var request = new HttpRequestMessage(HttpMethod.Post, GroqApiUrl)
+            {
+                Content = new StringContent(jsonRequest, Encoding.UTF8, "application/json")
+            };
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+
+            using var response = await _httpClient.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellationToken);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                var errorContent = await response.Content.ReadAsStringAsync(cancellationToken);
+                throw new Exception($"Groq API Error: {response.StatusCode} - {errorContent}");
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+
+            while (!reader.EndOfStream)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var line = await reader.ReadLineAsync(cancellationToken);
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+
+                var payload = line.Substring(5).Trim();
+                if (string.Equals(payload, "[DONE]", StringComparison.Ordinal))
+                    break;
+
+                string? deltaText = null;
+                try
+                {
+                    using var doc = JsonDocument.Parse(payload);
+                    if (doc.RootElement.TryGetProperty("choices", out var choices) &&
+                        choices.ValueKind == JsonValueKind.Array &&
+                        choices.GetArrayLength() > 0)
+                    {
+                        var firstChoice = choices[0];
+                        if (firstChoice.TryGetProperty("delta", out var delta) &&
+                            delta.TryGetProperty("content", out var contentProp) &&
+                            contentProp.ValueKind == JsonValueKind.String)
+                        {
+                            deltaText = contentProp.GetString();
+                        }
+                    }
+                }
+                catch (JsonException)
+                {
+                    // Bỏ qua chunk SSE không hoàn chỉnh
+                }
+
+                if (!string.IsNullOrEmpty(deltaText))
+                {
+                    yield return deltaText;
+                }
+            }
         }
 
         /// <summary>
@@ -155,12 +297,13 @@ namespace QuizApi.Services
         private async Task<string> SendRequestAsync(object requestBody, CancellationToken cancellationToken = default)
         {
             var jsonRequest = JsonSerializer.Serialize(requestBody);
-            var content = new StringContent(jsonRequest, Encoding.UTF8, "application/json");
+            using var request = new HttpRequestMessage(HttpMethod.Post, GroqApiUrl)
+            {
+                Content = new StringContent(jsonRequest, Encoding.UTF8, "application/json")
+            };
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
 
-            _httpClient.DefaultRequestHeaders.Clear();
-            _httpClient.DefaultRequestHeaders.Add("Authorization", $"Bearer {_apiKey}");
-
-            var response = await _httpClient.PostAsync(GroqApiUrl, content, cancellationToken);
+            var response = await _httpClient.SendAsync(request, cancellationToken);
             
             if (!response.IsSuccessStatusCode)
             {

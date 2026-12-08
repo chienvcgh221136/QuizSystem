@@ -1,0 +1,1042 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Security.Claims;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.FileProviders;
+using QuizApi.Controllers;
+using QuizApi.Models;
+using QuizApi.Services;
+using Xunit;
+
+namespace QuizApi.Tests
+{
+    internal sealed class FakeGroqTutorClient : IGroqTutorClient
+    {
+        public sealed record CapturedStreamCall(
+            string SystemPrompt,
+            List<ChatMessage> History,
+            string UserMessage,
+            int? MaxTokens,
+            string? ImageDataUrl);
+
+        public List<CapturedStreamCall> Calls { get; } = new();
+        public List<string> ChunksToYield { get; set; } = new() { "Xin ", "chào!" };
+
+        public async IAsyncEnumerable<string> StreamChatAsync(
+            string systemPrompt,
+            List<ChatMessage> history,
+            string userMessage,
+            int? maxTokens = null,
+            string? imageDataUrl = null,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            Calls.Add(new CapturedStreamCall(
+                systemPrompt,
+                history ?? new List<ChatMessage>(),
+                userMessage,
+                maxTokens,
+                imageDataUrl));
+
+            foreach (var chunk in ChunksToYield)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await Task.Yield();
+                yield return chunk;
+            }
+        }
+    }
+
+    internal sealed class FakeWebHostEnvironment : IWebHostEnvironment
+    {
+        public string WebRootPath { get; set; } = string.Empty;
+        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
+        public string ApplicationName { get; set; } = "QuizApi.Tests";
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        public string ContentRootPath { get; set; } = string.Empty;
+        public string EnvironmentName { get; set; } = "Development";
+    }
+
+    public class ChatbotTutorTests
+    {
+        private static SqliteConnection CreateConnection()
+        {
+            var connection = new SqliteConnection("DataSource=:memory:");
+            connection.Open();
+
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = @"
+                PRAGMA foreign_keys = ON;
+
+                CREATE TABLE Users (
+                    UserId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Username TEXT NOT NULL UNIQUE,
+                    PasswordHash TEXT NOT NULL,
+                    FullName TEXT NOT NULL,
+                    Email TEXT NULL,
+                    Role TEXT NOT NULL,
+                    IsActive INTEGER NOT NULL DEFAULT 1,
+                    CreatedAt TEXT NOT NULL
+                );
+
+                CREATE TABLE QuestionBank (
+                    QuestionId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Category TEXT NOT NULL,
+                    Level TEXT NOT NULL,
+                    Content TEXT NOT NULL,
+                    OptionA TEXT NOT NULL,
+                    OptionB TEXT NOT NULL,
+                    OptionC TEXT NULL,
+                    OptionD TEXT NULL,
+                    CorrectOption TEXT NOT NULL,
+                    Explanation TEXT NULL,
+                    ImageUrl TEXT NULL,
+                    ScorePerQuestion REAL NOT NULL DEFAULT 1.0,
+                    IsActive INTEGER NOT NULL DEFAULT 1,
+                    CreatedAt TEXT NOT NULL
+                );
+
+                CREATE TABLE Exams (
+                    ExamId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Title TEXT NOT NULL,
+                    Description TEXT NULL,
+                    Category TEXT NULL,
+                    Level TEXT NULL,
+                    TimeLimit INTEGER NOT NULL,
+                    TotalScore REAL NOT NULL,
+                    Status TEXT NOT NULL,
+                    CreatedBy TEXT NOT NULL,
+                    CreatedAt TEXT NOT NULL,
+                    ApprovedBy INTEGER NULL,
+                    ApprovedAt TEXT NULL
+                );
+
+                CREATE TABLE ExamResults (
+                    ResultId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ExamId INTEGER NOT NULL,
+                    UserId INTEGER NOT NULL,
+                    StartTime TEXT NOT NULL,
+                    SubmitTime TEXT NULL,
+                    Score REAL NULL,
+                    Status TEXT NOT NULL,
+                    SnapshotVersion INTEGER NOT NULL DEFAULT 0,
+                    ScoringVersion TEXT NULL,
+                    TotalQuestions INTEGER NULL,
+                    CorrectAnswers INTEGER NULL,
+                    Percentage TEXT NULL,
+                    TimeLimitMinutes INTEGER NULL
+                );
+
+                CREATE TABLE ExamSnapshotQuestions (
+                    SnapshotQuestionId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ResultId INTEGER NOT NULL,
+                    ExamId INTEGER NOT NULL,
+                    QuestionId INTEGER NOT NULL,
+                    QuestionContent TEXT NOT NULL,
+                    OptionA TEXT NOT NULL,
+                    OptionB TEXT NOT NULL,
+                    OptionC TEXT NULL,
+                    OptionD TEXT NULL,
+                    CorrectOption TEXT NOT NULL,
+                    QuestionOrder INTEGER NOT NULL,
+                    ImageUrl TEXT NULL,
+                    Explanation TEXT NULL,
+                    SnapshotVersion INTEGER NOT NULL DEFAULT 1,
+                    CreatedAt TEXT NOT NULL
+                );
+
+                CREATE TABLE UserAnswers (
+                    AnswerId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ResultId INTEGER NOT NULL,
+                    QuestionId INTEGER NOT NULL,
+                    SelectedOption TEXT NULL,
+                    IsCorrect INTEGER NOT NULL DEFAULT 0,
+                    AnsweredAt TEXT NULL
+                );
+
+                CREATE TABLE WrongQuestionProgress (
+                    ProgressId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    UserId INTEGER NOT NULL,
+                    QuestionId INTEGER NOT NULL,
+                    IsMastered INTEGER NOT NULL DEFAULT 0,
+                    IsDismissed INTEGER NOT NULL DEFAULT 0,
+                    LastMissedResultId INTEGER NULL,
+                    LastMissedAt TEXT NULL,
+                    MasteredAt TEXT NULL,
+                    DismissedAt TEXT NULL,
+                    LastAttemptAt TEXT NULL,
+                    AttemptCount INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE ChatMessages (
+                    MessageId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Username TEXT NOT NULL,
+                    UserMessage TEXT NOT NULL,
+                    AiResponse TEXT NOT NULL,
+                    SentAt TEXT NOT NULL,
+                    Metadata TEXT NULL
+                );
+            ";
+            cmd.ExecuteNonQuery();
+            return connection;
+        }
+
+        private static QuizDbContext CreateContext(SqliteConnection connection)
+        {
+            var options = new DbContextOptionsBuilder<QuizDbContext>()
+                .UseSqlite(connection)
+                .Options;
+            return new QuizDbContext(options);
+        }
+
+        private static ChatbotController CreateController(
+            QuizDbContext db,
+            IGroqChatClient groqClient,
+            int? userId,
+            string? username,
+            string role = "User",
+            IGroqTutorClient? tutorClient = null,
+            IWebHostEnvironment? webHostEnv = null,
+            Stream? responseBody = null)
+        {
+            var controller = new ChatbotController(
+                groqClient,
+                db,
+                new FileParserService(),
+                tutorClient,
+                webHostEnv);
+
+            var claims = new List<Claim>();
+            if (userId.HasValue)
+            {
+                claims.Add(new Claim(ClaimTypes.NameIdentifier, userId.Value.ToString()));
+            }
+            if (!string.IsNullOrWhiteSpace(username))
+            {
+                claims.Add(new Claim(ClaimTypes.Name, username));
+            }
+            claims.Add(new Claim(ClaimTypes.Role, role));
+
+            var identity = string.IsNullOrWhiteSpace(username) && !userId.HasValue
+                ? new ClaimsIdentity()
+                : new ClaimsIdentity(claims, "TestAuth");
+
+            var httpContext = new DefaultHttpContext
+            {
+                User = new ClaimsPrincipal(identity)
+            };
+            if (responseBody != null)
+            {
+                httpContext.Response.Body = responseBody;
+            }
+
+            controller.ControllerContext = new ControllerContext
+            {
+                HttpContext = httpContext
+            };
+            return controller;
+        }
+
+        [Fact]
+        public async Task Tutor_EmptyOrTooLongMessage_ReturnsBadRequest()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            var groq = new FakeGroqChatClient();
+            var controller = CreateController(db, groq, 1, "student1");
+
+            var emptyResult = await controller.Tutor(new ChatRequest { Message = "   " });
+            Assert.IsType<BadRequestObjectResult>(emptyResult);
+
+            var tooLongResult = await controller.Tutor(new ChatRequest { Message = new string('a', 2001) });
+            Assert.IsType<BadRequestObjectResult>(tooLongResult);
+            Assert.Empty(groq.CapturedCalls);
+        }
+
+        [Fact]
+        public async Task Tutor_MissingIdentity_ReturnsUnauthorized()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            var groq = new FakeGroqChatClient();
+            var controller = CreateController(db, groq, null, null);
+
+            var result = await controller.Tutor(new ChatRequest { Message = "Xin chào" });
+            Assert.IsType<UnauthorizedObjectResult>(result);
+            Assert.Empty(groq.CapturedCalls);
+        }
+
+        [Fact]
+        public async Task Tutor_LegacySnapshotVersionZero_DoesNotReturn409AndAnalyzesLegacyWrongAnswers()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "student_legacy",
+                PasswordHash = "hash",
+                FullName = "Student Legacy",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+            await db.SaveChangesAsync();
+
+            var exam = new Exam
+            {
+                Title = "Đề C# Legacy",
+                Category = "C#",
+                Level = "Sơ cấp",
+                TimeLimit = 30,
+                TotalScore = 10,
+                Status = "Published",
+                CreatedBy = "admin",
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Exams.Add(exam);
+
+            var q1 = new QuestionBank
+            {
+                Category = "C#",
+                Level = "Sơ cấp",
+                Content = "Từ khóa khai báo hằng số trong C# là gì?",
+                OptionA = "const",
+                OptionB = "let",
+                OptionC = "var",
+                OptionD = "final",
+                CorrectOption = "A",
+                Explanation = "Dùng const cho hằng số biên dịch.",
+                ScorePerQuestion = 1,
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.QuestionBank.Add(q1);
+            await db.SaveChangesAsync();
+
+            var er = new ExamResult
+            {
+                ExamId = exam.ExamId,
+                UserId = student.UserId,
+                StartTime = DateTime.UtcNow.AddMinutes(-10),
+                SubmitTime = DateTime.UtcNow,
+                Score = 0,
+                Status = "Submitted",
+                SnapshotVersion = 0,
+                ScoringVersion = "LEGACY"
+            };
+            db.ExamResults.Add(er);
+            await db.SaveChangesAsync();
+
+            db.UserAnswers.Add(new UserAnswer
+            {
+                ResultId = er.ResultId,
+                QuestionId = q1.QuestionId,
+                SelectedOption = "B",
+                IsCorrect = false,
+                AnsweredAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+
+            var groq = new FakeGroqChatClient { ResponseToReturn = "Câu số 1 dùng `const` nhé!" };
+            var controller = CreateController(db, groq, student.UserId, student.Username);
+
+            var actionResult = await controller.Tutor(new ChatRequest { Message = "Giải thích giúp mình câu sai" });
+            Assert.IsType<OkObjectResult>(actionResult);
+
+            Assert.Single(groq.CapturedCalls);
+            var sysPrompt = groq.CapturedCalls[0].SystemPrompt;
+            Assert.Contains("Từ khóa khai báo hằng số trong C# là gì?", sysPrompt);
+            Assert.Contains("Dùng const cho hằng số biên dịch.", sysPrompt);
+        }
+
+        [Fact]
+        public async Task Tutor_SnapshotQuestions_IncludesBlankAndMissingUserAnswersAndNotesTruncation()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "student_blank",
+                PasswordHash = "hash",
+                FullName = "Student Blank",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+            await db.SaveChangesAsync();
+
+            var exam = new Exam
+            {
+                Title = "Đề Toán Tổng Hợp",
+                Category = "Toán",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                TotalScore = 10,
+                Status = "Published",
+                CreatedBy = "admin",
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Exams.Add(exam);
+            await db.SaveChangesAsync();
+
+            var er = new ExamResult
+            {
+                ExamId = exam.ExamId,
+                UserId = student.UserId,
+                StartTime = DateTime.UtcNow.AddMinutes(-30),
+                SubmitTime = DateTime.UtcNow,
+                Score = 0,
+                Status = "Expired",
+                SnapshotVersion = 1,
+                ScoringVersion = ScoringVersionHelper.Scale10V1,
+                TotalQuestions = 10,
+                CorrectAnswers = 0,
+                Percentage = 0m
+            };
+            db.ExamResults.Add(er);
+            await db.SaveChangesAsync();
+
+            for (int i = 1; i <= 10; i++)
+            {
+                db.ExamSnapshotQuestions.Add(new ExamSnapshotQuestion
+                {
+                    ResultId = er.ResultId,
+                    ExamId = exam.ExamId,
+                    QuestionId = 100 + i,
+                    QuestionContent = $"Câu hỏi Toán số {i}",
+                    OptionA = "1",
+                    OptionB = "2",
+                    OptionC = "3",
+                    OptionD = "4",
+                    CorrectOption = "A",
+                    QuestionOrder = i,
+                    SnapshotVersion = 1,
+                    CreatedAt = DateTime.UtcNow
+                });
+            }
+            db.UserAnswers.Add(new UserAnswer
+            {
+                ResultId = er.ResultId,
+                QuestionId = 101,
+                SelectedOption = "B",
+                IsCorrect = false,
+                AnsweredAt = DateTime.UtcNow
+            });
+            db.UserAnswers.Add(new UserAnswer
+            {
+                ResultId = er.ResultId,
+                QuestionId = 102,
+                SelectedOption = "",
+                IsCorrect = false,
+                AnsweredAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+
+            var groq = new FakeGroqChatClient { ResponseToReturn = "Mình sẽ hỗ trợ bạn từng câu nhé." };
+            var controller = CreateController(db, groq, student.UserId, student.Username);
+
+            var result = await controller.Tutor(new ChatRequest { Message = "Mình sai những câu nào?" });
+            Assert.IsType<OkObjectResult>(result);
+
+            var sysPrompt = groq.CapturedCalls[0].SystemPrompt;
+            Assert.Contains("CÂU SỐ 1 [Làm SAI]:", sysPrompt);
+            Assert.Contains("CÂU SỐ 2 [BỎ TRỐNG]:", sysPrompt);
+            Assert.Contains("Bỏ trống (Chưa chọn)", sysPrompt);
+            Assert.Contains("CÂU SỐ 8 [BỎ TRỐNG]:", sysPrompt);
+            Assert.DoesNotContain("CÂU SỐ 9 [", sysPrompt);
+            Assert.Contains("tổng cộng 10 câu làm sai/bỏ trống; còn 2 câu khác chưa liệt kê hết", sysPrompt);
+        }
+
+        [Fact]
+        public async Task Tutor_TargetedResultIdAndQuestionOrderBeyondTop8_IncludesExactQuestion()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "student_targeted",
+                PasswordHash = "hash",
+                FullName = "Student Targeted",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+
+            var oldExam = new Exam
+            {
+                Title = "Đề C# Cũ",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                TotalScore = 10,
+                Status = "Published",
+                CreatedBy = "admin",
+                CreatedAt = DateTime.UtcNow.AddDays(-2)
+            };
+            var newExam = new Exam
+            {
+                Title = "Đề SQL Mới",
+                Category = "SQL",
+                Level = "Sơ cấp",
+                TimeLimit = 30,
+                TotalScore = 10,
+                Status = "Published",
+                CreatedBy = "admin",
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Exams.AddRange(oldExam, newExam);
+            await db.SaveChangesAsync();
+
+            var oldResult = new ExamResult
+            {
+                ExamId = oldExam.ExamId,
+                UserId = student.UserId,
+                StartTime = DateTime.UtcNow.AddDays(-2),
+                SubmitTime = DateTime.UtcNow.AddDays(-2).AddMinutes(10),
+                Score = 2,
+                Status = "Submitted",
+                SnapshotVersion = 1,
+                ScoringVersion = ScoringVersionHelper.Scale10V1,
+                TotalQuestions = 12,
+                CorrectAnswers = 2,
+                Percentage = 16.67m
+            };
+            var newResult = new ExamResult
+            {
+                ExamId = newExam.ExamId,
+                UserId = student.UserId,
+                StartTime = DateTime.UtcNow.AddMinutes(-20),
+                SubmitTime = DateTime.UtcNow.AddMinutes(-5),
+                Score = 10,
+                Status = "Submitted",
+                SnapshotVersion = 1,
+                ScoringVersion = ScoringVersionHelper.Scale10V1,
+                TotalQuestions = 1,
+                CorrectAnswers = 1,
+                Percentage = 100m
+            };
+            db.ExamResults.AddRange(oldResult, newResult);
+            await db.SaveChangesAsync();
+
+            for (int i = 1; i <= 12; i++)
+            {
+                db.ExamSnapshotQuestions.Add(new ExamSnapshotQuestion
+                {
+                    ResultId = oldResult.ResultId,
+                    ExamId = oldExam.ExamId,
+                    QuestionId = 500 + i,
+                    QuestionContent = $"Câu C# số {i}",
+                    OptionA = "Đúng",
+                    OptionB = "Sai",
+                    CorrectOption = "A",
+                    QuestionOrder = i,
+                    SnapshotVersion = 1,
+                    CreatedAt = DateTime.UtcNow
+                });
+                db.UserAnswers.Add(new UserAnswer
+                {
+                    ResultId = oldResult.ResultId,
+                    QuestionId = 500 + i,
+                    SelectedOption = i == 12 ? "A" : "B",
+                    IsCorrect = i == 12,
+                    AnsweredAt = DateTime.UtcNow
+                });
+            }
+            db.ExamSnapshotQuestions.Add(new ExamSnapshotQuestion
+            {
+                ResultId = newResult.ResultId,
+                ExamId = newExam.ExamId,
+                QuestionId = 901,
+                QuestionContent = "Câu SQL số 1",
+                OptionA = "SELECT",
+                OptionB = "UPDATE",
+                CorrectOption = "A",
+                QuestionOrder = 1,
+                SnapshotVersion = 1,
+                CreatedAt = DateTime.UtcNow
+            });
+            db.UserAnswers.Add(new UserAnswer
+            {
+                ResultId = newResult.ResultId,
+                QuestionId = 901,
+                SelectedOption = "A",
+                IsCorrect = true,
+                AnsweredAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+
+            var groq = new FakeGroqChatClient { ResponseToReturn = "Câu số 12 giải thích như sau..." };
+            var controller = CreateController(db, groq, student.UserId, student.Username);
+
+            var res = await controller.Tutor(new ChatRequest
+            {
+                Message = "Giải thích giúp mình câu số 12",
+                ResultId = oldResult.ResultId
+            });
+            Assert.IsType<OkObjectResult>(res);
+
+            var sysPrompt = groq.CapturedCalls.Single().SystemPrompt;
+            Assert.Contains($"[ĐỀ THI ĐANG XEM (ResultId={oldResult.ResultId}): ĐỀ C# CŨ | Tổng số câu: 12]", sysPrompt);
+            Assert.Contains("CÂU SỐ 12 [Làm ĐÚNG]: \"Câu C# số 12\"", sysPrompt);
+        }
+
+        [Fact]
+        public async Task Tutor_WeaknessProfileAndPracticePool_PopulatedFromWrongQuestionProgress()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "student_weakness",
+                PasswordHash = "hash",
+                FullName = "Student Weakness",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+
+            var sqlQuestion = new QuestionBank
+            {
+                Category = "SQL",
+                Level = "Trung cấp",
+                Content = "Lệnh nào xóa toàn bộ dòng trong bảng nhanh nhất?",
+                OptionA = "DELETE",
+                OptionB = "TRUNCATE",
+                OptionC = "DROP",
+                OptionD = "REMOVE",
+                CorrectOption = "B",
+                Explanation = "TRUNCATE giải phóng page dữ liệu nhanh hơn DELETE.",
+                ScorePerQuestion = 1,
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.QuestionBank.Add(sqlQuestion);
+            await db.SaveChangesAsync();
+
+            db.WrongQuestionProgress.Add(new WrongQuestionProgress
+            {
+                UserId = student.UserId,
+                QuestionId = sqlQuestion.QuestionId,
+                IsMastered = false,
+                IsDismissed = false,
+                LastMissedAt = DateTime.UtcNow,
+                AttemptCount = 1
+            });
+            await db.SaveChangesAsync();
+
+            var groq = new FakeGroqChatClient { ResponseToReturn = "Bạn hãy thử trả lời câu SQL này nhé!" };
+            var controller = CreateController(db, groq, student.UserId, student.Username);
+
+            var res = await controller.Tutor(new ChatRequest { Message = "Đố lại 1 câu SQL từng sai" });
+            Assert.IsType<OkObjectResult>(res);
+
+            var sysPrompt = groq.CapturedCalls.Single().SystemPrompt;
+            Assert.Contains("SQL: 1 câu sai chưa thuộc", sysPrompt);
+            Assert.Contains($"[PRACTICE_Q#{sqlQuestion.QuestionId} | Môn: SQL | Mức: Trung cấp]", sysPrompt);
+            Assert.Contains("Đáp án đúng (GIẤU cho tới khi học viên trả lời): B", sysPrompt);
+        }
+
+        [Fact]
+        public async Task Tutor_TargetedQuestionWithLocalImage_SafelyResolvesDataUrlAndRejectsTraversal()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var tempRoot = Path.Combine(Path.GetTempPath(), $"quizchat_test_{Guid.NewGuid():N}");
+            var imgDir = Path.Combine(tempRoot, "uploads", "question-images");
+            Directory.CreateDirectory(imgDir);
+            var imgPath = Path.Combine(imgDir, "diagram.png");
+            await File.WriteAllBytesAsync(imgPath, new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+
+            try
+            {
+                var student = new User
+                {
+                    Username = "student_vision",
+                    PasswordHash = "hash",
+                    FullName = "Student Vision",
+                    Role = "User",
+                    IsActive = true,
+                    CreatedAt = DateTime.UtcNow
+                };
+                db.Users.Add(student);
+
+                var exam = new Exam
+                {
+                    Title = "Đề Hình Học",
+                    Category = "Toán",
+                    Level = "Sơ cấp",
+                    TimeLimit = 30,
+                    TotalScore = 10,
+                    Status = "Published",
+                    CreatedBy = "admin",
+                    CreatedAt = DateTime.UtcNow
+                };
+                db.Exams.Add(exam);
+                await db.SaveChangesAsync();
+
+                var er = new ExamResult
+                {
+                    ExamId = exam.ExamId,
+                    UserId = student.UserId,
+                    StartTime = DateTime.UtcNow.AddMinutes(-10),
+                    SubmitTime = DateTime.UtcNow,
+                    Score = 5,
+                    Status = "Submitted",
+                    SnapshotVersion = 1,
+                    ScoringVersion = ScoringVersionHelper.Scale10V1,
+                    TotalQuestions = 2,
+                    CorrectAnswers = 1,
+                    Percentage = 50m
+                };
+                db.ExamResults.Add(er);
+                await db.SaveChangesAsync();
+
+                db.ExamSnapshotQuestions.AddRange(
+                    new ExamSnapshotQuestion
+                    {
+                        ResultId = er.ResultId,
+                        ExamId = exam.ExamId,
+                        QuestionId = 1,
+                        QuestionContent = "Tính diện tích hình trong ảnh",
+                        OptionA = "10",
+                        OptionB = "20",
+                        CorrectOption = "B",
+                        QuestionOrder = 1,
+                        ImageUrl = "/uploads/question-images/diagram.png",
+                        SnapshotVersion = 1,
+                        CreatedAt = DateTime.UtcNow
+                    },
+                    new ExamSnapshotQuestion
+                    {
+                        ResultId = er.ResultId,
+                        ExamId = exam.ExamId,
+                        QuestionId = 2,
+                        QuestionContent = "Câu ảnh path traversal",
+                        OptionA = "A",
+                        OptionB = "B",
+                        CorrectOption = "A",
+                        QuestionOrder = 2,
+                        ImageUrl = "../../etc/passwd.png",
+                        SnapshotVersion = 1,
+                        CreatedAt = DateTime.UtcNow
+                    });
+                await db.SaveChangesAsync();
+
+                var fakeTutor = new FakeGroqTutorClient { ChunksToYield = new() { "Quan sát hình..." } };
+                var env = new FakeWebHostEnvironment { WebRootPath = tempRoot };
+                var controller = CreateController(
+                    db,
+                    new FakeGroqChatClient(),
+                    student.UserId,
+                    student.Username,
+                    tutorClient: fakeTutor,
+                    webHostEnv: env);
+
+                var okRes = await controller.Tutor(new ChatRequest
+                {
+                    Message = "Giải thích câu số 1",
+                    ResultId = er.ResultId,
+                    QuestionOrder = 1
+                });
+                Assert.IsType<OkObjectResult>(okRes);
+                Assert.Single(fakeTutor.Calls);
+                Assert.StartsWith("data:image/png;base64,", fakeTutor.Calls[0].ImageDataUrl);
+
+                // Path traversal phải bị từ chối (ImageDataUrl == null, fallback text)
+                var groqFallback = new FakeGroqChatClient { ResponseToReturn = "Không thấy ảnh." };
+                var controllerTraversal = CreateController(
+                    db,
+                    groqFallback,
+                    student.UserId,
+                    student.Username,
+                    tutorClient: fakeTutor,
+                    webHostEnv: env);
+
+                var res2 = await controllerTraversal.Tutor(new ChatRequest
+                {
+                    Message = "Giải thích câu số 2",
+                    ResultId = er.ResultId,
+                    QuestionOrder = 2
+                });
+                Assert.IsType<OkObjectResult>(res2);
+                Assert.Single(fakeTutor.Calls); // không gọi Vision vì imageDataUrl = null
+                Assert.Single(groqFallback.CapturedCalls);
+                Assert.Contains("ảnh chưa được truyền vào mô hình", groqFallback.CapturedCalls[0].SystemPrompt);
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot))
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+            }
+        }
+
+        [Fact]
+        public async Task Tutor_SeparatesHistoryFromAdminAskAndUsesConsistentCardRules()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var adminUser = new User
+            {
+                Username = "admin_dual",
+                PasswordHash = "hash",
+                FullName = "Admin Dual",
+                Role = "Admin",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(adminUser);
+
+            var completedExam = new Exam
+            {
+                Title = "Đề C# | Phần 1",
+                Category = "C#",
+                Level = "Sơ cấp",
+                TimeLimit = 30,
+                TotalScore = 10,
+                Status = "Published",
+                CreatedBy = "admin",
+                CreatedAt = DateTime.UtcNow
+            };
+            var inProgressExam = new Exam
+            {
+                Title = "Đề SQL Đang Thi",
+                Category = "SQL",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                TotalScore = 10,
+                Status = "Published",
+                CreatedBy = "admin",
+                CreatedAt = DateTime.UtcNow
+            };
+            var unattemptedExam = new Exam
+            {
+                Title = "Đề Toán Mới",
+                Category = "Toán",
+                Level = "Sơ cấp",
+                TimeLimit = 30,
+                TotalScore = 10,
+                Status = "Published",
+                CreatedBy = "admin",
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Exams.AddRange(completedExam, inProgressExam, unattemptedExam);
+            await db.SaveChangesAsync();
+
+            db.ExamResults.Add(new ExamResult
+            {
+                ExamId = completedExam.ExamId,
+                UserId = adminUser.UserId,
+                StartTime = DateTime.UtcNow.AddHours(-1),
+                SubmitTime = DateTime.UtcNow.AddMinutes(-30),
+                Score = 8,
+                Status = "Submitted",
+                SnapshotVersion = 1,
+                ScoringVersion = ScoringVersionHelper.Scale10V1,
+                TotalQuestions = 10,
+                CorrectAnswers = 8,
+                Percentage = 80m
+            });
+            db.ExamResults.Add(new ExamResult
+            {
+                ExamId = inProgressExam.ExamId,
+                UserId = adminUser.UserId,
+                StartTime = DateTime.UtcNow.AddMinutes(-5),
+                Status = "In_Progress",
+                SnapshotVersion = 1,
+                ScoringVersion = ScoringVersionHelper.Scale10V1
+            });
+
+            db.ChatMessages.Add(new ChatMessage
+            {
+                Username = adminUser.Username,
+                UserMessage = "Tạo đề C# 10 câu",
+                AiResponse = "{\"intent\":\"create_exam\"}",
+                SentAt = DateTime.UtcNow.AddMinutes(-10),
+                Metadata = "{\"intent\":\"create_exam\"}"
+            });
+            db.ChatMessages.Add(new ChatMessage
+            {
+                Username = adminUser.Username,
+                UserMessage = "Chào gia sư",
+                AiResponse = "Chào bạn!",
+                SentAt = DateTime.UtcNow.AddMinutes(-5),
+                Metadata = ChatbotController.TutorChatMetadata
+            });
+            await db.SaveChangesAsync();
+
+            var groq = new FakeGroqChatClient { ResponseToReturn = $"[CARD_EXAM|{unattemptedExam.ExamId}|Đề Toán Mới|Toán]" };
+            var controller = CreateController(db, groq, adminUser.UserId, adminUser.Username, "Admin");
+
+            var result = await controller.Tutor(new ChatRequest { Message = "Gợi ý đề thi cho mình" });
+            Assert.IsType<OkObjectResult>(result);
+
+            var call = groq.CapturedCalls.Single();
+            Assert.Single(call.History);
+            Assert.Equal("Chào gia sư", call.History[0].UserMessage);
+
+            Assert.Contains($"[CARD_EXAM|{unattemptedExam.ExamId}|Đề Toán Mới|Toán]", call.SystemPrompt);
+            Assert.Contains($"[CARD_EXAM|{inProgressExam.ExamId}|Đề SQL Đang Thi|SQL]", call.SystemPrompt);
+            Assert.Contains("Đề C# / Phần 1", call.SystemPrompt);
+            Assert.DoesNotContain("Ví dụ: [Tên đề thi](/user/exams?examId=1)", call.SystemPrompt);
+
+            var savedTutorMsg = await db.ChatMessages
+                .OrderByDescending(m => m.MessageId)
+                .FirstAsync();
+            Assert.Equal(ChatbotController.TutorChatMetadata, savedTutorMsg.Metadata);
+        }
+
+        [Fact]
+        public async Task GetTutorHistory_ReturnsOrderedTutorMessagesOnly()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            db.ChatMessages.AddRange(
+                new ChatMessage
+                {
+                    Username = "student_hist",
+                    UserMessage = "Tạo đề C#",
+                    AiResponse = "Admin draft",
+                    SentAt = DateTime.UtcNow.AddMinutes(-10),
+                    Metadata = "{\"intent\":\"create_exam\"}"
+                },
+                new ChatMessage
+                {
+                    Username = "student_hist",
+                    UserMessage = "Câu hỏi 1",
+                    AiResponse = "Trả lời 1",
+                    SentAt = DateTime.UtcNow.AddMinutes(-5),
+                    Metadata = ChatbotController.TutorChatMetadata
+                },
+                new ChatMessage
+                {
+                    Username = "student_hist",
+                    UserMessage = "Câu hỏi 2",
+                    AiResponse = "Trả lời 2",
+                    SentAt = DateTime.UtcNow.AddMinutes(-1),
+                    Metadata = ChatbotController.TutorChatMetadata
+                });
+            await db.SaveChangesAsync();
+
+            var controller = CreateController(db, new FakeGroqChatClient(), 1, "student_hist");
+            var actionResult = await controller.GetTutorHistory();
+            var ok = Assert.IsType<OkObjectResult>(actionResult);
+
+            var json = JsonSerializer.Serialize(ok.Value);
+            using var doc = JsonDocument.Parse(json);
+            var msgs = doc.RootElement.GetProperty("messages");
+            Assert.Equal(4, msgs.GetArrayLength());
+            Assert.Equal("user", msgs[0].GetProperty("role").GetString());
+            Assert.Equal("Câu hỏi 1", msgs[0].GetProperty("text").GetString());
+            Assert.Equal("ai", msgs[1].GetProperty("role").GetString());
+            Assert.Equal("Trả lời 1", msgs[1].GetProperty("text").GetString());
+            Assert.Equal("Câu hỏi 2", msgs[2].GetProperty("text").GetString());
+            Assert.Equal("Trả lời 2", msgs[3].GetProperty("text").GetString());
+        }
+
+        [Fact]
+        public async Task TutorStream_StreamsSseDeltasAndSavesHistory()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "student_stream",
+                PasswordHash = "hash",
+                FullName = "Student Stream",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+            await db.SaveChangesAsync();
+
+            using var bodyStream = new MemoryStream();
+            var fakeTutor = new FakeGroqTutorClient
+            {
+                ChunksToYield = new List<string> { "Xin ", "chào ", "bạn!" }
+            };
+            var controller = CreateController(
+                db,
+                new FakeGroqChatClient(),
+                student.UserId,
+                student.Username,
+                tutorClient: fakeTutor,
+                responseBody: bodyStream);
+
+            await controller.TutorStream(new ChatRequest { Message = "Chào AI" });
+
+            Assert.Equal(StatusCodes.Status200OK, controller.Response.StatusCode);
+            Assert.StartsWith("text/event-stream", controller.Response.ContentType);
+
+            bodyStream.Position = 0;
+            var rawSse = new StreamReader(bodyStream, Encoding.UTF8).ReadToEnd();
+            Assert.Contains("\"type\":\"delta\",\"content\":\"Xin \"", rawSse);
+            Assert.Contains("\"type\":\"delta\",\"content\":\"chào \"", rawSse);
+            Assert.Contains("\"type\":\"delta\",\"content\":\"bạn!\"", rawSse);
+            Assert.Contains("\"type\":\"done\",\"message\":\"Xin chào bạn!\"", rawSse);
+
+            var saved = await db.ChatMessages.SingleAsync();
+            Assert.Equal("Chào AI", saved.UserMessage);
+            Assert.Equal("Xin chào bạn!", saved.AiResponse);
+            Assert.Equal(ChatbotController.TutorChatMetadata, saved.Metadata);
+        }
+
+        [Fact]
+        public async Task ClearHistory_WithTutorScope_DeletesOnlyTutorMessages()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            db.ChatMessages.AddRange(
+                new ChatMessage
+                {
+                    Username = "admin_user",
+                    UserMessage = "Tạo đề SQL",
+                    AiResponse = "OK",
+                    SentAt = DateTime.UtcNow.AddMinutes(-5),
+                    Metadata = "{\"intent\":\"create_exam\"}"
+                },
+                new ChatMessage
+                {
+                    Username = "admin_user",
+                    UserMessage = "Hỏi gia sư",
+                    AiResponse = "Chào bạn",
+                    SentAt = DateTime.UtcNow,
+                    Metadata = ChatbotController.TutorChatMetadata
+                });
+            await db.SaveChangesAsync();
+
+            var controller = CreateController(db, new FakeGroqChatClient(), 1, "admin_user", "Admin");
+            var res = await controller.ClearHistory("tutor");
+            Assert.IsType<OkObjectResult>(res);
+
+            var remaining = await db.ChatMessages.ToListAsync();
+            Assert.Single(remaining);
+            Assert.Equal("Tạo đề SQL", remaining[0].UserMessage);
+        }
+    }
+}
