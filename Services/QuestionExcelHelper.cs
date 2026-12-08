@@ -74,6 +74,8 @@ namespace QuizApi.Services
         public const int MaxZipEntryCount = 2000;
         public const long MaxZipTotalUncompressedBytes = 100 * 1024 * 1024;
         public const long MaxZipSingleEntryBytes = 25 * 1024 * 1024;
+        public const double MaxZipCompressionRatio = 100.0;
+        private const long MinBytesForCompressionRatioCheck = 100 * 1024;
         private const int MaxExternalImageRedirects = 3;
         private static readonly TimeSpan ExternalImageTimeout = TimeSpan.FromSeconds(8);
 
@@ -861,7 +863,7 @@ namespace QuizApi.Services
             return XDocument.Load(reader);
         }
 
-        private static bool TryCopyStreamWithLimit(Stream source, Stream destination, long maxBytes)
+        internal static bool TryCopyStreamWithLimit(Stream source, Stream destination, long maxBytes)
         {
             var buffer = new byte[81920];
             long total = 0;
@@ -914,6 +916,7 @@ namespace QuizApi.Services
                 }
 
                 long totalUncompressed = 0;
+                bool hasAbnormalRatio = false;
                 var scratch = new byte[81920];
 
                 foreach (var entry in archive.Entries)
@@ -945,6 +948,25 @@ namespace QuizApi.Services
                             return false;
                         }
                     }
+
+                    if (entryActual > 0 && entry.CompressedLength <= 0)
+                    {
+                        errorMessage = "Cấu trúc nén của file Excel không hợp lệ.";
+                        return false;
+                    }
+
+                    if (entry.CompressedLength > 0 &&
+                        entryActual > MinBytesForCompressionRatioCheck &&
+                        ((double)entryActual / entry.CompressedLength) > MaxZipCompressionRatio)
+                    {
+                        hasAbnormalRatio = true;
+                    }
+                }
+
+                if (hasAbnormalRatio)
+                {
+                    errorMessage = "Tỷ lệ nén của một thành phần trong file Excel vượt quá giới hạn an toàn.";
+                    return false;
                 }
 
                 return true;
