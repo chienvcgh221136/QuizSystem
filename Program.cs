@@ -68,6 +68,20 @@ builder.Services.AddSwaggerGen(c =>
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
+        var primaryIssuer = Environment.GetEnvironmentVariable("JWT_ISSUER") ?? builder.Configuration["JwtSettings:Issuer"];
+        var externalIssuer = Environment.GetEnvironmentVariable("EXTERNAL_JWT_ISSUER") ?? builder.Configuration["JwtSettings:ExternalIssuer"];
+        var validIssuers = new[] { primaryIssuer, externalIssuer }
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s!)
+            .ToArray();
+
+        var primaryAudience = Environment.GetEnvironmentVariable("JWT_AUDIENCE") ?? builder.Configuration["JwtSettings:Audience"];
+        var externalAudience = Environment.GetEnvironmentVariable("EXTERNAL_JWT_AUDIENCE") ?? builder.Configuration["JwtSettings:ExternalAudience"];
+        var validAudiences = new[] { primaryAudience, externalAudience }
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s!)
+            .ToArray();
+
         options.TokenValidationParameters = new TokenValidationParameters
         {
             ValidateIssuer = true,
@@ -75,31 +89,26 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             ValidateLifetime = true,
             ValidateIssuerSigningKey = true,
 
-            // Chấp nhận token từ CẢ HAI hệ thống (QuizChat và QuizSystemApp)
-            ValidIssuers = new[]
-            {
-                Environment.GetEnvironmentVariable("JWT_ISSUER") ?? builder.Configuration["JwtSettings:Issuer"],
-                "QuizSystem"   // Issuer của QuizSystemApp
-            },
-            ValidAudiences = new[]
-            {
-                Environment.GetEnvironmentVariable("JWT_AUDIENCE") ?? builder.Configuration["JwtSettings:Audience"],
-                "QuizSystemClient"  // Audience của QuizSystemApp
-            },
+            ValidIssuers = validIssuers,
+            ValidAudiences = validAudiences,
 
-            // Thử key QuizChat trước, nếu không được thì thử key QuizSystemApp
             IssuerSigningKeyResolver = (token, securityToken, kid, parameters) =>
             {
                 var keys = new List<Microsoft.IdentityModel.Tokens.SecurityKey>();
 
-                // Key của QuizChat backend
                 var quizChatKey = Environment.GetEnvironmentVariable("JWT_SECRET_KEY")
-                    ?? builder.Configuration["JwtSettings:SecretKey"]!;
-                keys.Add(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(quizChatKey)));
+                    ?? builder.Configuration["JwtSettings:SecretKey"];
+                if (!string.IsNullOrWhiteSpace(quizChatKey))
+                {
+                    keys.Add(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(quizChatKey)));
+                }
 
-                // Key của QuizSystemApp backend
-                keys.Add(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(
-                    "SuperSecretKey12345!SuperSecretKey12345!")));
+                var externalKey = Environment.GetEnvironmentVariable("EXTERNAL_JWT_SECRET_KEY")
+                    ?? builder.Configuration["JwtSettings:ExternalSecretKey"];
+                if (!string.IsNullOrWhiteSpace(externalKey))
+                {
+                    keys.Add(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(externalKey)));
+                }
 
                 return keys;
             }
@@ -123,7 +132,48 @@ builder.Services.AddSingleton<QuizApi.Services.CloudinaryService>();
 
 // In-memory FixedWindowRateLimiter cho deployment 1 backend instance hiện tại;
 // nếu sau này mở rộng nhiều instance cần chuyển sang distributed rate limiter (ví dụ Redis).
-builder.Services.AddRateLimiter(ConfigureWrongQuestionsAskAiRateLimiter);
+builder.Services.AddRateLimiter(options =>
+{
+    ConfigureWrongQuestionsAskAiRateLimiter(options);
+    ConfigureAuthLoginRateLimiter(options);
+    ConfigureAuthChangePasswordRateLimiter(options);
+    options.OnRejected = async (context, cancellationToken) =>
+    {
+        context.HttpContext.Response.ContentType = "application/json; charset=utf-8";
+        var policyName = context.HttpContext.GetEndpoint()?.Metadata
+            .GetMetadata<EnableRateLimitingAttribute>()?.PolicyName;
+
+        string payload;
+        if (string.Equals(policyName, "AuthChangePasswordPolicy", StringComparison.Ordinal) ||
+            (policyName == null && context.HttpContext.Request.Path.StartsWithSegments("/api/Auth/change-password", StringComparison.OrdinalIgnoreCase)))
+        {
+            payload = JsonSerializer.Serialize(new
+            {
+                code = "AUTH_CHANGE_PASSWORD_RATE_LIMIT",
+                message = "Bạn đã thực hiện quá nhiều lần thử. Vui lòng thử lại sau."
+            });
+        }
+        else if (string.Equals(policyName, "AuthLoginPolicy", StringComparison.Ordinal) ||
+            (policyName == null && context.HttpContext.Request.Path.StartsWithSegments("/api/Auth/login", StringComparison.OrdinalIgnoreCase)))
+        {
+            payload = JsonSerializer.Serialize(new
+            {
+                message = "Bạn đã thử đăng nhập quá nhiều lần. Vui lòng thử lại sau ít phút.",
+                code = "AUTH_RATE_LIMIT_EXCEEDED"
+            });
+        }
+        else
+        {
+            payload = JsonSerializer.Serialize(new
+            {
+                message = "Bạn đã yêu cầu gia sư AI quá nhiều lần. Vui lòng thử lại sau ít phút.",
+                code = "AI_RATE_LIMIT_EXCEEDED"
+            });
+        }
+
+        await context.HttpContext.Response.WriteAsync(payload, context.HttpContext.RequestAborted);
+    };
+});
 
 // Cho phép upload file tối đa 20MB
 builder.Services.Configure<FormOptions>(options =>
@@ -423,6 +473,34 @@ using (var scope = app.Services.CreateScope())
                       ) = N'UserId,IsMastered,IsDismissed'
                 )
                     RAISERROR(N'[Database Init] Index IX_WrongQuestionProgress_User_Mastered_Dismissed sai cau truc.', 16, 1);
+
+                IF OBJECT_ID(N'dbo.Users', N'U') IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM sys.indexes i
+                       WHERE i.object_id = OBJECT_ID(N'dbo.Users')
+                         AND i.is_unique = 1 AND i.is_disabled = 0 AND i.has_filter = 0
+                         AND NOT EXISTS (SELECT 1 FROM sys.index_columns ic_inc WHERE ic_inc.object_id = i.object_id AND ic_inc.index_id = i.index_id AND ic_inc.is_included_column = 1)
+                         AND (
+                             SELECT STRING_AGG(col.name, N',') WITHIN GROUP (ORDER BY ic.key_ordinal)
+                             FROM sys.index_columns ic
+                             JOIN sys.columns col ON ic.object_id = col.object_id AND ic.column_id = col.column_id
+                             WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+                         ) = N'Username'
+                   )
+                BEGIN
+                    DECLARE @DupUsernameCnt INT = 0;
+                    SELECT @DupUsernameCnt = COUNT(*) FROM (
+                        SELECT LOWER([Username]) AS NormUsername
+                        FROM [dbo].[Users]
+                        GROUP BY LOWER([Username])
+                        HAVING COUNT(*) > 1
+                    ) d;
+                    IF @DupUsernameCnt > 0
+                        RAISERROR(N'[Database Init] dbo.Users co Username trung lap (khong phan biet hoa thuong), khong the tao UQ_Users_Username.', 16, 1);
+
+                    CREATE UNIQUE NONCLUSTERED INDEX [UQ_Users_Username]
+                        ON [dbo].[Users] ([Username] ASC);
+                END
             END
         ");
     } catch (Exception ex) {
@@ -468,6 +546,71 @@ public partial class Program
             {
                 message = "Bạn đã yêu cầu gia sư AI quá nhiều lần. Vui lòng thử lại sau ít phút.",
                 code = "AI_RATE_LIMIT_EXCEEDED"
+            });
+            await context.HttpContext.Response.WriteAsync(payload, context.HttpContext.RequestAborted);
+        };
+    }
+
+    public static void ConfigureAuthLoginRateLimiter(RateLimiterOptions options)
+    {
+        options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+
+        options.AddPolicy("AuthLoginPolicy", httpContext =>
+        {
+            var clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            return RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: $"login:{clientIp}",
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = 10,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueLimit = 0,
+                    AutoReplenishment = true
+                });
+        });
+
+        options.OnRejected = async (context, cancellationToken) =>
+        {
+            context.HttpContext.Response.ContentType = "application/json; charset=utf-8";
+            var payload = JsonSerializer.Serialize(new
+            {
+                message = "Bạn đã thử đăng nhập quá nhiều lần. Vui lòng thử lại sau ít phút.",
+                code = "AUTH_RATE_LIMIT_EXCEEDED"
+            });
+            await context.HttpContext.Response.WriteAsync(payload, context.HttpContext.RequestAborted);
+        };
+    }
+
+    public static void ConfigureAuthChangePasswordRateLimiter(RateLimiterOptions options)
+    {
+        options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+
+        options.AddPolicy("AuthChangePasswordPolicy", httpContext =>
+        {
+            var userIdClaim = httpContext.User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (!int.TryParse(userIdClaim, out var uid) || uid <= 0)
+            {
+                return RateLimitPartition.GetNoLimiter("invalid-claim");
+            }
+
+            return RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: $"changepwd:user:{uid}",
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = 5,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueLimit = 0,
+                    AutoReplenishment = true
+                });
+        });
+
+        options.OnRejected = async (context, cancellationToken) =>
+        {
+            context.HttpContext.Response.ContentType = "application/json; charset=utf-8";
+            var payload = JsonSerializer.Serialize(new
+            {
+                code = "AUTH_CHANGE_PASSWORD_RATE_LIMIT",
+                message = "Bạn đã thực hiện quá nhiều lần thử. Vui lòng thử lại sau."
             });
             await context.HttpContext.Response.WriteAsync(payload, context.HttpContext.RequestAborted);
         };
