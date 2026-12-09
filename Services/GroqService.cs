@@ -47,8 +47,14 @@ namespace QuizApi.Services
         private readonly HttpClient _httpClient;
         private readonly string _apiKey;
         private readonly string _model;
-        // Model cố định cho Vision — không dùng _model mặc định vì cần vision-capable model.
-        private const string VisionModel = "meta-llama/llama-4-scout-17b-16e-instruct";
+        private readonly string _visionModel;
+        private const string DefaultVisionModel = "qwen/qwen3.8-27b";
+        private static readonly string[] VisionFallbackModels =
+        {
+            "qwen/qwen3.8-27b",
+            "qwen/qwen3.6-27b",
+            "meta-models/muse-spark-open"
+        };
 
         private const string GroqApiUrl = "https://api.groq.com/openai/v1/chat/completions";
 
@@ -57,6 +63,7 @@ namespace QuizApi.Services
             _httpClient = httpClient;
             _apiKey = Environment.GetEnvironmentVariable("GROQ_API_KEY") ?? configuration["GroqSettings:ApiKey"]!;
             _model = Environment.GetEnvironmentVariable("GROQ_MODEL") ?? configuration["GroqSettings:Model"] ?? "llama-3.3-70b-versatile";
+            _visionModel = Environment.GetEnvironmentVariable("GROQ_VISION_MODEL") ?? configuration["GroqSettings:VisionModel"] ?? DefaultVisionModel;
             
             if (string.IsNullOrEmpty(_apiKey))
             {
@@ -128,6 +135,35 @@ namespace QuizApi.Services
         /// </summary>
         /// <param name="systemPrompt">Hướng dẫn AI về cách xử lý dữ liệu.</param>
         /// <param name="base64JpegImages">Danh sách chuỗi Base64 thuần (không có data URI prefix) của từng ảnh trang.</param>
+        private List<string> BuildVisionCandidateModels(bool allowTextOnlyModelFallback = false)
+        {
+            var candidates = new List<string>();
+            if (!string.IsNullOrWhiteSpace(_visionModel))
+                candidates.Add(_visionModel);
+
+            foreach (var fallback in VisionFallbackModels)
+            {
+                if (!candidates.Contains(fallback, StringComparer.OrdinalIgnoreCase))
+                    candidates.Add(fallback);
+            }
+
+            if (allowTextOnlyModelFallback && !string.IsNullOrWhiteSpace(_model)
+                && !candidates.Contains(_model, StringComparer.OrdinalIgnoreCase))
+            {
+                candidates.Add(_model);
+            }
+
+            return candidates;
+        }
+
+        private static bool IsModelNotFoundError(string message)
+        {
+            if (string.IsNullOrEmpty(message)) return false;
+            return message.Contains("model_not_found", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("does not exist or you do not have access", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("NotFound", StringComparison.OrdinalIgnoreCase);
+        }
+
         public async Task<string> ChatWithVisionAsync(
             string systemPrompt,
             List<string> base64JpegImages,
@@ -156,22 +192,37 @@ namespace QuizApi.Services
                 });
             }
 
-            var requestBody = new
-            {
-                model = VisionModel,
-                messages = new[]
-                {
-                    new
-                    {
-                        role = "user",
-                        content = contentItems.ToArray()
-                    }
-                },
-                // Tăng max_tokens vì đề thi có thể dài, cần output JSON đầy đủ
-                max_tokens = 8000
-            };
+            var candidates = BuildVisionCandidateModels(allowTextOnlyModelFallback: base64JpegImages.Count == 0);
+            Exception? lastModelNotFound = null;
 
-            return await SendRequestAsync(requestBody, cancellationToken);
+            foreach (var candidateModel in candidates)
+            {
+                var requestBody = new
+                {
+                    model = candidateModel,
+                    messages = new[]
+                    {
+                        new
+                        {
+                            role = "user",
+                            content = contentItems.ToArray()
+                        }
+                    },
+                    // Tăng max_tokens vì đề thi có thể dài, cần output JSON đầy đủ
+                    max_tokens = 8000
+                };
+
+                try
+                {
+                    return await SendRequestAsync(requestBody, cancellationToken);
+                }
+                catch (Exception ex) when (IsModelNotFoundError(ex.Message))
+                {
+                    lastModelNotFound = ex;
+                }
+            }
+
+            throw lastModelNotFound ?? new InvalidOperationException("Không tìm thấy model Groq Vision khả dụng.");
         }
 
         public async IAsyncEnumerable<string> StreamChatAsync(
@@ -214,41 +265,62 @@ namespace QuizApi.Services
                 messagesList.Add(new { role = "user", content = userMessage });
             }
 
-            string targetModel = hasImage ? VisionModel : _model;
-            object requestBody = maxTokens.HasValue
-                ? new
+            var candidateModels = hasImage
+                ? BuildVisionCandidateModels()
+                : new List<string> { _model };
+
+            HttpResponseMessage? response = null;
+            string? lastErrorContent = null;
+            System.Net.HttpStatusCode lastStatusCode = System.Net.HttpStatusCode.InternalServerError;
+
+            foreach (var targetModel in candidateModels)
+            {
+                object requestBody = maxTokens.HasValue
+                    ? new
+                    {
+                        model = targetModel,
+                        messages = messagesList.ToArray(),
+                        max_tokens = maxTokens.Value,
+                        stream = true
+                    }
+                    : new
+                    {
+                        model = targetModel,
+                        messages = messagesList.ToArray(),
+                        stream = true
+                    };
+
+                var jsonRequest = JsonSerializer.Serialize(requestBody);
+                using var request = new HttpRequestMessage(HttpMethod.Post, GroqApiUrl)
                 {
-                    model = targetModel,
-                    messages = messagesList.ToArray(),
-                    max_tokens = maxTokens.Value,
-                    stream = true
-                }
-                : new
-                {
-                    model = targetModel,
-                    messages = messagesList.ToArray(),
-                    stream = true
+                    Content = new StringContent(jsonRequest, Encoding.UTF8, "application/json")
                 };
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
 
-            var jsonRequest = JsonSerializer.Serialize(requestBody);
-            using var request = new HttpRequestMessage(HttpMethod.Post, GroqApiUrl)
-            {
-                Content = new StringContent(jsonRequest, Encoding.UTF8, "application/json")
-            };
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+                var candidateResponse = await _httpClient.SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellationToken);
 
-            using var response = await _httpClient.SendAsync(
-                request,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
+                if (candidateResponse.IsSuccessStatusCode)
+                {
+                    response = candidateResponse;
+                    break;
+                }
 
-            if (!response.IsSuccessStatusCode)
-            {
-                var errorContent = await response.Content.ReadAsStringAsync(cancellationToken);
-                throw new Exception($"Groq API Error: {response.StatusCode} - {errorContent}");
+                lastStatusCode = candidateResponse.StatusCode;
+                lastErrorContent = await candidateResponse.Content.ReadAsStringAsync(cancellationToken);
+                candidateResponse.Dispose();
+
+                if (!hasImage || !IsModelNotFoundError($"{lastStatusCode} - {lastErrorContent}"))
+                    throw new Exception($"Groq API Error: {lastStatusCode} - {lastErrorContent}");
             }
 
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            if (response == null)
+                throw new Exception($"Groq API Error: {lastStatusCode} - {lastErrorContent}");
+
+            using var activeResponse = response;
+            await using var stream = await activeResponse.Content.ReadAsStreamAsync(cancellationToken);
             using var reader = new StreamReader(stream, Encoding.UTF8);
 
             while (!reader.EndOfStream)
