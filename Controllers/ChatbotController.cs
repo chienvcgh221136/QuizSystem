@@ -134,18 +134,6 @@ namespace QuizApi.Controllers
                 return true;
             }
 
-            // Từ đơn tiếng Việt dễ nhầm khi bỏ dấu ("đề"->"de", "kho"->"kho"): kiểm tra có dấu nguyên bản + ranh giới từ
-            if (System.Text.RegularExpressions.Regex.IsMatch(rawLower, @"(?<![\p{L}\p{N}])dễ(?![\p{L}\p{N}])"))
-            {
-                canonicalLevel = "Sơ cấp";
-                return true;
-            }
-            if (System.Text.RegularExpressions.Regex.IsMatch(rawLower, @"(?<![\p{L}\p{N}])khó(?![\p{L}\p{N}])"))
-            {
-                canonicalLevel = "Cao cấp";
-                return true;
-            }
-
             foreach (var kv in LevelAliases)
             {
                 var canonicalNorm = NormalizeForMatch(kv.Key);
@@ -175,6 +163,18 @@ namespace QuizApi.Controllers
                         return true;
                     }
                 }
+            }
+
+            // Từ đơn tiếng Việt dễ nhầm khi bỏ dấu ("đề"->"de", "kho"->"kho") hoặc cụm "độ khó": kiểm tra sau các alias cụ thể
+            if (System.Text.RegularExpressions.Regex.IsMatch(rawLower, @"(?<![\p{L}\p{N}])dễ(?![\p{L}\p{N}])"))
+            {
+                canonicalLevel = "Sơ cấp";
+                return true;
+            }
+            if (System.Text.RegularExpressions.Regex.IsMatch(rawLower, @"(?<!độ\s+)(?<![\p{L}\p{N}])khó(?![\p{L}\p{N}])"))
+            {
+                canonicalLevel = "Cao cấp";
+                return true;
             }
 
             return false;
@@ -219,9 +219,9 @@ namespace QuizApi.Controllers
                 }
             }
 
-            // Pattern 2: "<cấp độ> [:|-|=] <số> [câu]" (VD: "sơ cấp: 5", "cao cấp 3 câu")
+            // Pattern 2: "<cấp độ> [:|-|=] <số> [câu]" (VD: "sơ cấp: 5", "cao cấp 3 câu") — bỏ qua số kèm đơn vị thời gian/điểm
             var levelBeforeNum = new System.Text.RegularExpressions.Regex(
-                $@"(?<![\p{{L}}\d])({levelPattern})\s*(?::|-|=|\blà\b|\bgồm\b)?\s*(\d+)\s*(?:câu|cau|câu hỏi|questions?)?(?![\p{{L}}\d])",
+                $@"(?<![\p{{L}}\d])({levelPattern})\s*(?::|-|=|\blà\b|\bgồm\b)?\s*(\d+)(?!\d)(?!\s*(?:phút|phut|p(?![\p{{L}}\d])|mins?|minutes?|giờ|gio|tiếng|tieng|h(?![\p{{L}}\d])|điểm|diem))\s*(?:câu|cau|câu hỏi|questions?)?(?![\p{{L}}\d])",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
             foreach (System.Text.RegularExpressions.Match m in levelBeforeNum.Matches(message))
@@ -729,7 +729,8 @@ namespace QuizApi.Controllers
                 q.CorrectOption,
                 id: q.QuestionId,
                 imageUrl: q.ImageUrl,
-                level: canonicalLevel);
+                level: canonicalLevel,
+                bankStatus: "existing");
         }
 
         private async Task<BankSelectionResult> SelectUnusedUniqueDbQuestionsDetailedAsync(
@@ -948,7 +949,8 @@ namespace QuizApi.Controllers
             string previousExamMetadata,
             List<int> requestedQuestionIndexes,
             Dictionary<string, int> requestedLevelDistribution,
-            IReadOnlyList<string> allowedCategories)
+            IReadOnlyList<string> allowedCategories,
+            TimeLimitRequest? preParsedTimeRequest = null)
         {
             JsonDocument prevDoc;
             try
@@ -985,13 +987,34 @@ namespace QuizApi.Controllers
                 string level = CanonicalizeLevel(prevDoc.RootElement.TryGetProperty("level", out var lProp)
                     ? lProp.GetString() ?? "Trung cấp"
                     : "Trung cấp");
-                int timeLimit = 30;
+                int previousTimeLimit = 30;
                 if (prevDoc.RootElement.TryGetProperty("timeLimit", out var tlProp))
                 {
-                    if (tlProp.ValueKind == JsonValueKind.Number) timeLimit = tlProp.GetInt32();
-                    else if (tlProp.ValueKind == JsonValueKind.String && int.TryParse(tlProp.GetString(), out int tlVal)) timeLimit = tlVal;
+                    if (tlProp.ValueKind == JsonValueKind.Number) previousTimeLimit = tlProp.GetInt32();
+                    else if (tlProp.ValueKind == JsonValueKind.String && int.TryParse(tlProp.GetString(), out int tlVal)) previousTimeLimit = tlVal;
                 }
-                timeLimit = Math.Clamp(timeLimit, MinExamTimeLimitMinutes, MaxExamTimeLimitMinutes);
+                previousTimeLimit = Math.Clamp(previousTimeLimit, MinExamTimeLimitMinutes, MaxExamTimeLimitMinutes);
+                int timeLimit = previousTimeLimit;
+
+                string rawMessage = request.Message ?? string.Empty;
+                var timeRequest = preParsedTimeRequest ?? ParseTimeLimitRequest(rawMessage);
+                if (timeRequest.HasTimeRequest)
+                {
+                    int candidateTime = timeRequest.IsRelative
+                        ? previousTimeLimit + timeRequest.DeltaMinutes
+                        : (timeRequest.TargetMinutes ?? previousTimeLimit);
+
+                    if (candidateTime < MinExamTimeLimitMinutes || candidateTime > MaxExamTimeLimitMinutes)
+                    {
+                        return Ok(new
+                        {
+                            message = $"Theo quy định tạo đề của hệ thống, thời gian làm bài phải từ {MinExamTimeLimitMinutes} đến {MaxExamTimeLimitMinutes} phút (bản thảo hiện tại là {previousTimeLimit} phút, không thể chỉnh thành {candidateTime} phút).",
+                            hasDraft = false
+                        });
+                    }
+
+                    timeLimit = candidateTime;
+                }
 
                 var prevQuestions = prevQsProp.EnumerateArray().Select(BuildQuestionItemFromStoredJson).ToList();
                 var topicCtx = await BuildTopicQuestionContextAsync(category, User.Identity?.Name ?? "Admin");
@@ -1007,12 +1030,179 @@ namespace QuizApi.Controllers
                     draftExcludeSigs.Add(ExtractQuestionSignature(pq));
                 }
 
-                bool userSpecifiedExplicitLevel = TryResolveExplicitLevel(request.Message, out var requestedTargetLevel);
+                bool userSpecifiedExplicitLevel = TryResolveExplicitLevel(rawMessage, out var requestedTargetLevel);
+                var deleteRequest = ParseQuestionDeleteRequest(rawMessage);
+                var (targetTotal, additionalCount, isIncreaseRequest) = ParseQuestionCountRequest(rawMessage);
+
+                bool hasExplicitQuestionReplaceIntent = Regex.IsMatch(
+                    rawMessage.Trim().Normalize(NormalizationForm.FormC),
+                    @"(?<![\p{L}\d])(?:đổi\s+(?:toàn\s+)?bộ|đổi\s+hết|làm\s+mới\s+đề|đổi\s+câu|sửa\s+câu|thay\s+câu|thay\s+đổi\s+câu|đổi\s+độ\s+khó|thay\s+đổi\s+độ\s+khó|giảm\s+độ\s+khó|tăng\s+độ\s+khó)(?![\p{L}\d])",
+                    RegexOptions.IgnoreCase);
+
+                bool hasQuestionAction =
+                    deleteRequest.IsDeleteRequest ||
+                    requestedQuestionIndexes.Count > 0 ||
+                    isIncreaseRequest ||
+                    requestedLevelDistribution.Count > 0 ||
+                    userSpecifiedExplicitLevel ||
+                    hasExplicitQuestionReplaceIntent;
 
                 List<Dictionary<string, object>> updatedQuestions;
                 string summaryMessage;
 
-                if (requestedQuestionIndexes.Count > 0)
+                if (timeRequest.HasTimeRequest && !hasQuestionAction)
+                {
+                    updatedQuestions = new List<Dictionary<string, object>>(prevQuestions);
+                    summaryMessage = timeLimit == previousTimeLimit
+                        ? $"Thời gian làm bài của bản thảo đề thi ({category}) hiện đã là {timeLimit} phút. Bạn có muốn chỉnh sửa thêm không?"
+                        : $"Đã cập nhật thời gian làm bài của bản thảo đề thi ({category}) từ {previousTimeLimit} phút thành {timeLimit} phút. Bạn có muốn chỉnh sửa thêm không?";
+                }
+                else if (deleteRequest.IsDeleteRequest)
+                {
+                    if (deleteRequest.IsDeleteAll)
+                    {
+                        return Ok(new
+                        {
+                            message = $"Theo quy định tạo đề, mỗi đề thi phải có tối thiểu {MinExamQuestionCount} câu hỏi nên không thể xóa toàn bộ câu hỏi. Nếu muốn làm mới bản thảo, bạn có thể bấm nút \"Làm mới\" hoặc yêu cầu tạo đề mới.",
+                            hasDraft = false
+                        });
+                    }
+
+                    updatedQuestions = new List<Dictionary<string, object>>(prevQuestions);
+
+                    if (requestedQuestionIndexes.Count > 0)
+                    {
+                        var distinctRequested = requestedQuestionIndexes.Distinct().ToList();
+                        var outOfRange = distinctRequested.Where(idx => idx < 1 || idx > prevQuestions.Count).ToList();
+                        if (outOfRange.Count > 0)
+                        {
+                            return Ok(new
+                            {
+                                message = $"Không tìm thấy số thứ tự câu hỏi hợp lệ để xóa (bản thảo hiện có từ câu 1 đến câu {prevQuestions.Count}).",
+                                hasDraft = false
+                            });
+                        }
+
+                        if (prevQuestions.Count - distinctRequested.Count < MinExamQuestionCount)
+                        {
+                            return Ok(new
+                            {
+                                message = $"Theo quy định tạo đề, mỗi đề thi phải có tối thiểu {MinExamQuestionCount} câu hỏi (bản thảo hiện có {prevQuestions.Count} câu, không thể xóa {distinctRequested.Count} câu). Nếu muốn thay thế câu khác, bạn có thể nhắn \"Đổi câu {string.Join(", ", distinctRequested)}\".",
+                                hasDraft = false
+                            });
+                        }
+
+                        foreach (var idx in distinctRequested.OrderByDescending(i => i))
+                        {
+                            updatedQuestions.RemoveAt(idx - 1);
+                        }
+
+                        var orderedDeleted = distinctRequested.OrderBy(i => i).ToList();
+                        summaryMessage = $"Đã xóa {orderedDeleted.Count} câu hỏi (câu {string.Join(", ", orderedDeleted)}) khỏi bản thảo đề thi ({category}). Đề hiện còn {updatedQuestions.Count} câu. Bạn có muốn chỉnh sửa thêm không?";
+                    }
+                    else
+                    {
+                        int toDelete;
+                        if (deleteRequest.TargetTotal.HasValue)
+                        {
+                            if (deleteRequest.TargetTotal.Value < MinExamQuestionCount)
+                            {
+                                return Ok(new
+                                {
+                                    message = $"Theo quy định tạo đề, mỗi đề thi phải có tối thiểu {MinExamQuestionCount} câu hỏi (bạn đang yêu cầu còn {deleteRequest.TargetTotal.Value} câu).",
+                                    hasDraft = false
+                                });
+                            }
+
+                            toDelete = prevQuestions.Count - deleteRequest.TargetTotal.Value;
+                            if (toDelete <= 0)
+                            {
+                                return Ok(new
+                                {
+                                    message = $"Bản thảo hiện đang có {prevQuestions.Count} câu hỏi, không thể rút gọn xuống {deleteRequest.TargetTotal.Value} câu bằng thao tác xóa.",
+                                    hasDraft = false
+                                });
+                            }
+                        }
+                        else
+                        {
+                            int requestedDistSum = requestedLevelDistribution.Values.Sum();
+                            if (requestedLevelDistribution.Count > 0 && requestedDistSum >= (deleteRequest.DeleteCount ?? 0))
+                            {
+                                toDelete = requestedDistSum;
+                            }
+                            else
+                            {
+                                toDelete = deleteRequest.DeleteCount ?? 1;
+                            }
+                        }
+
+                        if (toDelete <= 0)
+                        {
+                            return Ok(new
+                            {
+                                message = "Vui lòng cho biết số câu hoặc số thứ tự câu cần xóa (ví dụ: \"Xóa câu 11\" hoặc \"Xóa 1 câu\").",
+                                hasDraft = false
+                            });
+                        }
+
+                        if (prevQuestions.Count - toDelete < MinExamQuestionCount)
+                        {
+                            return Ok(new
+                            {
+                                message = $"Theo quy định tạo đề, mỗi đề thi phải có tối thiểu {MinExamQuestionCount} câu hỏi (bản thảo hiện có {prevQuestions.Count} câu, không thể xóa {toDelete} câu). Nếu muốn thay thế câu khác, bạn có thể nhắn \"Đổi câu X\".",
+                                hasDraft = false
+                            });
+                        }
+
+                        if (requestedLevelDistribution.Count > 0 && !deleteRequest.TargetTotal.HasValue)
+                        {
+                            var indexesToRemove = new List<int>();
+                            var remainingSlots = new Dictionary<string, int>(requestedLevelDistribution, StringComparer.Ordinal);
+                            IEnumerable<int> scanOrder = deleteRequest.DeleteFromStart
+                                ? Enumerable.Range(0, updatedQuestions.Count)
+                                : Enumerable.Range(0, updatedQuestions.Count).Reverse();
+
+                            foreach (int i in scanOrder)
+                            {
+                                var qLvl = CanonicalizeLevel(
+                                    (updatedQuestions[i].TryGetValue("level", out var lvlObj) ? lvlObj?.ToString() : null) ?? level);
+                                if (remainingSlots.TryGetValue(qLvl, out int needed) && needed > 0)
+                                {
+                                    indexesToRemove.Add(i);
+                                    remainingSlots[qLvl] = needed - 1;
+                                }
+                            }
+
+                            var missingLvl = remainingSlots.FirstOrDefault(kv => kv.Value > 0);
+                            if (!string.IsNullOrEmpty(missingLvl.Key))
+                            {
+                                int availableOfLvl = requestedLevelDistribution[missingLvl.Key] - missingLvl.Value;
+                                return Ok(new
+                                {
+                                    message = $"Bản thảo hiện chỉ có {availableOfLvl} câu {missingLvl.Key}, không thể xóa {requestedLevelDistribution[missingLvl.Key]} câu {missingLvl.Key}.",
+                                    hasDraft = false
+                                });
+                            }
+
+                            foreach (int removeIdx in indexesToRemove.OrderByDescending(i => i))
+                            {
+                                updatedQuestions.RemoveAt(removeIdx);
+                            }
+                        }
+                        else if (deleteRequest.DeleteFromStart)
+                        {
+                            updatedQuestions.RemoveRange(0, toDelete);
+                        }
+                        else
+                        {
+                            updatedQuestions.RemoveRange(updatedQuestions.Count - toDelete, toDelete);
+                        }
+
+                        summaryMessage = $"Đã xóa {toDelete} câu hỏi khỏi bản thảo đề thi ({category}). Đề hiện còn {updatedQuestions.Count} câu. Bạn có muốn chỉnh sửa thêm không?";
+                    }
+                }
+                else if (requestedQuestionIndexes.Count > 0)
                 {
                     var validTargets = requestedQuestionIndexes
                         .Where(idx => idx >= 1 && idx <= prevQuestions.Count)
@@ -1071,7 +1261,6 @@ namespace QuizApi.Controllers
                 }
                 else
                 {
-                    var (targetTotal, additionalCount, isIncreaseRequest) = ParseQuestionCountRequest(request.Message ?? string.Empty);
                     if (isIncreaseRequest)
                     {
                         int desired = targetTotal ?? (prevQuestions.Count + (additionalCount ?? 0));
@@ -1176,6 +1365,11 @@ namespace QuizApi.Controllers
                     }
                 }
 
+                if (timeRequest.HasTimeRequest && hasQuestionAction && timeLimit != previousTimeLimit)
+                {
+                    summaryMessage += $" Thời gian làm bài đã được cập nhật từ {previousTimeLimit} phút thành {timeLimit} phút.";
+                }
+
                 var actualLevelCounts = CountQuestionsByLevel(updatedQuestions, level);
                 if (updatedQuestions.Count > 0)
                 {
@@ -1185,6 +1379,8 @@ namespace QuizApi.Controllers
                 string description = string.IsNullOrWhiteSpace(distSummary)
                     ? $"Đề thi gồm {updatedQuestions.Count} câu hỏi chủ đề {category}."
                     : $"Đề thi gồm {updatedQuestions.Count} câu hỏi chủ đề {category} (Phân bổ: {distSummary}).";
+
+                bool hasNewFileQuestions = updatedQuestions.Any(q => !q.ContainsKey("id"));
 
                 var metadata = JsonSerializer.Serialize(new
                 {
@@ -1197,6 +1393,7 @@ namespace QuizApi.Controllers
                     timeLimit,
                     totalScore = FixedExamTotalScore,
                     createdByAI = true,
+                    fromFileImport = hasNewFileQuestions,
                     questions = updatedQuestions,
                     message = summaryMessage
                 }, _jsonOptions);
@@ -1214,7 +1411,9 @@ namespace QuizApi.Controllers
                 {
                     intent = "create_exam",
                     hasDraft = true,
+                    isModification = true,
                     createdByAI = true,
+                    fromFileImport = hasNewFileQuestions,
                     status = "Draft",
                     message = summaryMessage,
                     title,
@@ -1225,6 +1424,7 @@ namespace QuizApi.Controllers
                     timeLimit,
                     totalScore = FixedExamTotalScore,
                     questions = updatedQuestions,
+                    questionCountActual = updatedQuestions.Count,
                     warning = updatedQuestions.Count < MinExamQuestionCount
                         ? $"Đề hiện có {updatedQuestions.Count}/{MinExamQuestionCount} câu tối thiểu theo quy định."
                         : null
@@ -1507,13 +1707,245 @@ namespace QuizApi.Controllers
             return allowedTerms.Any(term => !string.IsNullOrEmpty(term) && (dbNorm.Equals(term, StringComparison.Ordinal) || dbNorm.Contains(term, StringComparison.Ordinal) || term.Contains(dbNorm, StringComparison.Ordinal)));
         }
 
+        internal sealed class QuestionDeleteRequest
+        {
+            public bool IsDeleteRequest { get; init; }
+            public bool IsDeleteAll { get; init; }
+            public int? DeleteCount { get; init; }
+            public int? TargetTotal { get; init; }
+            public bool DeleteFromEnd { get; init; }
+            public bool DeleteFromStart { get; init; }
+        }
+
+        internal static QuestionDeleteRequest ParseQuestionDeleteRequest(string? message)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+                return new QuestionDeleteRequest();
+
+            string normalized = message.Trim().Normalize(NormalizationForm.FormC);
+
+            bool isDeleteAll = Regex.IsMatch(
+                normalized,
+                @"(?<![\p{L}\d])(?:(?:xóa|xoá|bỏ|gỡ|loại(?:\s+bỏ)?)\s+(?:hết|tất\s+cả|toàn\s+bộ)|(?:delete|remove)\s+all)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+            if (isDeleteAll)
+            {
+                return new QuestionDeleteRequest
+                {
+                    IsDeleteRequest = true,
+                    IsDeleteAll = true
+                };
+            }
+
+            bool hasDeleteVerb = Regex.IsMatch(
+                normalized,
+                @"(?<![\p{L}\d])(?:xóa|xoá|gỡ(?:\s+bỏ)?|loại\s+bỏ|delete|remove)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+
+            bool hasDropPhrase = Regex.IsMatch(
+                normalized,
+                @"(?<![\p{L}\d])bỏ\s+(?:bớt|đi|ra|câu|\d+)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+
+            bool hasShrinkCountPhrase = Regex.IsMatch(
+                normalized,
+                @"(?<![\p{L}\d])(?:(?:giảm|rút(?:\s+gọn)?|cắt(?:\s+bớt)?|bớt)\s+(?:bớt\s+)?\d+\s*(?:câu|cau|câu\s+hỏi|questions?)|bớt\s+(?:đi\s+)?(?:1\s+)?câu)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+
+            var targetRangeMatch = Regex.Match(
+                normalized,
+                @"từ\s+\d+\s*(?:câu|cau|câu\s+hỏi|questions?)?\s*(?:giảm\s+)?(?:xuống|còn|về|xuống\s+còn)\s*(\d+)\s*(?:câu|cau|câu\s+hỏi|questions?)?",
+                RegexOptions.IgnoreCase);
+
+            var targetReduceMatch = Regex.Match(
+                normalized,
+                @"(?<![\p{L}\d])(?:(?:giảm|rút(?:\s+gọn)?|xuống)\s*(?:bớt\s+)?(?:xuống\s+còn|xuống|còn|về)|chỉ\s+(?:lấy|giữ|còn))\s*(\d+)\s*(?:câu|cau|câu\s+hỏi|questions?)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+
+            bool isDeleteRequest = hasDeleteVerb || hasDropPhrase || hasShrinkCountPhrase || targetRangeMatch.Success || targetReduceMatch.Success;
+            if (!isDeleteRequest)
+                return new QuestionDeleteRequest();
+
+            bool deleteFromEnd = Regex.IsMatch(
+                normalized,
+                @"(?<![\p{L}\d])(?:cuối(?:\s+cùng)?|mới\s+thêm|vừa\s+thêm|mới\s+nhất|vừa\s+rồi|last)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+
+            bool deleteFromStart = Regex.IsMatch(
+                normalized,
+                @"(?<![\p{L}\d])(?:đầu(?:\s+tiên)?|first)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+
+            int? targetTotal = null;
+            if (targetRangeMatch.Success && int.TryParse(targetRangeMatch.Groups[1].Value, out int rangeTarget) && rangeTarget > 0)
+            {
+                targetTotal = rangeTarget;
+            }
+            else if (targetReduceMatch.Success && int.TryParse(targetReduceMatch.Groups[1].Value, out int reduceTarget) && reduceTarget > 0)
+            {
+                targetTotal = reduceTarget;
+            }
+
+            int? deleteCount = null;
+            if (!targetTotal.HasValue)
+            {
+                var countAfterVerbMatch = Regex.Match(
+                    normalized,
+                    @"(?<![\p{L}\d])(?:xóa|xoá|bỏ|gỡ|cắt|bớt|giảm|loại(?:\s+bỏ)?|delete|remove)\s+(?:bớt\s+|đi\s+|ra\s+)?(\d+)(?!\d)(?!\s*(?:phút|phut|p(?![\p{L}\d])|mins?|minutes?|giờ|gio|tiếng|tieng|h(?![\p{L}\d])|điểm|diem))\s*(?:câu|cau|câu\s+hỏi|questions?)?(?![\p{L}\d])",
+                    RegexOptions.IgnoreCase);
+                if (countAfterVerbMatch.Success && int.TryParse(countAfterVerbMatch.Groups[1].Value, out int cnt1) && cnt1 > 0)
+                {
+                    deleteCount = cnt1;
+                }
+                else
+                {
+                    var countBeforePositionMatch = Regex.Match(
+                        normalized,
+                        @"(\d+)\s*(?:câu|cau|câu\s+hỏi|questions?)\s*(?:cuối|đầu|bất\s+kỳ|nào\s+đó|mới\s+thêm|vừa\s+thêm|last|first)",
+                        RegexOptions.IgnoreCase);
+                    if (countBeforePositionMatch.Success && int.TryParse(countBeforePositionMatch.Groups[1].Value, out int cnt2) && cnt2 > 0)
+                    {
+                        deleteCount = cnt2;
+                    }
+                }
+            }
+
+            return new QuestionDeleteRequest
+            {
+                IsDeleteRequest = true,
+                DeleteCount = deleteCount,
+                TargetTotal = targetTotal,
+                DeleteFromEnd = deleteFromEnd,
+                DeleteFromStart = deleteFromStart
+            };
+        }
+
+        internal sealed class TimeLimitRequest
+        {
+            public bool HasTimeRequest { get; init; }
+            public bool IsRelative { get; init; }
+            public int? TargetMinutes { get; init; }
+            public int DeltaMinutes { get; init; }
+        }
+
+        internal static TimeLimitRequest ParseTimeLimitRequest(string? message)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+                return new TimeLimitRequest();
+
+            string normalized = message.Trim().Normalize(NormalizationForm.FormC);
+
+            int? parsedMinutes = null;
+
+            var hourMinuteMatch = Regex.Match(
+                normalized,
+                @"(?<![\p{L}\d])(\d+)\s*(?:giờ|gio|tiếng|tieng|h)\s*(\d+)\s*(?:phút|phut|p|mins?|minutes?)?(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+            if (hourMinuteMatch.Success &&
+                int.TryParse(hourMinuteMatch.Groups[1].Value, out int hmHours) &&
+                int.TryParse(hourMinuteMatch.Groups[2].Value, out int hmMins) &&
+                hmMins < 60)
+            {
+                parsedMinutes = (hmHours * 60) + hmMins;
+            }
+
+            if (!parsedMinutes.HasValue)
+            {
+                var hourMatch = Regex.Match(
+                    normalized,
+                    @"(?<![\p{L}\d])(\d+(?:[.,]\d+)?)\s*(?:giờ|gio|tiếng|tieng|h)(?![\p{L}\d])",
+                    RegexOptions.IgnoreCase);
+                if (hourMatch.Success &&
+                    double.TryParse(hourMatch.Groups[1].Value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double hours))
+                {
+                    parsedMinutes = (int)Math.Round(hours * 60);
+                }
+            }
+
+            if (!parsedMinutes.HasValue)
+            {
+                var minuteMatch = Regex.Match(
+                    normalized,
+                    @"(?<![\p{L}\d])(\d+)\s*(?:phút|phut|p|mins?|minutes?)(?![\p{L}\d])",
+                    RegexOptions.IgnoreCase);
+                if (minuteMatch.Success && int.TryParse(minuteMatch.Groups[1].Value, out int mins))
+                {
+                    parsedMinutes = mins;
+                }
+            }
+
+            if (!parsedMinutes.HasValue)
+            {
+                var bareTimeMatch = Regex.Match(
+                    normalized,
+                    @"(?<![\p{L}\d])(?:thời\s+gian(?:\s+làm\s+bài)?|thời\s+lượng|time\s*limit|duration)\s*(?:làm\s+bài\s+)?(?:là|thành|lên|xuống|còn|về|sang|tới|đến|to|:|=)?\s*(\d+)(?![\p{L}\d])(?!\s*(?:câu|cau|câu\s+hỏi|questions?|điểm|diem))",
+                    RegexOptions.IgnoreCase);
+                if (bareTimeMatch.Success && int.TryParse(bareTimeMatch.Groups[1].Value, out int bareMins))
+                {
+                    parsedMinutes = bareMins;
+                }
+            }
+
+            if (!parsedMinutes.HasValue)
+                return new TimeLimitRequest();
+
+            bool hasAbsoluteCue = Regex.IsMatch(
+                normalized,
+                @"(?<![\p{L}\d])(?:thành|lên|xuống|còn|về|là|tới|đến|sang|bằng|đặt|để|cho|to|:|=)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+            bool hasRelativeAddCue = Regex.IsMatch(
+                normalized,
+                @"(?<![\p{L}\d])(?:cộng\s+thêm|tăng\s+thêm|thêm\s+\d+\s*(?:phút|phut|p|mins?|minutes?|giờ|gio|tiếng|tieng|h)|add\s+\d+\s*(?:mins?|minutes?|hours?|h))(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+            bool hasRelativeSubCue = Regex.IsMatch(
+                normalized,
+                @"(?<![\p{L}\d])(?:giảm\s+(?:đi|bớt)|rút\s+bớt|bớt|trừ)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+
+            bool hasIncreaseVerbOnly = !hasAbsoluteCue && Regex.IsMatch(
+                normalized,
+                @"(?<![\p{L}\d])(?:tăng|nâng|kéo\s+dài)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+            bool hasDecreaseVerbOnly = !hasAbsoluteCue && Regex.IsMatch(
+                normalized,
+                @"(?<![\p{L}\d])(?:giảm|rút\s+ngắn|hạ)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+
+            if (hasRelativeAddCue || hasIncreaseVerbOnly)
+            {
+                return new TimeLimitRequest
+                {
+                    HasTimeRequest = true,
+                    IsRelative = true,
+                    DeltaMinutes = parsedMinutes.Value
+                };
+            }
+
+            if (hasRelativeSubCue || hasDecreaseVerbOnly)
+            {
+                return new TimeLimitRequest
+                {
+                    HasTimeRequest = true,
+                    IsRelative = true,
+                    DeltaMinutes = -parsedMinutes.Value
+                };
+            }
+
+            return new TimeLimitRequest
+            {
+                HasTimeRequest = true,
+                IsRelative = false,
+                TargetMinutes = parsedMinutes.Value
+            };
+        }
+
         private static (int? TargetTotal, int? AdditionalCount, bool IsIncreaseRequest) ParseQuestionCountRequest(string message)
         {
             var lower = message.ToLowerInvariant();
 
             var rangeMatch = System.Text.RegularExpressions.Regex.Match(
                 lower,
-                @"từ\s+(\d+)\s*(?:câu|cau|câu hỏi|question|questions)?\s*(?:lên|đến|thành|tới)\s+(\d+)\s*(?:câu|cau|câu hỏi|question|questions)?",
+                @"từ\s+(\d+)\s*(?:câu|cau|câu hỏi|question|questions)?\s*(?:lên|đến|thành|tới)\s+(\d+)(?!\d)(?!\s*(?:phút|phut|p(?![\p{L}\d])|mins?|minutes?|giờ|gio|tiếng|tieng|h(?![\p{L}\d])|điểm|diem))\s*(?:câu|cau|câu hỏi|question|questions)?(?![\p{L}\d])",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             if (rangeMatch.Success && int.TryParse(rangeMatch.Groups[2].Value, out var rangeTarget) && rangeTarget > 0)
             {
@@ -1522,7 +1954,7 @@ namespace QuizApi.Controllers
 
             var additionalMatch = System.Text.RegularExpressions.Regex.Match(
                 lower,
-                @"(?:thêm|bổ sung|cộng thêm)\s+(\d+)\s*(?:câu|cau|câu hỏi|question|questions)?",
+                @"(?:thêm|bổ sung|cộng thêm)\s+(\d+)(?!\d)(?!\s*(?:phút|phut|p(?![\p{L}\d])|mins?|minutes?|giờ|gio|tiếng|tieng|h(?![\p{L}\d])|điểm|diem))\s*(?:câu|cau|câu hỏi|question|questions)?(?![\p{L}\d])",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             if (additionalMatch.Success && int.TryParse(additionalMatch.Groups[1].Value, out var additionalCount) && additionalCount > 0)
             {
@@ -1531,7 +1963,7 @@ namespace QuizApi.Controllers
 
             var increaseMatch = System.Text.RegularExpressions.Regex.Match(
                 lower,
-                @"(?:tăng|nâng|mở rộng)\s+(?:lên|đến|thành)?\s*(\d+)\s*(?:câu|cau|câu hỏi|question|questions)?",
+                @"(?:tăng|nâng|mở rộng)\s+(?:lên|đến|thành)?\s*(\d+)(?!\d)(?!\s*(?:phút|phut|p(?![\p{L}\d])|mins?|minutes?|giờ|gio|tiếng|tieng|h(?![\p{L}\d])|điểm|diem))\s*(?:câu|cau|câu hỏi|question|questions)?(?![\p{L}\d])",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             if (increaseMatch.Success && int.TryParse(increaseMatch.Groups[1].Value, out var increaseTarget) && increaseTarget > 0)
             {
@@ -1584,7 +2016,8 @@ namespace QuizApi.Controllers
             int? questionIndex = null,
             int? id = null,
             string? imageUrl = null,
-            string? level = null)
+            string? level = null,
+            string? bankStatus = null)
         {
             var item = new Dictionary<string, object>
             {
@@ -1612,6 +2045,11 @@ namespace QuizApi.Controllers
             if (!string.IsNullOrWhiteSpace(imageUrl))
             {
                 item["imageUrl"] = imageUrl.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(bankStatus))
+            {
+                item["bankStatus"] = bankStatus;
             }
 
             return item;
@@ -1712,8 +2150,11 @@ namespace QuizApi.Controllers
             string? level = element.TryGetProperty("level", out var plvl) && plvl.ValueKind == JsonValueKind.String
                 ? plvl.GetString()
                 : null;
+            string? bankStatus = element.TryGetProperty("bankStatus", out var pbs) && pbs.ValueKind == JsonValueKind.String
+                ? pbs.GetString()
+                : (id.HasValue && id.Value > 0 ? "existing" : null);
 
-            return BuildQuestionItem(text, type, options, answer, id: id, imageUrl: imageUrl, level: level);
+            return BuildQuestionItem(text, type, options, answer, id: id, imageUrl: imageUrl, level: level, bankStatus: bankStatus);
         }
 
         private async Task<List<QuestionBank>> GetMatchedActiveQuestions(string category, string level)
@@ -2744,21 +3185,20 @@ namespace QuizApi.Controllers
             if (string.IsNullOrEmpty(request.Message) && string.IsNullOrEmpty(request.FileContent))
                 return BadRequest("Tin nhắn không được để trống.");
 
-            // Tạm ngưng tính năng tạo đề từ file đính kèm — bắt buộc 100% câu hỏi nằm trong Ngân hàng câu hỏi
-            if (!string.IsNullOrWhiteSpace(request.FileContent))
-            {
-                return Ok(new
-                {
-                    message = "Tính năng tạo đề từ tệp đính kèm hiện đang tạm ngưng để đảm bảo 100% câu hỏi được lấy từ Ngân hàng câu hỏi. Vui lòng nhập trực tiếp tên chủ đề và số câu bạn muốn tạo.",
-                    hasDraft = false
-                });
-            }
-
-            string rawUserMsg = request.Message ?? string.Empty;
-            string userMsg = rawUserMsg.ToLower();
-            bool isExamRequest = userMsg.Contains("tạo đề") || userMsg.Contains("soạn đề") || userMsg.Contains("generate exam") || userMsg.Contains("create exam") || userMsg.Contains("đề thi") || userMsg.Contains("quiz");
+            string rawUserMsg = string.IsNullOrWhiteSpace(request.Message)
+                ? "Tạo đề thi từ tài liệu đính kèm."
+                : request.Message;
+            string userMsg = rawUserMsg.Trim().Normalize(NormalizationForm.FormC).ToLower();
+            bool isExplicitCreateNewExam =
+                userMsg.Contains("tạo đề") ||
+                userMsg.Contains("soạn đề") ||
+                userMsg.Contains("generate exam") ||
+                userMsg.Contains("create exam");
+            bool isExamRequest = isExplicitCreateNewExam || userMsg.Contains("đề thi") || userMsg.Contains("quiz");
             var requestedQuestionIndexes = ParseRequestedQuestionIndexes(rawUserMsg);
             var (requestedLevelDistribution, explicitTotalCount) = ParseLevelDistribution(rawUserMsg);
+            var deleteQuestionRequest = ParseQuestionDeleteRequest(rawUserMsg);
+            var timeLimitRequest = ParseTimeLimitRequest(rawUserMsg);
             int distributionSum = requestedLevelDistribution.Values.Sum();
             int? requestedQuestionCount = distributionSum > 0 ? distributionSum : explicitTotalCount;
 
@@ -2780,7 +3220,29 @@ namespace QuizApi.Controllers
                 .ThenBy(m => m.MessageId)
                 .ToListAsync();
             var compactHistory = BuildCompactHistory(history, 3);
+
+            var allowedCategories = await _context.QuestionBank
+                .AsNoTracking()
+                .Where(q => q.IsActive && !string.IsNullOrEmpty(q.Category))
+                .Select(q => q.Category)
+                .Distinct()
+                .ToListAsync();
+
+            if (!string.IsNullOrWhiteSpace(request.FileContent))
+            {
+                return await HandleFileExamRequestAsync(
+                    request,
+                    rawUserMsg,
+                    requestedQuestionCount,
+                    requestedLevelDistribution,
+                    explicitTotalCount,
+                    timeLimitRequest,
+                    compactHistory,
+                    allowedCategories);
+            }
             bool isExamModificationRequest =
+                deleteQuestionRequest.IsDeleteRequest ||
+                (!isExplicitCreateNewExam && timeLimitRequest.HasTimeRequest) ||
                 userMsg.Contains("thay đổi câu") ||
                 userMsg.Contains("đổi câu") ||
                 userMsg.Contains("sửa câu") ||
@@ -2810,6 +3272,7 @@ namespace QuizApi.Controllers
                 previousExamMetadata = history
                     .Where(m => !string.IsNullOrEmpty(m.Metadata))
                     .OrderByDescending(m => m.SentAt)
+                    .ThenByDescending(m => m.MessageId)
                     .Select(m => m.Metadata)
                     .FirstOrDefault();
                 if (!string.IsNullOrEmpty(previousExamMetadata))
@@ -2831,14 +3294,7 @@ namespace QuizApi.Controllers
 
             bool isModificationActive = isExamModificationRequest && !string.IsNullOrEmpty(previousExamMetadata);
 
-            var allowedCategories = await _context.QuestionBank
-                .AsNoTracking()
-                .Where(q => q.IsActive && !string.IsNullOrEmpty(q.Category))
-                .Select(q => q.Category)
-                .Distinct()
-                .ToListAsync();
-
-            // Sửa / thêm câu trong bản thảo cũng phải lấy 100% từ Ngân hàng câu hỏi (tuyệt đối không để AI tự nghĩ câu)
+            // Sửa / thêm / xóa câu hoặc chỉnh thời gian trong bản thảo cũng phải lấy 100% từ Ngân hàng câu hỏi (tuyệt đối không để AI tự nghĩ câu)
             if (isModificationActive && !string.IsNullOrEmpty(previousExamMetadata))
             {
                 return await HandleStrictBankModificationAsync(
@@ -2846,12 +3302,27 @@ namespace QuizApi.Controllers
                     previousExamMetadata,
                     requestedQuestionIndexes,
                     requestedLevelDistribution,
-                    allowedCategories);
+                    allowedCategories,
+                    timeLimitRequest);
             }
 
-            // Kiểm tra 100% quy tắc tạo đề thủ công khi tạo đề mới (10–100 câu hỏi, tổng phân bổ khớp tổng yêu cầu)
+            // Kiểm tra 100% quy tắc tạo đề thủ công khi tạo đề mới (10–100 câu hỏi, thời gian 15–120 phút, tổng phân bổ khớp tổng yêu cầu)
+            int? requestedCreateTimeLimit = null;
             if (isExamRequest)
             {
+                if (timeLimitRequest.HasTimeRequest && !timeLimitRequest.IsRelative && timeLimitRequest.TargetMinutes.HasValue)
+                {
+                    int reqTime = timeLimitRequest.TargetMinutes.Value;
+                    if (reqTime < MinExamTimeLimitMinutes || reqTime > MaxExamTimeLimitMinutes)
+                    {
+                        return Ok(new
+                        {
+                            message = $"Theo quy định tạo đề của hệ thống, thời gian làm bài phải từ {MinExamTimeLimitMinutes} đến {MaxExamTimeLimitMinutes} phút (bạn đang yêu cầu {reqTime} phút). Vui lòng điều chỉnh lại trong khoảng {MinExamTimeLimitMinutes}–{MaxExamTimeLimitMinutes} phút.",
+                            hasDraft = false
+                        });
+                    }
+                    requestedCreateTimeLimit = reqTime;
+                }
                 if (explicitTotalCount.HasValue && distributionSum > 0 && explicitTotalCount.Value != distributionSum)
                 {
                     string distText = BuildDistributionSummary(requestedLevelDistribution);
@@ -2904,7 +3375,8 @@ namespace QuizApi.Controllers
                             targetTotal,
                             request.Message,
                             bankResult.Selected,
-                            bankResult.ReusedFromPriorCount);
+                            bankResult.ReusedFromPriorCount,
+                            requestedCreateTimeLimit);
                     }
 
                     // Chủ đề đã xác định rõ nhưng kho thiếu câu chưa dùng -> báo lỗi thiếu, tuyệt đối không để AI bịa câu
@@ -3041,7 +3513,8 @@ If the request is NOT related to creating an exam:
                                     resolvedTotal,
                                     request.Message,
                                     bankResult.Selected,
-                                    bankResult.ReusedFromPriorCount);
+                                    bankResult.ReusedFromPriorCount,
+                                    requestedCreateTimeLimit);
                             }
 
                             return Ok(new
@@ -3096,10 +3569,10 @@ If the request is NOT related to creating an exam:
                     {
                         if (requestedLevelDistribution.Count > 0)
                         {
-                            return await HandleCreateExamWithDistribution(category, requestedLevelDistribution, distributionSum, rawUserMsg);
+                            return await HandleCreateExamWithDistribution(category, requestedLevelDistribution, distributionSum, rawUserMsg, requestedTimeLimit: requestedCreateTimeLimit);
                         }
                         int clampedCount = Math.Clamp(requestedQuestionCount ?? count, MinExamQuestionCount, MaxExamQuestionCount);
-                        return await HandleCreateExam(category, level, clampedCount, clampedCount, rawUserMsg);
+                        return await HandleCreateExam(category, level, clampedCount, clampedCount, rawUserMsg, requestedCreateTimeLimit);
                     }
                 }
                 return StatusCode(503, new { message = "Dịch vụ AI đang tạm thời gián đoạn hoặc quá tải. Vui lòng thử lại sau giây lát.", hasDraft = false });
@@ -3141,8 +3614,8 @@ If the request is NOT related to creating an exam:
         {
             var result = new List<int>();
 
-            // Pattern 1: "câu 1", "câu số 2", "câu hỏi 1, 3 và 5"
-            var regex = new System.Text.RegularExpressions.Regex(@"câu(?:\s+hỏi)?(?:\s+số)?\s+(\d+(?:\s*(?:,|và|and|&)\s*\d+)*)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            // Pattern 1: "câu 1", "câu số 2", "câu thứ 3", "câu hỏi 1, 3 và 5"
+            var regex = new System.Text.RegularExpressions.Regex(@"câu(?:\s+hỏi)?(?:\s+(?:số|thứ))?\s+(\d+(?:\s*(?:,|và|and|&)\s*\d+)*)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             foreach (System.Text.RegularExpressions.Match match in regex.Matches(message))
             {
                 foreach (System.Text.RegularExpressions.Match num in System.Text.RegularExpressions.Regex.Matches(match.Groups[1].Value, @"\d+"))
@@ -3180,11 +3653,11 @@ If the request is NOT related to creating an exam:
             return result.Distinct().ToList();
         }
 
-        private Task<IActionResult> HandleCreateExam(string category, string level, int count, int? requestedCount = null, string? userMessage = null)
+        private Task<IActionResult> HandleCreateExam(string category, string level, int count, int? requestedCount = null, string? userMessage = null, int? requestedTimeLimit = null)
         {
             var canonicalLevel = CanonicalizeLevel(level);
             var distribution = new Dictionary<string, int>(StringComparer.Ordinal) { [canonicalLevel] = count };
-            return HandleCreateExamWithDistribution(category, distribution, count, userMessage);
+            return HandleCreateExamWithDistribution(category, distribution, count, userMessage, requestedTimeLimit: requestedTimeLimit);
         }
 
         private async Task<IActionResult> HandleCreateExamWithDistribution(
@@ -3193,7 +3666,8 @@ If the request is NOT related to creating an exam:
             int requestedTotal,
             string? userMessage = null,
             List<(QuestionBank Question, string CanonicalLevel)>? preSelectedQuestions = null,
-            int reusedFromPriorCount = 0)
+            int reusedFromPriorCount = 0,
+            int? requestedTimeLimit = null)
         {
             var selectedQuestions = preSelectedQuestions != null
                 ? new List<(QuestionBank Question, string CanonicalLevel)>(preSelectedQuestions)
@@ -3247,7 +3721,9 @@ If the request is NOT related to creating an exam:
                 : $"Đề thi {category} - {dominantLevel}";
             string draftTitle = await EnsureUniqueExamTitleAsync(baseTitle);
             string draftDescription = $"Đề thi gồm {actualCount} câu hỏi chủ đề {category} (Phân bổ: {distSummary}).";
-            int draftTimeLimit = Math.Clamp(actualCount * 2, MinExamTimeLimitMinutes, MaxExamTimeLimitMinutes);
+            int draftTimeLimit = requestedTimeLimit.HasValue
+                ? Math.Clamp(requestedTimeLimit.Value, MinExamTimeLimitMinutes, MaxExamTimeLimitMinutes)
+                : Math.Clamp(actualCount * 2, MinExamTimeLimitMinutes, MaxExamTimeLimitMinutes);
             double draftTotalScore = FixedExamTotalScore;
 
             var questionsForMetadata = selectedQuestions.Select(item => {
@@ -3317,17 +3793,749 @@ If the request is NOT related to creating an exam:
                         : null)
             });
         }
+        private sealed class FileImportPreviewResult
+        {
+            public List<Dictionary<string, object>> Questions { get; } = new();
+            public int TotalExtracted { get; set; }
+            public int NewForBankCount { get; set; }
+            public int ExistingInBankCount { get; set; }
+            public int DuplicateSkippedCount { get; set; }
+            public int InvalidSkippedCount { get; set; }
+            public List<string> SkippedReasons { get; } = new();
+        }
+
+        private async Task<FileImportPreviewResult> PreviewFileQuestionsAgainstBankAsync(
+            IReadOnlyList<Dictionary<string, object>> candidateQuestions,
+            string category,
+            string fallbackLevel)
+        {
+            string canonicalCategory = QuestionExcelHelper.CanonicalizeCategory(ResolveCanonicalCategory(category) ?? category);
+            if (string.IsNullOrWhiteSpace(canonicalCategory))
+            {
+                canonicalCategory = "Chung";
+            }
+            if (canonicalCategory.Length > 50)
+            {
+                canonicalCategory = canonicalCategory.Substring(0, 50).Trim();
+            }
+
+            var existingQuestions = await _context.QuestionBank
+                .AsNoTracking()
+                .Where(q => q.IsActive)
+                .Select(q => new
+                {
+                    q.QuestionId,
+                    q.Content,
+                    q.OptionA,
+                    q.OptionB,
+                    q.OptionC,
+                    q.OptionD,
+                    q.ImageUrl
+                })
+                .ToListAsync();
+
+            var sigToId = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var eq in existingQuestions)
+            {
+                var sig = QuestionExcelHelper.BuildDuplicateSignature(
+                    eq.Content, eq.OptionA, eq.OptionB, eq.OptionC, eq.OptionD, eq.ImageUrl);
+                if (!sigToId.ContainsKey(sig))
+                {
+                    sigToId[sig] = eq.QuestionId;
+                }
+            }
+
+            var result = new FileImportPreviewResult
+            {
+                TotalExtracted = candidateQuestions.Count
+            };
+            var seenBatchSigs = new HashSet<string>(StringComparer.Ordinal);
+
+            for (int idx = 0; idx < candidateQuestions.Count; idx++)
+            {
+                var raw = candidateQuestions[idx];
+                var text = raw.TryGetValue("text", out var tObj) ? tObj?.ToString() : null;
+                var rawLevel = raw.TryGetValue("level", out var lvlObj) ? lvlObj?.ToString() : null;
+                string qLevel = string.IsNullOrWhiteSpace(rawLevel)
+                    ? CanonicalizeLevel(fallbackLevel)
+                    : CanonicalizeLevel(rawLevel);
+                var imageUrl = raw.TryGetValue("imageUrl", out var imgObj) ? imgObj?.ToString() : null;
+
+                var options = new List<string>();
+                if (raw.TryGetValue("options", out var optObj) && optObj is IEnumerable<string> strOpts)
+                {
+                    options = strOpts.Where(o => !string.IsNullOrWhiteSpace(o)).Select(o => o.Trim()).Take(4).ToList();
+                }
+                else if (optObj is IEnumerable<object> objOpts)
+                {
+                    options = objOpts.Select(o => o?.ToString()?.Trim() ?? string.Empty).Where(o => !string.IsNullOrWhiteSpace(o)).Take(4).ToList();
+                }
+
+                if (options.Count < 2)
+                {
+                    result.InvalidSkippedCount++;
+                    if (result.SkippedReasons.Count < 3)
+                        result.SkippedReasons.Add($"Câu {idx + 1}: cần tối thiểu 2 đáp án.");
+                    continue;
+                }
+
+                string optA = options[0];
+                string optB = options[1];
+                string? optC = options.Count > 2 ? options[2] : null;
+                string? optD = options.Count > 3 ? options[3] : null;
+
+                var answer = NormalizeAnswerChoice(raw.TryGetValue("answer", out var ansObj) ? ansObj?.ToString() : "A", options);
+                if (answer == "C" && string.IsNullOrEmpty(optC)) answer = "A";
+                if (answer == "D" && string.IsNullOrEmpty(optD)) answer = "A";
+
+                var validated = QuestionExcelHelper.ValidateAndNormalize(
+                    text,
+                    optA,
+                    optB,
+                    optC,
+                    optD,
+                    answer,
+                    canonicalCategory,
+                    qLevel,
+                    null,
+                    imageUrl);
+
+                if (!validated.IsValid)
+                {
+                    result.InvalidSkippedCount++;
+                    if (result.SkippedReasons.Count < 3 && validated.Errors.Count > 0)
+                        result.SkippedReasons.Add($"Câu {idx + 1}: {validated.Errors[0]}");
+                    continue;
+                }
+
+                var sig = QuestionExcelHelper.BuildDuplicateSignature(
+                    validated.Content,
+                    validated.OptionA,
+                    validated.OptionB,
+                    validated.OptionC,
+                    validated.OptionD,
+                    validated.ImageUrl);
+
+                if (!seenBatchSigs.Add(sig))
+                {
+                    result.DuplicateSkippedCount++;
+                    continue;
+                }
+
+                var cleanOptions = new List<string> { validated.OptionA, validated.OptionB };
+                if (!string.IsNullOrWhiteSpace(validated.OptionC)) cleanOptions.Add(validated.OptionC);
+                if (!string.IsNullOrWhiteSpace(validated.OptionD)) cleanOptions.Add(validated.OptionD);
+
+                if (sigToId.TryGetValue(sig, out int existingId))
+                {
+                    result.ExistingInBankCount++;
+                    result.Questions.Add(BuildQuestionItem(
+                        validated.Content,
+                        "Multiple Choice",
+                        cleanOptions,
+                        validated.CorrectOption,
+                        id: existingId,
+                        imageUrl: validated.ImageUrl,
+                        level: validated.Level,
+                        bankStatus: "existing"));
+                }
+                else
+                {
+                    result.NewForBankCount++;
+                    result.Questions.Add(BuildQuestionItem(
+                        validated.Content,
+                        "Multiple Choice",
+                        cleanOptions,
+                        validated.CorrectOption,
+                        imageUrl: validated.ImageUrl,
+                        level: validated.Level,
+                        bankStatus: "new"));
+                }
+            }
+
+            return result;
+        }
+
+        private static string BuildFileImportSummaryText(FileImportPreviewResult preview)
+        {
+            var parts = new List<string>();
+            if (preview.NewForBankCount > 0)
+                parts.Add($"{preview.NewForBankCount} câu mới (sẽ lưu vào Ngân hàng khi Lưu nháp/Xuất bản)");
+            if (preview.ExistingInBankCount > 0)
+                parts.Add($"{preview.ExistingInBankCount} câu đã có sẵn trong kho");
+            if (preview.DuplicateSkippedCount > 0)
+                parts.Add($"bỏ qua {preview.DuplicateSkippedCount} câu trùng trong tệp");
+            if (preview.InvalidSkippedCount > 0)
+                parts.Add($"bỏ qua {preview.InvalidSkippedCount} câu không hợp lệ");
+            return string.Join(", ", parts);
+        }
+
+        private async Task<IActionResult> HandleFileExamRequestAsync(
+            ChatRequest request,
+            string rawUserMsg,
+            int? requestedQuestionCount,
+            Dictionary<string, int> requestedLevelDistribution,
+            int? explicitTotalCount,
+            TimeLimitRequest timeLimitRequest,
+            List<ChatMessage> compactHistory,
+            IReadOnlyList<string> allowedCategories)
+        {
+            int distributionSum = requestedLevelDistribution.Values.Sum();
+            if (explicitTotalCount.HasValue && distributionSum > 0 && explicitTotalCount.Value != distributionSum)
+            {
+                string distText = BuildDistributionSummary(requestedLevelDistribution);
+                return Ok(new
+                {
+                    message = $"Tổng số câu theo từng độ khó ({distText} = {distributionSum} câu) không khớp với tổng {explicitTotalCount.Value} câu bạn đã nhập. Vui lòng kiểm tra lại.",
+                    hasDraft = false
+                });
+            }
+
+            if (requestedQuestionCount.HasValue &&
+                (requestedQuestionCount.Value < MinExamQuestionCount || requestedQuestionCount.Value > MaxExamQuestionCount))
+            {
+                return Ok(new
+                {
+                    message = $"Theo quy định tạo đề của hệ thống, mỗi đề thi phải có từ {MinExamQuestionCount} đến {MaxExamQuestionCount} câu hỏi (bạn đang yêu cầu {requestedQuestionCount.Value} câu). Vui lòng điều chỉnh lại số lượng trong khoảng {MinExamQuestionCount}–{MaxExamQuestionCount} câu.",
+                    hasDraft = false
+                });
+            }
+
+            int? requestedTimeLimit = null;
+            if (timeLimitRequest.HasTimeRequest && !timeLimitRequest.IsRelative && timeLimitRequest.TargetMinutes.HasValue)
+            {
+                int reqTime = timeLimitRequest.TargetMinutes.Value;
+                if (reqTime < MinExamTimeLimitMinutes || reqTime > MaxExamTimeLimitMinutes)
+                {
+                    return Ok(new
+                    {
+                        message = $"Theo quy định tạo đề của hệ thống, thời gian làm bài phải từ {MinExamTimeLimitMinutes} đến {MaxExamTimeLimitMinutes} phút (bạn đang yêu cầu {reqTime} phút). Vui lòng điều chỉnh lại trong khoảng {MinExamTimeLimitMinutes}–{MaxExamTimeLimitMinutes} phút.",
+                        hasDraft = false
+                    });
+                }
+                requestedTimeLimit = reqTime;
+            }
+
+            string preferredCategory = !string.IsNullOrWhiteSpace(request.Category)
+                ? request.Category.Trim()
+                : string.Empty;
+
+            var (localCategory, _, _) = ParseExamIntentLocally(rawUserMsg);
+            if (string.IsNullOrWhiteSpace(preferredCategory))
+            {
+                preferredCategory = localCategory;
+            }
+            if (string.IsNullOrWhiteSpace(preferredCategory))
+            {
+                preferredCategory = allowedCategories.FirstOrDefault(c =>
+                    !string.IsNullOrWhiteSpace(c) &&
+                    ContainsAlias(rawUserMsg, c)) ?? string.Empty;
+            }
+
+            string allowedCategoriesStr = allowedCategories.Count > 0
+                ? string.Join(", ", allowedCategories.Select(c => $"\"{c}\""))
+                : "\"Chung\"";
+
+            string imageKeysHint = request.ImageMap != null && request.ImageMap.Count > 0
+                ? $"IMAGE PLACEHOLDERS AVAILABLE: {string.Join(", ", request.ImageMap.Keys)}. When a question refers to [IMG_X], include \"imageKey\": \"IMG_X\"."
+                : "No embedded image placeholders.";
+
+            string targetCountInstruction = requestedQuestionCount.HasValue
+                ? $"Target question count: {requestedQuestionCount.Value} questions."
+                : $"Extract all valid multiple-choice questions in the document (or generate {MinExamQuestionCount}–20 questions strictly from the document if it is study notes), up to {MaxExamQuestionCount} maximum.";
+
+            string categoryRule = string.IsNullOrWhiteSpace(preferredCategory)
+                ? "Pick \"category\" matching KNOWN CATEGORIES if applicable, otherwise a concise topic name (<= 50 chars)."
+                : $"Use category \"{preferredCategory}\" (or canonical match).";
+
+            string fileSystemPrompt = $@"You are the 'QuizChat Local AI Assistant' extracting or creating multiple-choice exam questions STRICTLY from the attached document.
+KNOWN CATEGORIES IN QUESTION BANK: [{allowedCategoriesStr}]
+{imageKeysHint}
+
+STRICT RULES:
+1. Base 100% of questions ONLY on the attached document content. NEVER invent unrelated trivia.
+2. If the document already contains multiple-choice questions, preserve their content, options, and correct answers faithfully (use any answer key provided in the user message or document).
+3. {targetCountInstruction}
+4. Each question MUST have: ""text"", ""type"": ""Multiple Choice"", ""level"": ""Sơ cấp"" | ""Trung cấp"" | ""Cao cấp"", ""options"" (2 to 4 strings), ""answer"" (single letter ""A"", ""B"", ""C"", or ""D""), and optional ""imageKey"".
+5. {categoryRule}
+6. ALWAYS respond with raw valid JSON ONLY (NO markdown, NO ```json fence, NO text outside JSON).
+
+JSON OUTPUT FORMAT:
+{{
+  ""intent"": ""create_exam"",
+  ""title"": ""Exam Title"",
+  ""category"": ""Topic Category"",
+  ""level"": ""Trung cấp"",
+  ""timeLimit"": 30,
+  ""questions"": [
+    {{
+      ""text"": ""Question content"",
+      ""type"": ""Multiple Choice"",
+      ""level"": ""Trung cấp"",
+      ""options"": [""Option A"", ""Option B"", ""Option C"", ""Option D""],
+      ""answer"": ""A"",
+      ""imageKey"": null
+    }}
+  ],
+  ""message"": ""Confirmation message in Vietnamese.""
+}}";
+
+            string truncatedDoc = TruncateText(request.FileContent, MaxPromptDocumentChars);
+            string fileUserPrompt = $"Tên tệp: {request.FileName ?? "document"}\nYêu cầu của admin: {rawUserMsg}\n\nNỘI DUNG TÀI LIỆU:\n{truncatedDoc}";
+
+            try
+            {
+                var aiRawResponse = await _groqService.ChatAsync(fileSystemPrompt, compactHistory, fileUserPrompt);
+                string cleanedResponse = aiRawResponse.Replace("```json", "").Replace("```", "").Trim();
+                int start = cleanedResponse.IndexOf('{');
+                if (start == -1)
+                {
+                    return Ok(new
+                    {
+                        message = "AI chưa thể trích xuất câu hỏi hợp lệ từ tệp này. Nếu tệp là PDF scan hoặc có nhiều hình ảnh/công thức, hãy thử bấm nút \"Trích xuất bằng Vision AI\".",
+                        hasDraft = false
+                    });
+                }
+
+                var data = JsonSerializer.Deserialize<JsonElement>(RepairTruncatedJson(cleanedResponse.Substring(start)));
+                string resolvedCategory = !string.IsNullOrWhiteSpace(preferredCategory)
+                    ? preferredCategory
+                    : (data.TryGetProperty("category", out var catProp) ? (catProp.GetString() ?? string.Empty) : string.Empty);
+
+                resolvedCategory = ResolveCanonicalCategory(resolvedCategory) ?? resolvedCategory;
+                if (allowedCategories.Count > 0 && !string.IsNullOrWhiteSpace(resolvedCategory))
+                {
+                    var exactMatch = allowedCategories.FirstOrDefault(c =>
+                        string.Equals(c, resolvedCategory, StringComparison.OrdinalIgnoreCase));
+                    if (exactMatch != null)
+                    {
+                        resolvedCategory = exactMatch;
+                    }
+                    else
+                    {
+                        var canonicalMatch = allowedCategories.FirstOrDefault(c => IsCategoryMatch(c, resolvedCategory));
+                        if (canonicalMatch != null)
+                            resolvedCategory = canonicalMatch;
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(resolvedCategory))
+                {
+                    resolvedCategory = "Chung";
+                }
+                if (resolvedCategory.Length > 50)
+                {
+                    resolvedCategory = resolvedCategory.Substring(0, 50).Trim();
+                }
+
+                bool hasExplicitUserLevel = !string.IsNullOrWhiteSpace(request.Level) || TryResolveExplicitLevel(rawUserMsg, out _);
+                string resolvedLevel = !string.IsNullOrWhiteSpace(request.Level)
+                    ? CanonicalizeLevel(request.Level)
+                    : (TryResolveExplicitLevel(rawUserMsg, out var explicitUserLevel)
+                        ? explicitUserLevel
+                        : (data.TryGetProperty("level", out var lvlProp) ? CanonicalizeLevel(lvlProp.GetString() ?? "Trung cấp") : "Trung cấp"));
+
+                var parsedCandidates = new List<Dictionary<string, object>>();
+                if (data.TryGetProperty("questions", out var questionsProp) && questionsProp.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var qElem in questionsProp.EnumerateArray())
+                    {
+                        try
+                        {
+                            if (TryParseQuestionItem(qElem, out var qItem, includeQuestionIndex: true, imageMap: request.ImageMap, fallbackLevel: resolvedLevel) && qItem != null)
+                            {
+                                parsedCandidates.Add(qItem);
+                            }
+                        }
+                        catch
+                        {
+                            // Skip malformed question item
+                        }
+                    }
+                }
+
+                if (parsedCandidates.Count == 0)
+                {
+                    return Ok(new
+                    {
+                        message = "AI chưa tìm thấy câu hỏi trắc nghiệm hợp lệ nào trong tệp đính kèm. Nếu đây là file PDF scan hoặc có nhiều hình ảnh, hãy bấm nút \"Trích xuất bằng Vision AI\".",
+                        hasDraft = false
+                    });
+                }
+
+                if (requestedQuestionCount.HasValue && parsedCandidates.Count > requestedQuestionCount.Value)
+                {
+                    parsedCandidates = parsedCandidates.Take(requestedQuestionCount.Value).ToList();
+                }
+                if (parsedCandidates.Count > MaxExamQuestionCount)
+                {
+                    parsedCandidates = parsedCandidates.Take(MaxExamQuestionCount).ToList();
+                }
+
+                var preview = await PreviewFileQuestionsAgainstBankAsync(parsedCandidates, resolvedCategory, resolvedLevel);
+                var previewQuestions = preview.Questions;
+                if (previewQuestions.Count == 0)
+                {
+                    string reasonText = preview.SkippedReasons.Count > 0
+                        ? $" ({string.Join("; ", preview.SkippedReasons)})"
+                        : string.Empty;
+                    return Ok(new
+                    {
+                        message = $"Các câu hỏi trích xuất từ tệp chưa đủ điều kiện hợp lệ{reasonText}. Vui lòng kiểm tra lại tệp hoặc thử \"Trích xuất bằng Vision AI\".",
+                        hasDraft = false
+                    });
+                }
+
+                int? aiTimeLimit = null;
+                if (data.TryGetProperty("timeLimit", out var tlProp))
+                {
+                    if (tlProp.ValueKind == JsonValueKind.Number && tlProp.TryGetInt32(out int tlNum)) aiTimeLimit = tlNum;
+                    else if (tlProp.ValueKind == JsonValueKind.String && int.TryParse(tlProp.GetString(), out int tlStr)) aiTimeLimit = tlStr;
+                }
+
+                int actualCount = previewQuestions.Count;
+                int draftTimeLimit = requestedTimeLimit.HasValue
+                    ? Math.Clamp(requestedTimeLimit.Value, MinExamTimeLimitMinutes, MaxExamTimeLimitMinutes)
+                    : Math.Clamp(aiTimeLimit ?? (actualCount * 2), MinExamTimeLimitMinutes, MaxExamTimeLimitMinutes);
+
+                var actualCounts = CountQuestionsByLevel(previewQuestions, resolvedLevel);
+                string dominantLevel = ResolveMajorityLevel(actualCounts, resolvedLevel);
+                string distSummary = BuildDistributionSummary(actualCounts);
+
+                string rawTitle = data.TryGetProperty("title", out var titleProp) && !string.IsNullOrWhiteSpace(titleProp.GetString())
+                    ? titleProp.GetString()!.Trim()
+                    : Path.GetFileNameWithoutExtension(request.FileName ?? string.Empty).Trim();
+                if (string.IsNullOrWhiteSpace(rawTitle))
+                {
+                    rawTitle = $"Đề thi {resolvedCategory} từ tài liệu";
+                }
+                string draftTitle = await EnsureUniqueExamTitleAsync(rawTitle);
+                string draftDescription = $"Đề thi gồm {actualCount} câu hỏi trích xuất từ tài liệu \"{request.FileName ?? "tệp đính kèm"}\" ({distSummary}).";
+
+                string importSummaryText = BuildFileImportSummaryText(preview);
+                string responseMessage = $"Tôi đã đọc và soạn bản thảo {actualCount} câu hỏi từ tệp \"{request.FileName ?? "tệp đính kèm"}\" cho đề \"{draftTitle}\" ({resolvedCategory} · {distSummary}). Chi tiết: {importSummaryText}.";
+
+                string? warning = null;
+                if (actualCount < MinExamQuestionCount)
+                {
+                    warning = $"Tệp đính kèm chỉ có {actualCount}/{MinExamQuestionCount} câu tối thiểu theo quy định. Hãy yêu cầu AI thêm {MinExamQuestionCount - actualCount} câu trước khi lưu hoặc xuất bản.";
+                }
+                else if (preview.InvalidSkippedCount > 0 && preview.SkippedReasons.Count > 0)
+                {
+                    warning = $"Đã bỏ qua {preview.InvalidSkippedCount} câu chưa hợp lệ: {string.Join("; ", preview.SkippedReasons)}";
+                }
+                else if (requestedQuestionCount.HasValue && requestedQuestionCount.Value != actualCount)
+                {
+                    warning = $"Tệp đính kèm trích xuất được {actualCount}/{requestedQuestionCount.Value} câu hỏi hợp lệ.";
+                }
+
+                bool hasNewForBank = preview.NewForBankCount > 0;
+                var importSummary = new
+                {
+                    totalExtracted = preview.TotalExtracted,
+                    validCount = actualCount,
+                    newForBankCount = preview.NewForBankCount,
+                    existingInBankCount = preview.ExistingInBankCount,
+                    duplicateSkippedCount = preview.DuplicateSkippedCount,
+                    invalidSkippedCount = preview.InvalidSkippedCount,
+                    skippedReasons = preview.SkippedReasons
+                };
+
+                var metadata = JsonSerializer.Serialize(new
+                {
+                    intent = "create_exam",
+                    title = draftTitle,
+                    description = draftDescription,
+                    category = resolvedCategory,
+                    level = dominantLevel,
+                    levelDistribution = actualCounts,
+                    timeLimit = draftTimeLimit,
+                    totalScore = FixedExamTotalScore,
+                    createdByAI = true,
+                    fromFileImport = hasNewForBank,
+                    questions = previewQuestions,
+                    message = responseMessage
+                }, _jsonOptions);
+
+                _context.ChatMessages.Add(new ChatMessage
+                {
+                    Username = User.Identity?.Name ?? "Admin",
+                    UserMessage = $"[{request.FileName ?? "File"}] {rawUserMsg}",
+                    AiResponse = responseMessage,
+                    Metadata = metadata
+                });
+                await _context.SaveChangesAsync();
+
+                return Ok(new
+                {
+                    intent = "create_exam",
+                    hasDraft = true,
+                    createdByAI = true,
+                    fromFileImport = hasNewForBank,
+                    status = "Draft",
+                    message = responseMessage,
+                    title = draftTitle,
+                    description = draftDescription,
+                    category = resolvedCategory,
+                    level = dominantLevel,
+                    levelDistribution = actualCounts,
+                    timeLimit = draftTimeLimit,
+                    totalScore = FixedExamTotalScore,
+                    questions = previewQuestions,
+                    importSummary,
+                    questionCountRequested = requestedQuestionCount ?? actualCount,
+                    questionCountActual = actualCount,
+                    questionCountAdjusted = requestedQuestionCount.HasValue && requestedQuestionCount.Value != actualCount,
+                    warning
+                });
+            }
+            catch (Exception ex)
+            {
+                var errorMessage = ex.Message ?? string.Empty;
+                if (errorMessage.Contains("RequestEntityTooLarge", StringComparison.OrdinalIgnoreCase) ||
+                    errorMessage.Contains("tokens per minute", StringComparison.OrdinalIgnoreCase) ||
+                    errorMessage.Contains("413", StringComparison.OrdinalIgnoreCase))
+                {
+                    return StatusCode(413, new
+                    {
+                        message = "Nội dung tệp quá dài để gửi tới AI. Hãy rút gọn tài liệu hoặc dùng nút \"Trích xuất bằng Vision AI\"."
+                    });
+                }
+
+                Console.Error.WriteLine($"[Chatbot File Exam Error] {ex.GetType().Name}: {ex.Message}");
+                return StatusCode(503, new
+                {
+                    message = "Dịch vụ AI tạm thời gián đoạn khi xử lý tệp đính kèm. Vui lòng thử lại sau giây lát.",
+                    hasDraft = false
+                });
+            }
+        }
+
+        [HttpPost("import-file-draft")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> ImportFileDraft([FromBody] ImportFileDraftRequest? request)
+        {
+            if (request == null || request.Questions == null || request.Questions.Count == 0)
+            {
+                return BadRequest(new { message = "Danh sách câu hỏi trích xuất không hợp lệ." });
+            }
+
+            string resolvedCategory = QuestionExcelHelper.CanonicalizeCategory(
+                ResolveCanonicalCategory(request.Category ?? string.Empty) ?? request.Category ?? "Chung");
+            if (string.IsNullOrWhiteSpace(resolvedCategory))
+            {
+                resolvedCategory = "Chung";
+            }
+            if (resolvedCategory.Length > 50)
+            {
+                resolvedCategory = resolvedCategory.Substring(0, 50).Trim();
+            }
+
+            string fallbackLevel = CanonicalizeLevel(request.Level ?? "Trung cấp");
+            var candidateItems = new List<Dictionary<string, object>>();
+            foreach (var q in request.Questions.Take(MaxExamQuestionCount))
+            {
+                var opts = q.Options?.Where(o => !string.IsNullOrWhiteSpace(o)).Select(o => o.Trim()).ToList() ?? new List<string>();
+                candidateItems.Add(BuildQuestionItem(
+                    (q.Text ?? string.Empty).Trim(),
+                    string.IsNullOrWhiteSpace(q.Type) ? "Multiple Choice" : q.Type.Trim(),
+                    opts,
+                    q.Answer ?? "A",
+                    imageUrl: q.ImageUrl,
+                    level: string.IsNullOrWhiteSpace(q.Level) ? fallbackLevel : CanonicalizeLevel(q.Level)));
+            }
+
+            var preview = await PreviewFileQuestionsAgainstBankAsync(candidateItems, resolvedCategory, fallbackLevel);
+            var previewQuestions = preview.Questions;
+            if (previewQuestions.Count == 0)
+            {
+                string reasonText = preview.SkippedReasons.Count > 0
+                    ? $" ({string.Join("; ", preview.SkippedReasons)})"
+                    : string.Empty;
+                return BadRequest(new { message = $"Không có câu hỏi nào đạt chuẩn để đưa vào bản thảo{reasonText}." });
+            }
+
+            int actualCount = previewQuestions.Count;
+            var actualCounts = CountQuestionsByLevel(previewQuestions, fallbackLevel);
+            string dominantLevel = ResolveMajorityLevel(actualCounts, fallbackLevel);
+            string distSummary = BuildDistributionSummary(actualCounts);
+
+            string baseTitle = !string.IsNullOrWhiteSpace(request.Title)
+                ? request.Title.Trim()
+                : Path.GetFileNameWithoutExtension(request.FileName ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(baseTitle))
+            {
+                baseTitle = "Đề thi từ tài liệu";
+            }
+            string draftTitle = await EnsureUniqueExamTitleAsync(baseTitle);
+            int draftTimeLimit = request.TimeLimit.HasValue
+                ? Math.Clamp(request.TimeLimit.Value, MinExamTimeLimitMinutes, MaxExamTimeLimitMinutes)
+                : Math.Clamp(actualCount * 2, MinExamTimeLimitMinutes, MaxExamTimeLimitMinutes);
+            string draftDescription = $"Đề thi gồm {actualCount} câu hỏi trích xuất từ tài liệu \"{request.FileName ?? baseTitle}\" ({distSummary}).";
+
+            string importSummaryText = BuildFileImportSummaryText(preview);
+            string responseMessage = $"Đã trích xuất bản thảo {actualCount} câu hỏi từ \"{request.FileName ?? baseTitle}\" ({resolvedCategory} · {distSummary}). Chi tiết: {importSummaryText}.";
+            string? warning = actualCount < MinExamQuestionCount
+                ? $"Tài liệu chỉ trích xuất được {actualCount}/{MinExamQuestionCount} câu tối thiểu theo quy định. Hãy chat \"Thêm {MinExamQuestionCount - actualCount} câu nữa\" trước khi lưu hoặc xuất bản."
+                : (preview.InvalidSkippedCount > 0 && preview.SkippedReasons.Count > 0
+                    ? $"Đã bỏ qua {preview.InvalidSkippedCount} câu chưa hợp lệ: {string.Join("; ", preview.SkippedReasons)}"
+                    : null);
+
+            bool hasNewForBank = preview.NewForBankCount > 0;
+            var importSummary = new
+            {
+                totalExtracted = preview.TotalExtracted,
+                validCount = actualCount,
+                newForBankCount = preview.NewForBankCount,
+                existingInBankCount = preview.ExistingInBankCount,
+                duplicateSkippedCount = preview.DuplicateSkippedCount,
+                invalidSkippedCount = preview.InvalidSkippedCount,
+                skippedReasons = preview.SkippedReasons
+            };
+
+            var metadata = JsonSerializer.Serialize(new
+            {
+                intent = "create_exam",
+                title = draftTitle,
+                description = draftDescription,
+                category = resolvedCategory,
+                level = dominantLevel,
+                levelDistribution = actualCounts,
+                timeLimit = draftTimeLimit,
+                totalScore = FixedExamTotalScore,
+                createdByAI = true,
+                fromFileImport = hasNewForBank,
+                questions = previewQuestions,
+                message = responseMessage
+            }, _jsonOptions);
+
+            _context.ChatMessages.Add(new ChatMessage
+            {
+                Username = User.Identity?.Name ?? "Admin",
+                UserMessage = $"Trích xuất đề thi bằng Vision AI từ \"{request.FileName ?? baseTitle}\"",
+                AiResponse = responseMessage,
+                Metadata = metadata
+            });
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                intent = "create_exam",
+                hasDraft = true,
+                createdByAI = true,
+                fromFileImport = hasNewForBank,
+                status = "Draft",
+                message = responseMessage,
+                title = draftTitle,
+                description = draftDescription,
+                category = resolvedCategory,
+                level = dominantLevel,
+                levelDistribution = actualCounts,
+                timeLimit = draftTimeLimit,
+                totalScore = FixedExamTotalScore,
+                questions = previewQuestions,
+                importSummary,
+                questionCountRequested = request.Questions.Count,
+                questionCountActual = actualCount,
+                questionCountAdjusted = request.Questions.Count != actualCount,
+                warning
+            });
+        }
+
         [HttpPost("upload-file")]
         [Authorize(Roles = "Admin")] // Chỉ Admin mới được tải file lên tạo đề
         [Consumes("multipart/form-data")]
-        public Task<IActionResult> UploadFile(
+        public async Task<IActionResult> UploadFile(
             IFormFile file,
             [FromServices] CloudinaryService cloudinary)
         {
-            return Task.FromResult<IActionResult>(BadRequest(new
+            if (file == null || file.Length == 0)
+                return BadRequest(new { message = "Vui lòng chọn tệp để tải lên." });
+
+            var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
+            if (ext != ".pdf" && ext != ".docx")
+                return BadRequest(new { message = "Chỉ hỗ trợ tệp .pdf hoặc .docx." });
+
+            if (file.Length > 20 * 1024 * 1024)
+                return BadRequest(new { message = "Tệp quá lớn. Kích thước tối đa là 20MB." });
+
+            try
             {
-                message = "Tính năng tải tệp lên để tạo đề AI hiện đang tạm ngưng. Hệ thống yêu cầu 100% câu hỏi phải nằm trong Ngân hàng câu hỏi."
-            }));
+                DocumentWithImages parsed;
+                using (var stream = file.OpenReadStream())
+                {
+                    parsed = ext == ".pdf"
+                        ? await _fileParserService.ExtractTextAndImagesFromPdfAsync(stream)
+                        : await _fileParserService.ExtractTextAndImagesFromDocxAsync(stream);
+                }
+
+                var imageUrls = new List<string>();
+                var imageMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                if (parsed.Images.Count > 0)
+                {
+                    string uploadsDir = Path.Combine(
+                        _webHostEnvironment?.WebRootPath ?? Path.Combine(Directory.GetCurrentDirectory(), "wwwroot"),
+                        "uploads", "question-images");
+
+                    foreach (var (key, base64) in parsed.Images)
+                    {
+                        try
+                        {
+                            var publicId = $"chatbot_{DateTime.UtcNow.Ticks}_{key.ToLowerInvariant()}";
+                            var cdnUrl = await cloudinary.UploadBase64Async(base64, "chatbot-images", publicId);
+                            imageUrls.Add(cdnUrl);
+                            imageMap[key] = cdnUrl;
+                        }
+                        catch
+                        {
+                            try
+                            {
+                                Directory.CreateDirectory(uploadsDir);
+                                var localName = $"chatbot_img_{DateTime.UtcNow.Ticks}_{key.ToLowerInvariant()}.jpg";
+                                var localPath = Path.Combine(uploadsDir, localName);
+                                await System.IO.File.WriteAllBytesAsync(localPath, Convert.FromBase64String(base64));
+                                var localUrl = $"/uploads/question-images/{localName}";
+                                imageUrls.Add(localUrl);
+                                imageMap[key] = localUrl;
+                            }
+                            catch
+                            {
+                                // Skip unprocessable image
+                            }
+                        }
+                    }
+                }
+
+                string extractedText = parsed.Text ?? string.Empty;
+                string plainText = Regex.Replace(extractedText, @"\[IMG_\d+\]", string.Empty).Trim();
+                bool isLikelyScanned = plainText.Length < 120;
+
+                if (string.IsNullOrWhiteSpace(extractedText))
+                {
+                    extractedText = imageUrls.Count > 0
+                        ? $"[Tệp có {imageUrls.Count} hình ảnh đính kèm và ít văn bản chọn được. Hãy bấm 'Trích xuất bằng Vision AI' để nhận dạng câu hỏi chính xác hơn.]"
+                        : "[Tệp không chứa văn bản chọn được (có thể là PDF scan hoặc ảnh vector). Hãy bấm 'Trích xuất bằng Vision AI' để AI đọc trực tiếp từng trang.]";
+                }
+
+                return Ok(new
+                {
+                    fileName = file.FileName,
+                    text = extractedText,
+                    charCount = extractedText.Length,
+                    imageUrls,
+                    imageMap,
+                    isLikelyScanned
+                });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[UploadFile Error] {ex.Message}");
+                return StatusCode(500, new { message = "Lỗi khi xử lý tệp tải lên." });
+            }
         }
 
 
@@ -3378,8 +4586,30 @@ If the request is NOT related to creating an exam:
         public string? FileName { get; set; }
         public List<string>? ImageUrls { get; set; }  // URLs Cloudinary ảnh từ file
         public Dictionary<string, string>? ImageMap { get; set; } // Map [IMG_X] -> URL Cloudinary
+        public string? Category { get; set; }
+        public string? Level { get; set; }
         public int? ResultId { get; set; }
         public int? QuestionOrder { get; set; }
         public int? QuestionId { get; set; }
+    }
+
+    public class ImportFileQuestionItem
+    {
+        public string? Text { get; set; }
+        public string? Type { get; set; }
+        public string? Level { get; set; }
+        public List<string>? Options { get; set; }
+        public string? Answer { get; set; }
+        public string? ImageUrl { get; set; }
+    }
+
+    public class ImportFileDraftRequest
+    {
+        public string? FileName { get; set; }
+        public string? Title { get; set; }
+        public string? Category { get; set; }
+        public string? Level { get; set; }
+        public int? TimeLimit { get; set; }
+        public List<ImportFileQuestionItem> Questions { get; set; } = new();
     }
 }
