@@ -155,6 +155,11 @@ namespace QuizApi.Migrations
                     b.Property<int>("ExamId")
                         .HasColumnType("int");
 
+                    b.Property<int>("ExitCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValueSql("((0))");
+
                     b.Property<decimal?>("Percentage")
                         .HasColumnType("decimal(5,2)");
 
@@ -205,6 +210,8 @@ namespace QuizApi.Migrations
 
                     b.ToTable("ExamResults", null, t =>
                         {
+                            t.HasCheckConstraint("CK_ExamResults_ExitCount", "[ExitCount] >= 0");
+
                             t.HasCheckConstraint("CK_ExamResults_SnapshotVersion_Range", "[SnapshotVersion] >= 0");
 
                             t.HasCheckConstraint("CK_ExamResults_Status", "[Status]='Expired' OR [Status]='Submitted' OR [Status]='In_Progress'");

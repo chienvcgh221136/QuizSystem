@@ -19,6 +19,7 @@ namespace QuizApi.Models
         public DbSet<ChatMessage> ChatMessages { get; set; }
         public DbSet<Notification> Notifications { get; set; }
         public DbSet<WrongQuestionProgress> WrongQuestionProgress { get; set; }
+        public DbSet<RevokedToken> RevokedTokens { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -246,6 +247,9 @@ namespace QuizApi.Models
                     tb.HasCheckConstraint(
                         "CK_ExamResults_SnapshotVersion_Range",
                         "[SnapshotVersion] >= 0");
+                    tb.HasCheckConstraint(
+                        "CK_ExamResults_ExitCount",
+                        "[ExitCount] >= 0");
                 });
 
                 entity.HasKey(r => r.ResultId);
@@ -296,6 +300,12 @@ namespace QuizApi.Models
 
                 entity.Property(r => r.TimeLimitMinutes)
                     .HasColumnType("int");
+
+                entity.Property(r => r.ExitCount)
+                    .IsRequired()
+                    .HasColumnType("int")
+                    .HasDefaultValueSql("((0))")
+                    .HasSentinel(0);
 
                 entity.HasOne<Exam>()
                     .WithMany()
@@ -550,6 +560,39 @@ namespace QuizApi.Models
                     .IsUnique();
 
                 entity.HasIndex(p => new { p.UserId, p.IsMastered, p.IsDismissed }, "IX_WrongQuestionProgress_User_Mastered_Dismissed");
+            });
+
+            modelBuilder.Entity<RevokedToken>(entity =>
+            {
+                entity.ToTable("RevokedTokens");
+
+                entity.HasKey(t => t.Id)
+                    .HasName("PK_RevokedTokens");
+                entity.Property(t => t.Id)
+                    .HasColumnType("int")
+                    .ValueGeneratedOnAdd();
+
+                entity.Property(t => t.Jti)
+                    .IsRequired()
+                    .HasMaxLength(128)
+                    .HasColumnType("nvarchar(128)");
+
+                entity.Property(t => t.UserId)
+                    .HasColumnType("int");
+
+                entity.Property(t => t.RevokedAtUtc)
+                    .IsRequired()
+                    .HasColumnType("datetime2")
+                    .HasDefaultValueSql("(sysutcdatetime())");
+
+                entity.Property(t => t.ExpiresAtUtc)
+                    .IsRequired()
+                    .HasColumnType("datetime2");
+
+                entity.HasIndex(t => t.Jti, "UQ_RevokedTokens_Jti")
+                    .IsUnique();
+
+                entity.HasIndex(t => t.ExpiresAtUtc, "IX_RevokedTokens_ExpiresAtUtc");
             });
         }
     }

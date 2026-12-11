@@ -19,5 +19,6 @@ namespace QuizApi.Models
         public int? CorrectAnswers { get; set; }
         public decimal? Percentage { get; set; }
         public int? TimeLimitMinutes { get; set; }
+        public int ExitCount { get; set; } = 0;
     }
 }

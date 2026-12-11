@@ -306,5 +306,48 @@ namespace QuizApi.Tests
             using var doc = JsonDocument.Parse(body);
             Assert.Equal("AUTH_RATE_LIMIT_EXCEEDED", doc.RootElement.GetProperty("code").GetString());
         }
+
+        [Fact]
+        [Trait("Category", "Unit")]
+        public async Task Login_IssuesUniqueJtiClaimPerLoginSession()
+        {
+            await using var conn = CreateUsersConnection();
+            await using var db = CreateContext(conn);
+
+            db.Users.Add(new User
+            {
+                Username = "session_user",
+                PasswordHash = BCrypt.Net.BCrypt.HashPassword("Secret@123"),
+                FullName = "Session User",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+
+            var controller = new AuthController(db, BuildJwtConfig(), NullLogger<AuthController>.Instance);
+
+            var res1 = Assert.IsType<OkObjectResult>(await controller.Login(new LoginRequest
+            {
+                Username = "session_user",
+                Password = "Secret@123"
+            }));
+            var res2 = Assert.IsType<OkObjectResult>(await controller.Login(new LoginRequest
+            {
+                Username = "session_user",
+                Password = "Secret@123"
+            }));
+
+            var token1 = JsonSerializer.SerializeToElement(res1.Value).GetProperty("token").GetString();
+            var token2 = JsonSerializer.SerializeToElement(res2.Value).GetProperty("token").GetString();
+
+            var handler = new JwtSecurityTokenHandler();
+            var jti1 = handler.ReadJwtToken(token1).Id;
+            var jti2 = handler.ReadJwtToken(token2).Id;
+
+            Assert.False(string.IsNullOrWhiteSpace(jti1));
+            Assert.False(string.IsNullOrWhiteSpace(jti2));
+            Assert.NotEqual(jti1, jti2);
+        }
     }
 }

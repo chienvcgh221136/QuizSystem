@@ -323,7 +323,8 @@ namespace QuizApi.Tests
                     TotalQuestions INTEGER NULL,
                     CorrectAnswers INTEGER NULL,
                     Percentage TEXT NULL,
-                    TimeLimitMinutes INTEGER NULL
+                    TimeLimitMinutes INTEGER NULL,
+                    ExitCount INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE UserAnswers (

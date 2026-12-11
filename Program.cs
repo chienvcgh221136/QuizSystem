@@ -113,6 +113,8 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
                 return keys;
             }
         };
+
+        ConfigureJwtTokenValidationEvents(options);
     });
 
 builder.Services.AddDbContext<QuizDbContext>(options =>
@@ -124,6 +126,9 @@ builder.Services.AddHttpClient<QuizApi.Services.GroqService>(client =>
     client.Timeout = TimeSpan.FromMinutes(5);
 });
 builder.Services.AddHttpClient();
+builder.Services.AddMemoryCache();
+builder.Services.AddScoped<QuizApi.Services.ITokenRevocationService, QuizApi.Services.TokenRevocationService>();
+builder.Services.AddHostedService<QuizApi.Services.RevokedTokenCleanupService>();
 builder.Services.AddScoped<QuizApi.Services.GroqService>();
 builder.Services.AddScoped<QuizApi.Services.IGroqChatClient>(sp => sp.GetRequiredService<QuizApi.Services.GroqService>());
 builder.Services.AddScoped<QuizApi.Services.IGroqVisionClient>(sp => sp.GetRequiredService<QuizApi.Services.GroqService>());
@@ -281,6 +286,55 @@ using (var scope = app.Services.CreateScope())
                 BEGIN
                     ALTER TABLE [dbo].[QuestionBank] ADD [ImageUrl] NVARCHAR(500) NULL;
                 END
+            END
+        ");
+
+        context.Database.ExecuteSqlRaw(@"
+            IF EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[ExamResults]') AND type in (N'U'))
+            BEGIN
+                IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID(N'[dbo].[ExamResults]') AND name = 'ExitCount')
+                BEGIN
+                    EXEC sys.sp_executesql N'ALTER TABLE [dbo].[ExamResults] ADD [ExitCount] INT NOT NULL CONSTRAINT [DF_ExamResults_ExitCount] DEFAULT ((0));';
+                END
+            END
+        ");
+
+        context.Database.ExecuteSqlRaw(@"
+            IF EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[ExamResults]') AND type in (N'U'))
+               AND EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID(N'[dbo].[ExamResults]') AND name = 'ExitCount')
+               AND NOT EXISTS (SELECT * FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'[dbo].[ExamResults]') AND name = N'CK_ExamResults_ExitCount')
+            BEGIN
+                EXEC sys.sp_executesql N'ALTER TABLE [dbo].[ExamResults] ADD CONSTRAINT [CK_ExamResults_ExitCount] CHECK ([ExitCount] >= 0);';
+            END
+        ");
+
+        context.Database.ExecuteSqlRaw(@"
+            IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[RevokedTokens]') AND type in (N'U'))
+            BEGIN
+                CREATE TABLE [dbo].[RevokedTokens] (
+                    [Id] INT IDENTITY(1,1) NOT NULL,
+                    [Jti] NVARCHAR(128) NOT NULL,
+                    [UserId] INT NULL,
+                    [RevokedAtUtc] DATETIME2 NOT NULL CONSTRAINT [DF_RevokedTokens_RevokedAtUtc] DEFAULT (SYSUTCDATETIME()),
+                    [ExpiresAtUtc] DATETIME2 NOT NULL,
+                    CONSTRAINT [PK_RevokedTokens] PRIMARY KEY CLUSTERED ([Id] ASC)
+                );
+            END
+            IF NOT EXISTS (
+                SELECT 1 FROM sys.indexes
+                WHERE object_id = OBJECT_ID(N'[dbo].[RevokedTokens]') AND name = N'UQ_RevokedTokens_Jti'
+            )
+            BEGIN
+                CREATE UNIQUE NONCLUSTERED INDEX [UQ_RevokedTokens_Jti]
+                    ON [dbo].[RevokedTokens] ([Jti] ASC);
+            END
+            IF NOT EXISTS (
+                SELECT 1 FROM sys.indexes
+                WHERE object_id = OBJECT_ID(N'[dbo].[RevokedTokens]') AND name = N'IX_RevokedTokens_ExpiresAtUtc'
+            )
+            BEGIN
+                CREATE NONCLUSTERED INDEX [IX_RevokedTokens_ExpiresAtUtc]
+                    ON [dbo].[RevokedTokens] ([ExpiresAtUtc] ASC);
             END
         ");
 
@@ -519,6 +573,59 @@ app.Run();
 
 public partial class Program
 {
+    public static void ConfigureJwtTokenValidationEvents(JwtBearerOptions options)
+    {
+        options.Events = new JwtBearerEvents
+        {
+            OnTokenValidated = async context =>
+            {
+                var revocationService = context.HttpContext.RequestServices
+                    .GetService<QuizApi.Services.ITokenRevocationService>();
+                if (revocationService == null)
+                {
+                    return;
+                }
+
+                var authHeader = context.Request.Headers.Authorization.ToString();
+                var tokenId = QuizApi.Services.TokenIdentifierHelper.ExtractTokenId(
+                    context.Principal,
+                    authHeader,
+                    context.SecurityToken);
+
+                if (string.IsNullOrWhiteSpace(tokenId))
+                {
+                    return;
+                }
+
+                var isRevoked = await revocationService.IsTokenRevokedAsync(
+                    tokenId,
+                    context.HttpContext.RequestAborted);
+
+                if (isRevoked)
+                {
+                    context.HttpContext.Items["AuthFailureReason"] = "TOKEN_REVOKED";
+                    context.Fail("Token has been revoked.");
+                }
+            },
+            OnChallenge = async context =>
+            {
+                if (context.HttpContext.Items.TryGetValue("AuthFailureReason", out var reason) &&
+                    string.Equals(reason as string, "TOKEN_REVOKED", StringComparison.Ordinal))
+                {
+                    context.HandleResponse();
+                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    context.Response.ContentType = "application/json; charset=utf-8";
+                    var payload = JsonSerializer.Serialize(new
+                    {
+                        code = "TOKEN_REVOKED",
+                        message = "Phiên đăng nhập đã hết hiệu lực. Vui lòng đăng nhập lại."
+                    });
+                    await context.Response.WriteAsync(payload, context.HttpContext.RequestAborted);
+                }
+            }
+        };
+    }
+
     public static void ConfigureWrongQuestionsAskAiRateLimiter(RateLimiterOptions options)
     {
         options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;

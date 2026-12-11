@@ -97,6 +97,7 @@ namespace QuizApi.Tests
                     CorrectAnswers INTEGER NULL,
                     Percentage TEXT NULL,
                     TimeLimitMinutes INTEGER NULL,
+                    ExitCount INTEGER NOT NULL DEFAULT 0,
                     UNIQUE (UserId, ExamId),
                     FOREIGN KEY (ExamId) REFERENCES Exams(ExamId) ON DELETE NO ACTION,
                     FOREIGN KEY (UserId) REFERENCES Users(UserId) ON DELETE NO ACTION
@@ -634,6 +635,74 @@ namespace QuizApi.Tests
             var submitExpired = Assert.IsType<OkObjectResult>(
                 await resultsCtrl.SubmitExam(resultId, new SubmitExamRequest()));
             Assert.Equal("Expired", ToJson(submitExpired.Value).GetProperty("status").GetString());
+        }
+
+        [Fact]
+        public async Task ExitPolicy_AllowsOneExitWithDraftSaveAndForcesSubmitOnSecondExit()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            var student = await SeedUserAsync(db, "student_exit", "User");
+            var exam = await SeedExamWith10QuestionsAsync(db, "Đề Kiểm Tra Exit", "C#", "Sơ cấp", "Published", timeLimit: 20);
+
+            var resultsCtrl = CreateExamResultsController(db, student.UserId, student.Username!);
+
+            var startRes = Assert.IsType<OkObjectResult>(
+                await resultsCtrl.StartExam(new StartExamRequest { ExamId = exam.ExamId }));
+            var startJson = ToJson(startRes.Value);
+            int resultId = startJson.GetProperty("resultId").GetInt32();
+            int firstQId = startJson.GetProperty("questions")[0].GetProperty("questionId").GetInt32();
+            int secondQId = startJson.GetProperty("questions")[1].GetProperty("questionId").GetInt32();
+
+            // Lần thoát 1: giữ In_Progress, ExitCount = 1, lưu nháp đáp án
+            var exit1Res = Assert.IsType<OkObjectResult>(
+                await resultsCtrl.RecordExamExit(resultId, new SubmitExamRequest
+                {
+                    Answers = new List<AnswerItem>
+                    {
+                        new() { QuestionId = firstQId, SelectedOption = "A" }
+                    }
+                }));
+            var exit1Json = ToJson(exit1Res.Value);
+            Assert.False(exit1Json.GetProperty("forcedSubmit").GetBoolean());
+            Assert.Equal(1, exit1Json.GetProperty("exitCount").GetInt32());
+
+            // Kiểm tra active-session trả về đang làm dở với exitCount = 1
+            var activeRes = Assert.IsType<OkObjectResult>(await resultsCtrl.GetActiveSession());
+            var activeJson = ToJson(activeRes.Value);
+            Assert.True(activeJson.GetProperty("hasActiveSession").GetBoolean());
+            Assert.Equal(resultId, activeJson.GetProperty("resultId").GetInt32());
+            Assert.Equal(1, activeJson.GetProperty("exitCount").GetInt32());
+
+            // GetSession trả về exitCount = 1 và đáp án nháp vẫn còn
+            var sessionRes = Assert.IsType<OkObjectResult>(await resultsCtrl.GetExamSession(resultId));
+            var sessionJson = ToJson(sessionRes.Value);
+            Assert.Equal(1, sessionJson.GetProperty("exitCount").GetInt32());
+            Assert.Single(sessionJson.GetProperty("savedAnswers").EnumerateArray());
+
+            // Lần thoát 2: cưỡng chế nộp bài (Status = Submitted)
+            var exit2Res = Assert.IsType<OkObjectResult>(
+                await resultsCtrl.RecordExamExit(resultId, new SubmitExamRequest
+                {
+                    Answers = new List<AnswerItem>
+                    {
+                        new() { QuestionId = firstQId, SelectedOption = "A" },
+                        new() { QuestionId = secondQId, SelectedOption = "A" }
+                    }
+                }));
+            var exit2Json = ToJson(exit2Res.Value);
+            Assert.True(exit2Json.GetProperty("forcedSubmit").GetBoolean());
+            Assert.Equal(2, exit2Json.GetProperty("exitCount").GetInt32());
+            Assert.Equal("Submitted", exit2Json.GetProperty("status").GetString());
+            Assert.Equal(2.0, exit2Json.GetProperty("score").GetDouble());
+
+            var persisted = await db.ExamResults.AsNoTracking().SingleAsync(r => r.ResultId == resultId);
+            Assert.Equal("Submitted", persisted.Status);
+            Assert.Equal(2, persisted.ExitCount);
+
+            // Không còn active session sau khi cưỡng chế nộp
+            var afterActiveRes = Assert.IsType<OkObjectResult>(await resultsCtrl.GetActiveSession());
+            Assert.False(ToJson(afterActiveRes.Value).GetProperty("hasActiveSession").GetBoolean());
         }
     }
 }

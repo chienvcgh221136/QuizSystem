@@ -21,20 +21,33 @@ namespace QuizApi.Controllers
             _context = context;
         }
 
+        private int? GetCurrentUserId()
+        {
+            var userIdStr = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            return int.TryParse(userIdStr, out int parsedId) ? parsedId : null;
+        }
+
+        private IQueryable<Notification> VisibleNotificationsQuery(int? userId)
+        {
+            return _context.Notifications.Where(n =>
+                (n.UserId == null || n.UserId == userId)
+                && (n.Type.ToLower() != "exam"
+                    || (n.TargetId != null
+                        && _context.Exams.Any(e =>
+                            e.ExamId == n.TargetId.Value
+                            && e.Status == "Published"
+                            && e.ApprovedAt != null))));
+        }
+
         [HttpGet]
         public async Task<IActionResult> GetNotifications()
         {
             try
             {
-                var userIdStr = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-                int? userId = null;
-                if (int.TryParse(userIdStr, out int parsedId))
-                {
-                    userId = parsedId;
-                }
+                var userId = GetCurrentUserId();
 
-                var notifications = await _context.Notifications
-                    .Where(n => n.UserId == null || n.UserId == userId)
+                var notifications = await VisibleNotificationsQuery(userId)
+                    .AsNoTracking()
                     .OrderByDescending(n => n.CreatedAt)
                     .ToListAsync();
 
@@ -51,15 +64,10 @@ namespace QuizApi.Controllers
         {
             try
             {
-                var userIdStr = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-                int? userId = null;
-                if (int.TryParse(userIdStr, out int parsedId))
-                {
-                    userId = parsedId;
-                }
+                var userId = GetCurrentUserId();
 
-                var unreadNotifications = await _context.Notifications
-                    .Where(n => (n.UserId == null || n.UserId == userId) && !n.IsRead)
+                var unreadNotifications = await VisibleNotificationsQuery(userId)
+                    .Where(n => !n.IsRead)
                     .ToListAsync();
 
                 if (unreadNotifications.Any())
