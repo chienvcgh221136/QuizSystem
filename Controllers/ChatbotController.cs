@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Globalization;
+using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
@@ -584,7 +585,7 @@ namespace QuizApi.Controllers
             // 1. Các câu đã xuất hiện trong lịch sử AI Draft gần đây của chính Admin này (nút Làm mới sẽ xóa danh sách này)
             var draftQuery = _context.ChatMessages
                 .AsNoTracking()
-                .Where(m => !string.IsNullOrEmpty(m.Metadata));
+                .Where(m => !string.IsNullOrEmpty(m.Metadata) && !m.Metadata.StartsWith(TutorChatMetadata));
             if (!string.IsNullOrWhiteSpace(username))
             {
                 draftQuery = draftQuery.Where(m => m.Username == username);
@@ -2265,6 +2266,23 @@ namespace QuizApi.Controllers
             return (parsedUserId, null);
         }
 
+        private string ResolveTutorSessionMetadata()
+        {
+            var jti = User?.FindFirst(JwtRegisteredClaimNames.Jti)?.Value;
+            if (!string.IsNullOrWhiteSpace(jti))
+            {
+                return $"{TutorChatMetadata}:{jti.Trim()}";
+            }
+
+            var iat = User?.FindFirst(JwtRegisteredClaimNames.Iat)?.Value;
+            if (!string.IsNullOrWhiteSpace(iat))
+            {
+                return $"{TutorChatMetadata}:iat_{iat.Trim()}";
+            }
+
+            return TutorChatMetadata;
+        }
+
         private static string SanitizeCardField(string? value, string fallback)
         {
             if (string.IsNullOrWhiteSpace(value)) return fallback;
@@ -2411,10 +2429,11 @@ namespace QuizApi.Controllers
                 return (null, Unauthorized(new { message = "Thông tin xác thực không hợp lệ." }));
             }
 
-            // 1. Chỉ lấy lịch sử thuộc luồng Gia sư AI (tách biệt với luồng Admin tạo đề)
+            // 1. Chỉ lấy lịch sử thuộc phiên đăng nhập hiện tại của luồng Gia sư AI (tách biệt với luồng Admin tạo đề)
+            var sessionMetadata = ResolveTutorSessionMetadata();
             var history = await _context.ChatMessages
                 .AsNoTracking()
-                .Where(m => m.Username == currentUsername && m.Metadata == TutorChatMetadata)
+                .Where(m => m.Username == currentUsername && m.Metadata == sessionMetadata)
                 .OrderByDescending(m => m.SentAt)
                 .ThenByDescending(m => m.MessageId)
                 .Take(10)
@@ -2962,9 +2981,10 @@ namespace QuizApi.Controllers
                 return Unauthorized(new { message = "Thông tin xác thực không hợp lệ." });
             }
 
+            var sessionMetadata = ResolveTutorSessionMetadata();
             var rows = await _context.ChatMessages
                 .AsNoTracking()
-                .Where(m => m.Username == currentUsername && m.Metadata == TutorChatMetadata)
+                .Where(m => m.Username == currentUsername && m.Metadata == sessionMetadata)
                 .OrderByDescending(m => m.SentAt)
                 .ThenByDescending(m => m.MessageId)
                 .Take(10)
@@ -3035,7 +3055,7 @@ namespace QuizApi.Controllers
                     UserMessage = prepared.UserMessage,
                     AiResponse = aiRawResponse,
                     SentAt = DateTime.UtcNow,
-                    Metadata = TutorChatMetadata
+                    Metadata = ResolveTutorSessionMetadata()
                 };
                 _context.ChatMessages.Add(chatMsg);
                 await _context.SaveChangesAsync(cancellationToken);
@@ -3147,7 +3167,7 @@ namespace QuizApi.Controllers
                         UserMessage = prepared.UserMessage,
                         AiResponse = finalText,
                         SentAt = DateTime.UtcNow,
-                        Metadata = TutorChatMetadata
+                        Metadata = ResolveTutorSessionMetadata()
                     });
                     await _context.SaveChangesAsync(cancellationToken);
                 }
@@ -3212,7 +3232,7 @@ namespace QuizApi.Controllers
 
             string currentUsername = User?.Identity?.Name ?? "Admin";
             var history = await _context.ChatMessages
-                .Where(m => m.Username == currentUsername && (m.Metadata == null || m.Metadata != TutorChatMetadata))
+                .Where(m => m.Username == currentUsername && (m.Metadata == null || !m.Metadata.StartsWith(TutorChatMetadata)))
                 .OrderByDescending(m => m.SentAt)
                 .ThenByDescending(m => m.MessageId)
                 .Take(10)
@@ -4555,11 +4575,12 @@ JSON OUTPUT FORMAT:
 
                 if (string.Equals(scope, "tutor", StringComparison.OrdinalIgnoreCase))
                 {
-                    query = query.Where(m => m.Metadata == TutorChatMetadata);
+                    var sessionMetadata = ResolveTutorSessionMetadata();
+                    query = query.Where(m => m.Metadata == sessionMetadata);
                 }
                 else if (string.Equals(scope, "admin", StringComparison.OrdinalIgnoreCase))
                 {
-                    query = query.Where(m => m.Metadata == null || m.Metadata != TutorChatMetadata);
+                    query = query.Where(m => m.Metadata == null || !m.Metadata.StartsWith(TutorChatMetadata));
                 }
 
                 var history = await query.ToListAsync();

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IdentityModel.Tokens.Jwt;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -134,7 +135,8 @@ namespace QuizApi.Tests
                     TotalQuestions INTEGER NULL,
                     CorrectAnswers INTEGER NULL,
                     Percentage TEXT NULL,
-                    TimeLimitMinutes INTEGER NULL
+                    TimeLimitMinutes INTEGER NULL,
+                    ExitCount INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE ExamSnapshotQuestions (
@@ -207,7 +209,8 @@ namespace QuizApi.Tests
             string role = "User",
             IGroqTutorClient? tutorClient = null,
             IWebHostEnvironment? webHostEnv = null,
-            Stream? responseBody = null)
+            Stream? responseBody = null,
+            string? jti = null)
         {
             var controller = new ChatbotController(
                 groqClient,
@@ -224,6 +227,10 @@ namespace QuizApi.Tests
             if (!string.IsNullOrWhiteSpace(username))
             {
                 claims.Add(new Claim(ClaimTypes.Name, username));
+            }
+            if (!string.IsNullOrWhiteSpace(jti))
+            {
+                claims.Add(new Claim(JwtRegisteredClaimNames.Jti, jti));
             }
             claims.Add(new Claim(ClaimTypes.Role, role));
 
@@ -1037,6 +1044,59 @@ namespace QuizApi.Tests
             var remaining = await db.ChatMessages.ToListAsync();
             Assert.Single(remaining);
             Assert.Equal("Tạo đề SQL", remaining[0].UserMessage);
+        }
+
+        [Fact]
+        public async Task TutorSession_IsolatedPerLoginJti_StartsFreshOnNewLogin()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "student_relogin",
+                PasswordHash = "hash",
+                FullName = "Student Relogin",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+            await db.SaveChangesAsync();
+
+            // Login session 1: user chats with tutor
+            var groq1 = new FakeGroqChatClient { ResponseToReturn = "Trả lời phiên 1" };
+            var ctrlSession1 = CreateController(db, groq1, student.UserId, student.Username, jti: "login-jti-1");
+            Assert.IsType<OkObjectResult>(await ctrlSession1.Tutor(new ChatRequest { Message = "Câu hỏi phiên 1" }));
+
+            var hist1Res = Assert.IsType<OkObjectResult>(await ctrlSession1.GetTutorHistory());
+            using (var doc1 = JsonDocument.Parse(JsonSerializer.Serialize(hist1Res.Value)))
+            {
+                Assert.Equal(2, doc1.RootElement.GetProperty("messages").GetArrayLength());
+            }
+
+            // Login session 2 (same user logs in again with new jti): history is empty & AI gets no prior session messages
+            var groq2 = new FakeGroqChatClient { ResponseToReturn = "Trả lời phiên 2" };
+            var ctrlSession2 = CreateController(db, groq2, student.UserId, student.Username, jti: "login-jti-2");
+
+            var hist2BeforeRes = Assert.IsType<OkObjectResult>(await ctrlSession2.GetTutorHistory());
+            using (var doc2Before = JsonDocument.Parse(JsonSerializer.Serialize(hist2BeforeRes.Value)))
+            {
+                Assert.Equal(0, doc2Before.RootElement.GetProperty("messages").GetArrayLength());
+            }
+
+            Assert.IsType<OkObjectResult>(await ctrlSession2.Tutor(new ChatRequest { Message = "Câu hỏi phiên 2" }));
+            Assert.Empty(groq2.CapturedCalls.Single().History);
+
+            // Clearing session 2 does not delete session 1's stored record, and session 2 becomes empty
+            Assert.IsType<OkObjectResult>(await ctrlSession2.ClearHistory("tutor"));
+            var hist2AfterClearRes = Assert.IsType<OkObjectResult>(await ctrlSession2.GetTutorHistory());
+            using (var doc2After = JsonDocument.Parse(JsonSerializer.Serialize(hist2AfterClearRes.Value)))
+            {
+                Assert.Equal(0, doc2After.RootElement.GetProperty("messages").GetArrayLength());
+            }
+            var remaining = await db.ChatMessages.SingleAsync();
+            Assert.Equal("Câu hỏi phiên 1", remaining.UserMessage);
         }
     }
 }

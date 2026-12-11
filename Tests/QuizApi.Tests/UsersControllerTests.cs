@@ -79,6 +79,7 @@ namespace QuizApi.Tests
                     CorrectAnswers INTEGER NULL,
                     Percentage TEXT NULL,
                     TimeLimitMinutes INTEGER NULL,
+                    ExitCount INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY (ExamId) REFERENCES Exams(ExamId) ON DELETE NO ACTION,
                     FOREIGN KEY (UserId) REFERENCES Users(UserId) ON DELETE NO ACTION
                 );

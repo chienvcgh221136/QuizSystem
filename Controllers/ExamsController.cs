@@ -190,6 +190,17 @@ namespace QuizApi.Controllers
             return null;
         }
 
+        private async Task RemoveExamNotificationsAsync(int examId)
+        {
+            var examNotifications = await _context.Notifications
+                .Where(n => n.Type.ToLower() == "exam" && n.TargetId == examId)
+                .ToListAsync();
+            if (examNotifications.Any())
+            {
+                _context.Notifications.RemoveRange(examNotifications);
+            }
+        }
+
         private static bool IsValidQuestionForExam(QuestionBank q)
         {
             if (!q.IsActive) return false;
@@ -794,6 +805,8 @@ namespace QuizApi.Controllers
 
                 _context.Exams.Update(existingExam);
 
+                await RemoveExamNotificationsAsync(existingExam.ExamId);
+
                 var notification = new Notification
                 {
                     Title = "Đề thi mới xuất bản",
@@ -1078,11 +1091,12 @@ namespace QuizApi.Controllers
                 existingExam.TimeLimit = updatedExam.TimeLimit.Value;
                 existingExam.TotalScore = FixedExamTotalScore; // Tổng điểm luôn luôn là 10
 
-                // Nếu hạ đề Đã đăng về Bản nháp, reset thông tin duyệt để lần đăng lại phải duyệt lại
+                // Nếu hạ đề Đã đăng về Bản nháp, reset thông tin duyệt để lần đăng lại phải duyệt lại và gỡ thông báo cũ
                 if (existingExam.Status == "Published" && targetStatus == "Draft")
                 {
                     existingExam.ApprovedBy = null;
                     existingExam.ApprovedAt = null;
+                    await RemoveExamNotificationsAsync(existingExam.ExamId);
                 }
 
                 existingExam.Status = targetStatus;
@@ -1114,6 +1128,7 @@ namespace QuizApi.Controllers
 
                 exam.Status = "Archived";
                 _context.Exams.Update(exam);
+                await RemoveExamNotificationsAsync(exam.ExamId);
                 await _context.SaveChangesAsync();
 
                 return Ok(new { message = "Đã chuyển đề thi vào Kho lưu trữ.", data = exam });
@@ -1192,11 +1207,7 @@ namespace QuizApi.Controllers
                 if (examQuestions.Any())
                     _context.ExamQuestions.RemoveRange(examQuestions);
 
-                var notifications = await _context.Notifications
-                    .Where(n => n.Type == "Exam" && n.TargetId == id)
-                    .ToListAsync();
-                if (notifications.Any())
-                    _context.Notifications.RemoveRange(notifications);
+                await RemoveExamNotificationsAsync(id);
 
                 _context.Exams.Remove(exam);
 

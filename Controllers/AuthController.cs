@@ -8,11 +8,13 @@ using Microsoft.IdentityModel.Tokens;
 using System;
 using System.Data.Common;
 using System.IdentityModel.Tokens.Jwt;
+using System.Linq;
 using System.Security.Claims;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using QuizApi.Models;
+using QuizApi.Services;
 
 namespace QuizApi.Controllers
 {
@@ -23,15 +25,18 @@ namespace QuizApi.Controllers
         private readonly QuizDbContext _context;
         private readonly IConfiguration _configuration;
         private readonly ILogger<AuthController> _logger;
+        private readonly ITokenRevocationService _tokenRevocationService;
 
         public AuthController(
             QuizDbContext context,
             IConfiguration configuration,
-            ILogger<AuthController> logger)
+            ILogger<AuthController> logger,
+            ITokenRevocationService? tokenRevocationService = null)
         {
             _context = context;
             _configuration = configuration;
             _logger = logger;
+            _tokenRevocationService = tokenRevocationService ?? new TokenRevocationService(context);
         }
 
         [AllowAnonymous]
@@ -88,7 +93,8 @@ namespace QuizApi.Controllers
                     {
                         new Claim(ClaimTypes.NameIdentifier, user.UserId.ToString()),
                         new Claim(ClaimTypes.Name, user.Username!),
-                        new Claim(ClaimTypes.Role, user.Role ?? "User") // Cấp role từ Database
+                        new Claim(ClaimTypes.Role, user.Role ?? "User"), // Cấp role từ Database
+                        new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N"))
                     }),
                     Expires = DateTime.UtcNow.AddMinutes(expirationMinutes),
                     Issuer = Environment.GetEnvironmentVariable("JWT_ISSUER") ?? _configuration["JwtSettings:Issuer"],
@@ -99,11 +105,14 @@ namespace QuizApi.Controllers
                 var token = tokenHandler.CreateToken(tokenDescriptor);
                 var tokenString = tokenHandler.WriteToken(token);
 
+                var activeExamSession = await FindActiveExamSessionSafelyAsync(user.UserId);
+
                 return Ok(new
                 {
                     message = "Đăng nhập thành công!",
                     token = tokenString,
-                    user = new { user.UserId, user.Username, user.FullName, user.Email, user.Role }
+                    user = new { user.UserId, user.Username, user.FullName, user.Email, user.Role },
+                    activeExamSession
                 });
             }
             catch (Exception ex)
@@ -190,6 +199,49 @@ namespace QuizApi.Controllers
             return Ok(new { message = "Đổi mật khẩu thành công!" });
         }
 
+        [Authorize]
+        [HttpPost("logout")]
+        public async Task<IActionResult> Logout(CancellationToken cancellationToken = default)
+        {
+            var authorizationHeader = Request?.Headers.Authorization.ToString();
+            var tokenId = TokenIdentifierHelper.ExtractTokenId(User, authorizationHeader);
+            if (string.IsNullOrWhiteSpace(tokenId))
+            {
+                return Unauthorized(new { message = "Phiên đăng nhập không hợp lệ." });
+            }
+
+            var userIdClaim = User?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            int? userId = int.TryParse(userIdClaim, out var parsedUserId) && parsedUserId > 0
+                ? parsedUserId
+                : null;
+
+            var expiresAtUtc = TokenIdentifierHelper.ExtractExpiresAtUtc(User, authorizationHeader)
+                ?? DateTime.UtcNow.AddMinutes(GetConfiguredJwtExpirationMinutes());
+
+            try
+            {
+                await _tokenRevocationService.RevokeTokenAsync(tokenId, userId, expiresAtUtc, cancellationToken);
+            }
+            catch (Exception ex) when (ex is DbUpdateException || ex is DbException)
+            {
+                _logger.LogError(ex, "Lỗi cơ sở dữ liệu khi thu hồi token đăng xuất cho User {UserId}.", userId);
+                return StatusCode(500, new { message = "Lỗi hệ thống khi đăng xuất." });
+            }
+
+            _logger.LogInformation("User {UserId} logged out and revoked JWT token.", userId);
+
+            return Ok(new { message = "Đăng xuất thành công!" });
+        }
+
+        private double GetConfiguredJwtExpirationMinutes()
+        {
+            var expirationRaw = Environment.GetEnvironmentVariable("JWT_EXPIRATION")
+                ?? _configuration["JwtSettings:ExpirationInMinutes"];
+            return double.TryParse(expirationRaw, out var parsedMinutes) && parsedMinutes > 0
+                ? parsedMinutes
+                : 60d;
+        }
+
         private bool VerifyPasswordSafely(string password, string? passwordHash, int userId)
         {
             if (string.IsNullOrWhiteSpace(passwordHash))
@@ -206,6 +258,55 @@ namespace QuizApi.Controllers
             {
                 _logger.LogWarning(ex, "Định dạng PasswordHash của UserId {UserId} không hợp lệ.", userId);
                 return false;
+            }
+        }
+
+        private async Task<object?> FindActiveExamSessionSafelyAsync(int userId)
+        {
+            try
+            {
+                var active = await _context.ExamResults
+                    .AsNoTracking()
+                    .Where(r => r.UserId == userId && r.Status == "In_Progress")
+                    .OrderByDescending(r => r.StartTime)
+                    .ThenByDescending(r => r.ResultId)
+                    .FirstOrDefaultAsync();
+
+                if (active == null)
+                {
+                    return null;
+                }
+
+                var exam = await _context.Exams
+                    .AsNoTracking()
+                    .Where(e => e.ExamId == active.ExamId)
+                    .Select(e => new { e.Title, e.TimeLimit })
+                    .FirstOrDefaultAsync();
+
+                var serverNow = DateTime.Now;
+                var startTime = active.StartTime ?? serverNow;
+                var timeLimitMinutes = active.TimeLimitMinutes ?? exam?.TimeLimit ?? 0;
+                var remainingSeconds = timeLimitMinutes > 0
+                    ? (int)Math.Max(0, Math.Floor((startTime.AddMinutes(timeLimitMinutes) - serverNow).TotalSeconds))
+                    : 0;
+
+                if (remainingSeconds <= 0)
+                {
+                    return null;
+                }
+
+                return new
+                {
+                    resultId = active.ResultId,
+                    examId = active.ExamId,
+                    examTitle = exam?.Title,
+                    exitCount = active.ExitCount,
+                    remainingSeconds
+                };
+            }
+            catch (DbException)
+            {
+                return null;
             }
         }
     }
