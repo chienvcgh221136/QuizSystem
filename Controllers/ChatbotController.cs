@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using QuizApi.Models;
 using QuizApi.Services;
+using QuizApi.Services.ExamAssistant;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -31,6 +32,10 @@ namespace QuizApi.Controllers
         private readonly FileParserService _fileParserService;
         private readonly IGroqTutorClient? _tutorClient;
         private readonly IWebHostEnvironment? _webHostEnvironment;
+        private readonly BankInventoryService _inventoryService;
+        private readonly BankQuestionSelector _questionSelector;
+        private readonly ExamIntentRouter _intentRouter;
+        private readonly ExamDraftModifier _draftModifier;
         private const double FixedExamTotalScore = 10.0;
         private const int MinExamTimeLimitMinutes = 15;
         private const int MaxExamTimeLimitMinutes = 120;
@@ -327,18 +332,7 @@ namespace QuizApi.Controllers
         }
 
         private static bool IsValidQuestionForExam(QuestionBank q)
-        {
-            if (!q.IsActive) return false;
-            if (string.IsNullOrWhiteSpace(q.Content)) return false;
-            if (string.IsNullOrWhiteSpace(q.OptionA) || q.OptionA.Length > 500) return false;
-            if (string.IsNullOrWhiteSpace(q.OptionB) || q.OptionB.Length > 500) return false;
-            if (q.OptionC != null && q.OptionC.Length > 500) return false;
-            if (q.OptionD != null && q.OptionD.Length > 500) return false;
-            if (q.ImageUrl != null && q.ImageUrl.Length > 500) return false;
-
-            var correct = (q.CorrectOption ?? string.Empty).Trim().ToUpperInvariant();
-            return correct is "A" or "B" or "C" or "D";
-        }
+            => QuestionBankCandidateLoader.IsValidQuestionForExam(q);
 
         private const int MaxAvoidPromptItems = 40;
         private const int MaxExternalSignaturePool = 250;
@@ -1438,13 +1432,21 @@ namespace QuizApi.Controllers
             QuizDbContext context,
             FileParserService fileParserService,
             IGroqTutorClient? tutorClient = null,
-            IWebHostEnvironment? webHostEnvironment = null)
+            IWebHostEnvironment? webHostEnvironment = null,
+            BankInventoryService? inventoryService = null,
+            BankQuestionSelector? questionSelector = null,
+            ExamIntentRouter? intentRouter = null,
+            ExamDraftModifier? draftModifier = null)
         {
             _groqService = groqService;
             _context = context;
             _fileParserService = fileParserService;
             _tutorClient = tutorClient;
             _webHostEnvironment = webHostEnvironment;
+            _inventoryService = inventoryService ?? new BankInventoryService(context);
+            _questionSelector = questionSelector ?? new BankQuestionSelector(context);
+            _intentRouter = intentRouter ?? new ExamIntentRouter(groqService);
+            _draftModifier = draftModifier ?? new ExamDraftModifier(context, _questionSelector);
         }
 
         private static string RepairTruncatedJson(string json)
@@ -3198,9 +3200,90 @@ namespace QuizApi.Controllers
             }
         }
 
+        [HttpGet("inventory")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> GetInventory([FromQuery] string? category = null, CancellationToken cancellationToken = default)
+        {
+            var inventory = await _inventoryService.GetInventoryAsync(category, cancellationToken);
+            return Ok(inventory);
+        }
+
+        [HttpGet("draft/latest")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> GetLatestEditableDraft(CancellationToken cancellationToken = default)
+        {
+            string currentUsername = User?.Identity?.Name ?? "Admin";
+            var snapshot = await DraftLockAndLinkService.GetLatestEditableDraftAsync(_context, currentUsername, cancellationToken);
+            if (snapshot == null)
+            {
+                return Ok(new
+                {
+                    hasDraft = false,
+                    operationSucceeded = true,
+                    draftUnchanged = true,
+                    message = "Hiện không có bản thảo đề thi nào đang mở để khôi phục."
+                });
+            }
+
+            return Ok(BuildDraftResponsePayload(
+                snapshot.Metadata,
+                isModification: false,
+                message: $"Đã khôi phục bản thảo \"{snapshot.Metadata.Title}\" (phiên bản {snapshot.Metadata.Revision}, {snapshot.Metadata.Questions.Count} câu).",
+                warning: null,
+                fillSummary: null,
+                suggestedActions: null));
+        }
+
+        private static object BuildDraftResponsePayload(
+            DraftMetadataV2 draft,
+            bool isModification,
+            string message,
+            string? warning,
+            FillSummaryDto? fillSummary,
+            List<SuggestedActionDto>? suggestedActions,
+            int? requestedCount = null)
+        {
+            int actualCount = draft.Questions.Count;
+            int reqCount = requestedCount ?? actualCount;
+            return new
+            {
+                intent = "create_exam",
+                hasDraft = true,
+                operationSucceeded = true,
+                draftUnchanged = false,
+                isModification,
+                createdByAI = draft.CreatedByAI,
+                fromFileImport = draft.FromFileImport,
+                status = "Draft",
+                schemaVersion = draft.SchemaVersion,
+                draftId = draft.DraftId,
+                revision = draft.Revision,
+                linkedExamId = draft.LinkedExamId,
+                examId = draft.LinkedExamId,
+                title = draft.Title,
+                description = draft.Description,
+                category = draft.Category,
+                categories = draft.Categories,
+                level = draft.Level,
+                levelDistribution = draft.LevelDistribution,
+                imageQuestionCount = draft.ImageQuestionCount,
+                timeLimit = draft.TimeLimit,
+                totalScore = draft.TotalScore,
+                questionCountRequested = reqCount,
+                questionCountActual = actualCount,
+                questionCountAdjusted = actualCount != reqCount,
+                questions = draft.Questions,
+                message,
+                warning,
+                fillSummary,
+                inventory = (BankInventoryDto?)null,
+                suggestedActions = suggestedActions ?? new List<SuggestedActionDto>()
+            };
+        }
+
         [HttpPost("ask")]
         [Authorize(Roles = "Admin")] // Chỉ Admin mới được tạo đề
-        public async Task<IActionResult> Ask([FromBody] ChatRequest request)
+        public async Task<IActionResult> Ask([FromBody] ChatRequest request, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrEmpty(request.Message) && string.IsNullOrEmpty(request.FileContent))
                 return BadRequest("Tin nhắn không được để trống.");
@@ -3208,29 +3291,8 @@ namespace QuizApi.Controllers
             string rawUserMsg = string.IsNullOrWhiteSpace(request.Message)
                 ? "Tạo đề thi từ tài liệu đính kèm."
                 : request.Message;
-            string userMsg = rawUserMsg.Trim().Normalize(NormalizationForm.FormC).ToLower();
-            bool isExplicitCreateNewExam =
-                userMsg.Contains("tạo đề") ||
-                userMsg.Contains("soạn đề") ||
-                userMsg.Contains("generate exam") ||
-                userMsg.Contains("create exam");
-            bool isExamRequest = isExplicitCreateNewExam || userMsg.Contains("đề thi") || userMsg.Contains("quiz");
-            var requestedQuestionIndexes = ParseRequestedQuestionIndexes(rawUserMsg);
-            var (requestedLevelDistribution, explicitTotalCount) = ParseLevelDistribution(rawUserMsg);
-            var deleteQuestionRequest = ParseQuestionDeleteRequest(rawUserMsg);
-            var timeLimitRequest = ParseTimeLimitRequest(rawUserMsg);
-            int distributionSum = requestedLevelDistribution.Values.Sum();
-            int? requestedQuestionCount = distributionSum > 0 ? distributionSum : explicitTotalCount;
-
-            var stats = await _context.QuestionBank
-                .AsNoTracking()
-                .Where(q => q.IsActive)
-                .GroupBy(q => q.Category)
-                .Select(g => new { Category = g.Key, Count = g.Count() })
-                .ToListAsync();
-            string dbStats = string.Join(", ", stats.Select(s => $"{s.Category}: {s.Count} câu"));
-
             string currentUsername = User?.Identity?.Name ?? "Admin";
+
             var history = await _context.ChatMessages
                 .Where(m => m.Username == currentUsername && (m.Metadata == null || !m.Metadata.StartsWith(TutorChatMetadata)))
                 .OrderByDescending(m => m.SentAt)
@@ -3238,365 +3300,394 @@ namespace QuizApi.Controllers
                 .Take(10)
                 .OrderBy(m => m.SentAt)
                 .ThenBy(m => m.MessageId)
-                .ToListAsync();
+                .ToListAsync(cancellationToken);
             var compactHistory = BuildCompactHistory(history, 3);
 
-            var allowedCategories = await _context.QuestionBank
-                .AsNoTracking()
-                .Where(q => q.IsActive && !string.IsNullOrEmpty(q.Category))
-                .Select(q => q.Category)
-                .Distinct()
-                .ToListAsync();
-
+            // Luồng nhập đề từ tệp PDF/DOCX giữ nguyên cơ chế hiện hành (Non-goal)
             if (!string.IsNullOrWhiteSpace(request.FileContent))
             {
+                var allowedCategoriesForFile = await _context.QuestionBank
+                    .AsNoTracking()
+                    .Where(q => q.IsActive && !string.IsNullOrEmpty(q.Category))
+                    .Select(q => q.Category)
+                    .Distinct()
+                    .ToListAsync(cancellationToken);
+                var (fileDist, fileExplicitTotal) = ParseLevelDistribution(rawUserMsg);
+                int fileDistSum = fileDist.Values.Sum();
+                int? fileReqCount = fileDistSum > 0 ? fileDistSum : fileExplicitTotal;
+                var fileTimeReq = ParseTimeLimitRequest(rawUserMsg);
+
                 return await HandleFileExamRequestAsync(
                     request,
                     rawUserMsg,
-                    requestedQuestionCount,
-                    requestedLevelDistribution,
-                    explicitTotalCount,
-                    timeLimitRequest,
+                    fileReqCount,
+                    fileDist,
+                    fileExplicitTotal,
+                    fileTimeReq,
                     compactHistory,
-                    allowedCategories);
-            }
-            bool isExamModificationRequest =
-                deleteQuestionRequest.IsDeleteRequest ||
-                (!isExplicitCreateNewExam && timeLimitRequest.HasTimeRequest) ||
-                userMsg.Contains("thay đổi câu") ||
-                userMsg.Contains("đổi câu") ||
-                userMsg.Contains("sửa câu") ||
-                userMsg.Contains("chỉnh sửa câu") ||
-                userMsg.Contains("thay câu") ||
-                userMsg.Contains("đổi đề") ||
-                userMsg.Contains("thay đổi đề") ||
-                userMsg.Contains("sửa đề") ||
-                userMsg.Contains("chỉnh sửa đề") ||
-                userMsg.Contains("thay đổi độ khó") ||
-                userMsg.Contains("giảm độ khó") ||
-                userMsg.Contains("tăng độ khó") ||
-                userMsg.Contains("thêm câu") ||
-                userMsg.Contains("bổ sung câu") ||
-                userMsg.Contains("cộng thêm câu") ||
-                ((userMsg.Contains("thêm") || userMsg.Contains("bổ sung") || userMsg.Contains("cộng thêm")) &&
-                 (userMsg.Contains("câu") || userMsg.Contains("question") || userMsg.Contains("vào đề"))) ||
-                userMsg.Contains("tạo thêm") ||
-                userMsg.Contains("mở rộng đề") ||
-                userMsg.Contains("nâng lên") ||
-                userMsg.Contains("tăng lên") ||
-                (requestedQuestionIndexes.Count > 0 && (userMsg.Contains("sửa") || userMsg.Contains("đổi") || userMsg.Contains("thay")));
-
-            string? previousExamMetadata = null;
-            if (isExamModificationRequest)
-            {
-                previousExamMetadata = history
-                    .Where(m => !string.IsNullOrEmpty(m.Metadata))
-                    .OrderByDescending(m => m.SentAt)
-                    .ThenByDescending(m => m.MessageId)
-                    .Select(m => m.Metadata)
-                    .FirstOrDefault();
-                if (!string.IsNullOrEmpty(previousExamMetadata))
-                {
-                    try
-                    {
-                        var prevDoc = JsonDocument.Parse(previousExamMetadata);
-                        if (!prevDoc.RootElement.TryGetProperty("intent", out var prevIntent) || prevIntent.GetString() != "create_exam")
-                        {
-                            previousExamMetadata = null;
-                        }
-                    }
-                    catch
-                    {
-                        previousExamMetadata = null;
-                    }
-                }
+                    allowedCategoriesForFile);
             }
 
-            bool isModificationActive = isExamModificationRequest && !string.IsNullOrEmpty(previousExamMetadata);
+            // Nạp tập ứng viên hợp lệ MỘT LẦN DUY NHẤT qua QuestionBankCandidateLoader
+            var allValidCandidates = await QuestionBankCandidateLoader.LoadValidCandidatesAsync(_context, cancellationToken: cancellationToken);
+            var fullInventory = BankInventoryService.BuildInventoryFromCandidates(allValidCandidates);
+            var allowedCategories = fullInventory.Categories.Select(c => c.Category).ToList();
 
-            // Sửa / thêm / xóa câu hoặc chỉnh thời gian trong bản thảo cũng phải lấy 100% từ Ngân hàng câu hỏi (tuyệt đối không để AI tự nghĩ câu)
-            if (isModificationActive && !string.IsNullOrEmpty(previousExamMetadata))
+            // Xác định bản thảo đang mở theo quy tắc thẩm quyền:
+            // HasOpenDraft == false -> KHÔNG âm thầm hồi sinh bản thảo ẩn trong DB
+            DraftSnapshot? openDraftSnapshot = null;
+            if (request.HasOpenDraft != false)
             {
-                return await HandleStrictBankModificationAsync(
-                    request,
-                    previousExamMetadata,
-                    requestedQuestionIndexes,
-                    requestedLevelDistribution,
-                    allowedCategories,
-                    timeLimitRequest);
+                openDraftSnapshot = await DraftLockAndLinkService.ResolveTargetDraftAsync(
+                    _context,
+                    currentUsername,
+                    request.ExpectedDraftId,
+                    cancellationToken);
             }
 
-            // Kiểm tra 100% quy tắc tạo đề thủ công khi tạo đề mới (10–100 câu hỏi, thời gian 15–120 phút, tổng phân bổ khớp tổng yêu cầu)
-            int? requestedCreateTimeLimit = null;
-            if (isExamRequest)
+            // Điều phối Hybrid Intent Router (Fast-path vs Groq Structured Planner + Local Fallback an toàn)
+            var routed = await _intentRouter.RouteAsync(
+                rawUserMsg,
+                fullInventory,
+                openDraftSnapshot?.Metadata,
+                hasOpenDraftContext: openDraftSnapshot != null,
+                compactHistory,
+                cancellationToken);
+
+            if (routed.PayloadTooLarge)
             {
-                if (timeLimitRequest.HasTimeRequest && !timeLimitRequest.IsRelative && timeLimitRequest.TargetMinutes.HasValue)
+                return StatusCode(413, new
                 {
-                    int reqTime = timeLimitRequest.TargetMinutes.Value;
-                    if (reqTime < MinExamTimeLimitMinutes || reqTime > MaxExamTimeLimitMinutes)
-                    {
-                        return Ok(new
-                        {
-                            message = $"Theo quy định tạo đề của hệ thống, thời gian làm bài phải từ {MinExamTimeLimitMinutes} đến {MaxExamTimeLimitMinutes} phút (bạn đang yêu cầu {reqTime} phút). Vui lòng điều chỉnh lại trong khoảng {MinExamTimeLimitMinutes}–{MaxExamTimeLimitMinutes} phút.",
-                            hasDraft = false
-                        });
-                    }
-                    requestedCreateTimeLimit = reqTime;
-                }
-                if (explicitTotalCount.HasValue && distributionSum > 0 && explicitTotalCount.Value != distributionSum)
-                {
-                    string distText = BuildDistributionSummary(requestedLevelDistribution);
-                    return Ok(new
-                    {
-                        message = $"Tổng số câu theo từng độ khó ({distText} = {distributionSum} câu) không khớp với tổng {explicitTotalCount.Value} câu bạn đã nhập. Vui lòng kiểm tra lại.",
-                        hasDraft = false
-                    });
-                }
-
-                if (requestedQuestionCount.HasValue &&
-                    (requestedQuestionCount.Value < MinExamQuestionCount || requestedQuestionCount.Value > MaxExamQuestionCount))
-                {
-                    return Ok(new
-                    {
-                        message = $"Theo quy định tạo đề của hệ thống, mỗi đề thi phải có từ {MinExamQuestionCount} đến {MaxExamQuestionCount} câu hỏi (bạn đang yêu cầu {requestedQuestionCount.Value} câu). Vui lòng điều chỉnh lại số lượng trong khoảng {MinExamQuestionCount}–{MaxExamQuestionCount} câu.",
-                        hasDraft = false
-                    });
-                }
-
-                var (categoryLocal, countLocal, levelLocal) = ParseExamIntentLocally(rawUserMsg);
-                int targetTotal = requestedQuestionCount ?? Math.Clamp(countLocal, MinExamQuestionCount, MaxExamQuestionCount);
-
-                // Khớp thêm theo category đang có trong DB (dùng ContainsAlias để tránh 'C#' -> 'c' khớp nhầm 'câu'/'cấp')
-                if (string.IsNullOrEmpty(categoryLocal))
-                {
-                    categoryLocal = allowedCategories.FirstOrDefault(c =>
-                        !string.IsNullOrWhiteSpace(c) &&
-                        ContainsAlias(rawUserMsg, c)) ?? string.Empty;
-                }
-
-                if (!string.IsNullOrEmpty(categoryLocal))
-                {
-                    bool hasExplicitLevel = TryResolveExplicitLevel(rawUserMsg, out var explicitLevel);
-                    var effectiveDistribution = requestedLevelDistribution.Count > 0
-                        ? requestedLevelDistribution
-                        : new Dictionary<string, int>(StringComparer.Ordinal) { [hasExplicitLevel ? explicitLevel : AnyLevelKey] = targetTotal };
-
-                    var topicCtx = await BuildTopicQuestionContextAsync(categoryLocal, currentUsername);
-                    var bankResult = await SelectUnusedUniqueDbQuestionsDetailedAsync(
-                        categoryLocal,
-                        effectiveDistribution,
-                        topicCtx);
-
-                    if (bankResult.Success)
-                    {
-                        return await HandleCreateExamWithDistribution(
-                            categoryLocal,
-                            effectiveDistribution,
-                            targetTotal,
-                            request.Message,
-                            bankResult.Selected,
-                            bankResult.ReusedFromPriorCount,
-                            requestedCreateTimeLimit);
-                    }
-
-                    // Chủ đề đã xác định rõ nhưng kho thiếu câu chưa dùng -> báo lỗi thiếu, tuyệt đối không để AI bịa câu
-                    return Ok(new
-                    {
-                        message = BuildInsufficientBankQuestionsMessage(
-                            categoryLocal,
-                            effectiveDistribution,
-                            bankResult,
-                            allowedCategories),
-                        hasDraft = false
-                    });
-                }
+                    message = routed.RefusalMessage ?? "Tin nhắn hoặc ngữ cảnh trò chuyện quá dài để gửi tới AI. Hãy rút gọn yêu cầu hoặc bắt đầu một cuộc trò chuyện mới.",
+                    hasDraft = false,
+                    operationSucceeded = false,
+                    draftUnchanged = true
+                });
             }
 
-            // Khi không nhận diện được chủ đề cục bộ -> dùng Groq chỉ để phân tích ý định / ánh xạ chủ đề (KHÔNG BAO GIỜ tự nghĩ câu hỏi)
-            string allowedCategoriesStr = allowedCategories.Count > 0
-                ? string.Join(", ", allowedCategories.Select(c => $"\"{c}\""))
-                : "\"Chung\"";
-
-            string systemPrompt = $@"You are the 'QuizChat Local AI Assistant' whose ONLY duty is helping admins create exams from the Question Bank.
-CURRENT DATABASE STATS: {dbStats}
-KNOWN CATEGORIES IN QUESTION BANK: [{allowedCategoriesStr}]
-
-STRICT RULES:
-1. CRITICAL RULE: You MUST NEVER invent, fabricate, or write new exam questions. 100% of exam questions MUST come strictly from the Question Bank in the database.
-2. SOLE PURPOSE: Your ONLY task is creating/editing exams. If the user asks ANYTHING unrelated to creating or modifying an exam (e.g., general chat, greetings, weather, coding questions, explanations, trivia, or off-topic requests), DO NOT answer their question — ALWAYS respond with intent ""chat"".
-3. When the user explicitly wants to create a quiz or exam, ONLY resolve the user's intent, target category (prefer matching an exact name in KNOWN CATEGORIES if applicable, otherwise extract the requested topic name <= 50 chars), difficulty level (""Sơ cấp"", ""Trung cấp"", or ""Cao cấp""), total question count ({MinExamQuestionCount}-{MaxExamQuestionCount}, default {MinExamQuestionCount}), and optional difficulty distribution.
-4. ALWAYS respond with raw valid JSON (NO markdown, NO ```json fence, NO text outside JSON).
-5. Do NOT include any ""questions"" array in your JSON output.
-
-JSON OUTPUT FORMAT:
-If the user wants to create an exam:
-{{
-  ""intent"": ""resolve_exam_request"",
-  ""category"": ""Matched Category Or Topic Name"",
-  ""level"": ""Trung cấp"",
-  ""questionCount"": 10,
-  ""message"": ""Confirmation message.""
-}}
-If the request is NOT related to creating an exam:
-{{
-  ""intent"": ""chat"",
-  ""message"": ""{ExamOnlyAssistantNotice.Replace("\"", "\\\"")}""
-}}";
-
-            try
+            if (routed.ServiceUnavailable)
             {
-                var aiRawResponse = await _groqService.ChatAsync(systemPrompt, compactHistory, rawUserMsg);
-                string aiText = ExamOnlyAssistantNotice;
-
-                try
+                return StatusCode(503, new
                 {
-                    string cleanedResponse = aiRawResponse.Replace("```json", "").Replace("```", "").Trim();
-                    int start = cleanedResponse.IndexOf('{');
-                    if (start != -1)
-                    {
-                        var data = JsonSerializer.Deserialize<JsonElement>(RepairTruncatedJson(cleanedResponse.Substring(start)));
-                        string intent = data.TryGetProperty("intent", out var intentProp)
-                            ? (intentProp.GetString() ?? string.Empty)
-                            : string.Empty;
+                    message = routed.RefusalMessage ?? "Dịch vụ AI đang tạm thời gián đoạn hoặc quá tải. Vui lòng thử lại sau giây lát.",
+                    hasDraft = false,
+                    operationSucceeded = false,
+                    draftUnchanged = true
+                });
+            }
 
-                        if (intent == "resolve_exam_request" || intent == "create_exam")
-                        {
-                            string resolvedCategory = data.TryGetProperty("category", out var catProp)
-                                ? (catProp.GetString() ?? string.Empty)
-                                : string.Empty;
-                            resolvedCategory = ResolveCanonicalCategory(resolvedCategory) ?? resolvedCategory;
+            // 1. HỎI TỒN KHO (CheckInventory)
+            if (routed.Intent == AssistantIntent.CheckInventory)
+            {
+                var invPlan = routed.InventoryPlan ?? new CheckInventoryPlan();
+                var targetInv = !string.IsNullOrWhiteSpace(invPlan.Category)
+                    ? BankInventoryService.BuildInventoryFromCandidates(allValidCandidates, new[] { invPlan.Category })
+                    : fullInventory;
 
-                            if (allowedCategories.Count > 0 && !string.IsNullOrWhiteSpace(resolvedCategory))
-                            {
-                                var exactMatch = allowedCategories.FirstOrDefault(c =>
-                                    string.Equals(c, resolvedCategory, StringComparison.OrdinalIgnoreCase));
-                                if (exactMatch != null)
-                                {
-                                    resolvedCategory = exactMatch;
-                                }
-                                else
-                                {
-                                    var canonicalMatch = allowedCategories.FirstOrDefault(c => IsCategoryMatch(c, resolvedCategory));
-                                    if (canonicalMatch != null)
-                                        resolvedCategory = canonicalMatch;
-                                }
-                            }
+                string invMsg = BankInventoryService.BuildHumanReadableInventoryMessage(targetInv, invPlan.Category);
+                var invActions = SuggestedActionBuilder.BuildForInventoryInquiry(fullInventory, invPlan.Category);
 
-                            if (string.IsNullOrWhiteSpace(resolvedCategory))
-                            {
-                                resolvedCategory = "Chưa xác định";
-                            }
-                            if (resolvedCategory.Length > 50)
-                            {
-                                resolvedCategory = resolvedCategory.Substring(0, 50).Trim();
-                            }
-
-                            string resolvedLevel = data.TryGetProperty("level", out var lvlProp)
-                                ? CanonicalizeLevel(lvlProp.GetString() ?? rawUserMsg)
-                                : CanonicalizeLevel(rawUserMsg);
-
-                            int resolvedTotal = requestedQuestionCount ?? 0;
-                            if (resolvedTotal <= 0 && data.TryGetProperty("questionCount", out var qcProp))
-                            {
-                                if (qcProp.ValueKind == JsonValueKind.Number && qcProp.TryGetInt32(out int qcVal))
-                                    resolvedTotal = qcVal;
-                                else if (qcProp.ValueKind == JsonValueKind.String && int.TryParse(qcProp.GetString(), out int qcStrVal))
-                                    resolvedTotal = qcStrVal;
-                            }
-                            if (resolvedTotal <= 0) resolvedTotal = MinExamQuestionCount;
-
-                            if (resolvedTotal < MinExamQuestionCount || resolvedTotal > MaxExamQuestionCount)
-                            {
-                                return Ok(new
-                                {
-                                    message = $"Theo quy định tạo đề của hệ thống, mỗi đề thi phải có từ {MinExamQuestionCount} đến {MaxExamQuestionCount} câu hỏi (bạn đang yêu cầu {resolvedTotal} câu). Vui lòng điều chỉnh lại số lượng trong khoảng {MinExamQuestionCount}–{MaxExamQuestionCount} câu.",
-                                    hasDraft = false
-                                });
-                            }
-
-                            bool hasExplicitLevel = requestedLevelDistribution.Count > 0 || TryResolveExplicitLevel(rawUserMsg, out _);
-                            var effectiveDist = requestedLevelDistribution.Count > 0
-                                ? new Dictionary<string, int>(requestedLevelDistribution, StringComparer.Ordinal)
-                                : new Dictionary<string, int>(StringComparer.Ordinal) { [hasExplicitLevel ? resolvedLevel : AnyLevelKey] = resolvedTotal };
-
-                            var topicCtx = await BuildTopicQuestionContextAsync(resolvedCategory, currentUsername);
-                            var bankResult = await SelectUnusedUniqueDbQuestionsDetailedAsync(
-                                resolvedCategory,
-                                effectiveDist,
-                                topicCtx);
-
-                            if (bankResult.Success)
-                            {
-                                return await HandleCreateExamWithDistribution(
-                                    resolvedCategory,
-                                    effectiveDist,
-                                    resolvedTotal,
-                                    request.Message,
-                                    bankResult.Selected,
-                                    bankResult.ReusedFromPriorCount,
-                                    requestedCreateTimeLimit);
-                            }
-
-                            return Ok(new
-                            {
-                                message = BuildInsufficientBankQuestionsMessage(
-                                    resolvedCategory,
-                                    effectiveDist,
-                                    bankResult,
-                                    allowedCategories),
-                                hasDraft = false
-                            });
-                        }
-
-                        // Mọi câu hỏi không liên quan đến tạo đề thi đều trả về thông báo nhiệm vụ duy nhất là tạo đề thi
-                        aiText = ExamOnlyAssistantNotice;
-                    }
-                }
-                catch (Exception ex)
+                _context.ChatMessages.Add(new ChatMessage
                 {
-                    Console.WriteLine($"[Chatbot JSON Parse Error] {ex.Message}");
-                }
-
-                var normalMsg = new ChatMessage
-                {
-                    Username = User.Identity?.Name ?? "Admin",
+                    Username = currentUsername,
                     UserMessage = rawUserMsg,
-                    AiResponse = aiText
-                };
-                _context.ChatMessages.Add(normalMsg);
-                await _context.SaveChangesAsync();
+                    AiResponse = invMsg,
+                    SentAt = DateTime.UtcNow
+                });
+                await _context.SaveChangesAsync(cancellationToken);
 
-                return Ok(new { message = aiText, hasDraft = false });
-            }
-            catch (Exception ex)
-            {
-                var errorMessage = ex.Message ?? string.Empty;
-                if (errorMessage.Contains("RequestEntityTooLarge", StringComparison.OrdinalIgnoreCase) ||
-                    errorMessage.Contains("tokens per minute", StringComparison.OrdinalIgnoreCase) ||
-                    errorMessage.Contains("413", StringComparison.OrdinalIgnoreCase))
+                return Ok(new
                 {
-                    return StatusCode(413, new
+                    intent = "check_inventory",
+                    message = invMsg,
+                    hasDraft = false,
+                    operationSucceeded = true,
+                    draftUnchanged = true,
+                    inventory = targetInv,
+                    suggestedActions = invActions
+                });
+            }
+
+            // 2. CHỈNH SỬA BẢN THẢO (ModifyDraft)
+            if (routed.Intent == AssistantIntent.ModifyDraft && routed.ModificationPlan != null)
+            {
+                if (request.HasOpenDraft == false || openDraftSnapshot == null)
+                {
+                    var restorable = await DraftLockAndLinkService.GetLatestEditableDraftAsync(_context, currentUsername, cancellationToken);
+                    var msgNoDraft = restorable != null
+                        ? "Hiện bạn chưa mở bản thảo đề thi nào để chỉnh sửa. Bạn có thể bấm \"Khôi phục bản thảo gần nhất\" hoặc yêu cầu tạo đề thi mới."
+                        : "Hiện chưa có bản thảo đề thi nào đang mở để chỉnh sửa. Hãy yêu cầu tạo đề thi mới (ví dụ: \"Tạo đề C# 20 câu\").";
+                    return Ok(new
                     {
-                        message = "Tin nhắn hoặc ngữ cảnh trò chuyện quá dài để gửi tới AI. Hãy rút gọn yêu cầu hoặc bắt đầu một cuộc trò chuyện mới."
+                        message = msgNoDraft,
+                        hasDraft = false,
+                        operationSucceeded = false,
+                        draftUnchanged = true,
+                        inventory = (BankInventoryDto?)null,
+                        suggestedActions = SuggestedActionBuilder.BuildForNoOpenDraft(restorable != null)
                     });
                 }
 
-                Console.Error.WriteLine($"[Chatbot Error] {ex.GetType().Name}: {ex.Message}");
-                if (isExamRequest)
+                // Giữ nguyên luồng sửa file cũ cho bản thảo nhập từ tệp (fromFileImport == true)
+                if (openDraftSnapshot.Metadata.FromFileImport)
                 {
-                    var (category, count, level) = ParseExamIntentLocally(rawUserMsg);
-                    if (!string.IsNullOrEmpty(category))
+                    var rawLegacyMsg = await _context.ChatMessages
+                        .AsNoTracking()
+                        .FirstOrDefaultAsync(m => m.MessageId == openDraftSnapshot.MessageId, cancellationToken);
+                    if (!string.IsNullOrWhiteSpace(rawLegacyMsg?.Metadata))
                     {
-                        if (requestedLevelDistribution.Count > 0)
-                        {
-                            return await HandleCreateExamWithDistribution(category, requestedLevelDistribution, distributionSum, rawUserMsg, requestedTimeLimit: requestedCreateTimeLimit);
-                        }
-                        int clampedCount = Math.Clamp(requestedQuestionCount ?? count, MinExamQuestionCount, MaxExamQuestionCount);
-                        return await HandleCreateExam(category, level, clampedCount, clampedCount, rawUserMsg, requestedCreateTimeLimit);
+                        var reqIndexes = ParseRequestedQuestionIndexes(rawUserMsg);
+                        var (reqDist, _) = ParseLevelDistribution(rawUserMsg);
+                        var timeReqLegacy = ParseTimeLimitRequest(rawUserMsg);
+                        return await HandleStrictBankModificationAsync(
+                            request,
+                            rawLegacyMsg.Metadata,
+                            reqIndexes,
+                            reqDist,
+                            allowedCategories,
+                            timeReqLegacy);
                     }
                 }
-                return StatusCode(503, new { message = "Dịch vụ AI đang tạm thời gián đoạn hoặc quá tải. Vui lòng thử lại sau giây lát.", hasDraft = false });
+
+                var modResult = await _draftModifier.ModifyAsync(
+                    currentUsername,
+                    rawUserMsg,
+                    routed.ModificationPlan,
+                    openDraftSnapshot.Metadata.DraftId,
+                    request.ExpectedRevision,
+                    request.DbExamId,
+                    request.ClientDraftOverrides,
+                    cancellationToken);
+
+                if (modResult.IsConflict)
+                {
+                    return Conflict(new
+                    {
+                        conflict = true,
+                        hasDraft = false,
+                        operationSucceeded = false,
+                        draftUnchanged = true,
+                        message = modResult.Message,
+                        latestDraft = modResult.LatestDraftOnConflict != null
+                            ? BuildDraftResponsePayload(
+                                modResult.LatestDraftOnConflict,
+                                isModification: false,
+                                message: modResult.LatestDraftOnConflict.Message ?? "Bản thảo mới nhất.",
+                                warning: null,
+                                fillSummary: null,
+                                suggestedActions: null)
+                            : null,
+                        suggestedActions = modResult.SuggestedActions
+                    });
+                }
+
+                if (!modResult.OperationSucceeded || modResult.UpdatedDraft == null)
+                {
+                    return Ok(new
+                    {
+                        message = modResult.Message,
+                        hasDraft = false,
+                        operationSucceeded = false,
+                        draftUnchanged = true,
+                        inventory = modResult.Inventory,
+                        suggestedActions = modResult.SuggestedActions
+                    });
+                }
+
+                return Ok(BuildDraftResponsePayload(
+                    modResult.UpdatedDraft,
+                    isModification: true,
+                    message: modResult.Message,
+                    warning: modResult.Warning,
+                    fillSummary: modResult.FillSummary,
+                    suggestedActions: modResult.SuggestedActions));
             }
+
+            // 3. TẠO ĐỀ MỚI (CreateExam)
+            if (routed.Intent == AssistantIntent.CreateExam && routed.CreationPlan != null)
+            {
+                var plan = routed.CreationPlan;
+
+                // 3a. Không nêu chủ đề và không phải đề tổng hợp
+                if (plan.MissingCategory)
+                {
+                    var actions = SuggestedActionBuilder.BuildForCreationShortfall(plan, new SlotAllocationResult(), fullInventory);
+                    return Ok(new
+                    {
+                        message = "Bạn chưa chỉ định chủ đề cần tạo đề. Vui lòng chọn một hoặc nhiều chủ đề có sẵn trong Ngân hàng câu hỏi bên dưới.",
+                        hasDraft = false,
+                        operationSucceeded = false,
+                        draftUnchanged = true,
+                        inventory = fullInventory,
+                        suggestedActions = actions
+                    });
+                }
+
+                // 3b. Đề tổng hợp nhưng số môn hợp lệ > TotalCount (hoặc kho trống) -> không tự ý cắt bỏ môn
+                if (plan.IsAllCategoriesComposite && plan.CategorySlices.Count == 0)
+                {
+                    var actions = SuggestedActionBuilder.BuildForCreationShortfall(plan, new SlotAllocationResult(), fullInventory);
+                    string compMsg = fullInventory.Categories.Count == 0
+                        ? "Ngân hàng câu hỏi hiện chưa có câu hỏi hợp lệ nào để tạo đề tổng hợp."
+                        : $"Ngân hàng câu hỏi hiện có {fullInventory.Categories.Count} chủ đề hợp lệ nên không thể chia đủ tối thiểu 1 câu/môn cho đề tổng hợp {plan.TotalCount} câu. Vui lòng tăng số câu lên tối thiểu {fullInventory.Categories.Count} câu hoặc chọn nhóm chủ đề cụ thể.";
+                    return Ok(new
+                    {
+                        message = compMsg,
+                        hasDraft = false,
+                        operationSucceeded = false,
+                        draftUnchanged = true,
+                        inventory = fullInventory,
+                        suggestedActions = actions
+                    });
+                }
+
+                // 3c. Tầng 2 — Validate Nghiệp vụ & Tính nhất quán
+                var bizValidation = ExamPlanValidator.ValidateCreationBusinessRules(plan, allowedCategories);
+                if (!bizValidation.IsValid)
+                {
+                    return Ok(new
+                    {
+                        message = bizValidation.ErrorMessage ?? "Yêu cầu tạo đề không thỏa quy định hệ thống.",
+                        hasDraft = false,
+                        operationSucceeded = false,
+                        draftUnchanged = true,
+                        inventory = (BankInventoryDto?)null,
+                        suggestedActions = new List<SuggestedActionDto>()
+                    });
+                }
+
+                // 3d. Chủ đề không có trong Ngân hàng câu hỏi
+                if (!string.IsNullOrWhiteSpace(plan.UnknownRequestedCategory))
+                {
+                    var actions = SuggestedActionBuilder.BuildForCreationShortfall(plan, new SlotAllocationResult(), fullInventory);
+                    string availSummary = allowedCategories.Count > 0
+                        ? $" Các chủ đề hiện có trong Ngân hàng câu hỏi: {string.Join(", ", allowedCategories)}."
+                        : string.Empty;
+                    return Ok(new
+                    {
+                        message = $"Không thể tạo đề cho chủ đề \"{plan.UnknownRequestedCategory}\" vì Ngân hàng câu hỏi hiện có 0 câu hợp lệ cho chủ đề này (thiếu {plan.TotalCount} câu; quy định 100% câu hỏi phải nằm trong Ngân hàng câu hỏi).{availSummary}",
+                        hasDraft = false,
+                        operationSucceeded = false,
+                        draftUnchanged = true,
+                        inventory = fullInventory,
+                        suggestedActions = actions
+                    });
+                }
+
+                // 3e. Tầng 4 + Chọn câu 6 bước (SlotAllocationSolver dùng chung)
+                var selectionOutcome = await _questionSelector.SelectQuestionsAsync(
+                    plan,
+                    currentUsername,
+                    preloadedCandidates: allValidCandidates,
+                    cancellationToken: cancellationToken);
+
+                if (!selectionOutcome.Success)
+                {
+                    string shortageDetails = selectionOutcome.FailureMessage ?? "Không đủ câu hỏi hợp lệ trong Ngân hàng câu hỏi.";
+                    string fullShortageMsg = $"{shortageDetails} Theo quy định hệ thống, 100% câu hỏi phải nằm trong Ngân hàng câu hỏi (AI không tự tạo câu hỏi ngoài kho). Bạn có thể chọn phương án gợi ý bên dưới hoặc xem tồn kho chi tiết.";
+
+                    return Ok(new
+                    {
+                        message = fullShortageMsg,
+                        hasDraft = false,
+                        operationSucceeded = false,
+                        draftUnchanged = true,
+                        inventory = selectionOutcome.RelevantInventory ?? fullInventory,
+                        suggestedActions = selectionOutcome.SuggestedActions
+                    });
+                }
+
+                // 3f. Đóng gói bản thảo v2 & lưu lịch sử chat (KHÔNG tự ghi Exams)
+                var selectedCandidates = selectionOutcome.Selected;
+                var draftQuestions = selectedCandidates.Select(QuestionBankCandidateLoader.ToDraftQuestionItem).ToList();
+                var actualCategories = draftQuestions
+                    .Select(q => q.Category)
+                    .Where(c => !string.IsNullOrWhiteSpace(c))
+                    .Select(c => c!.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                var displayCategory = QuestionBankCandidateLoader.BuildDisplayCategoryLabel(actualCategories);
+                var levelDist = selectionOutcome.FillSummary.ByLevel;
+                var nonZeroLevelCount = levelDist.Values.Count(v => v > 0);
+                var dominantLevel = QuestionBankCandidateLoader.ResolveMajorityLevel(levelDist);
+                var distSummary = QuestionBankCandidateLoader.BuildDistributionSummary(levelDist);
+
+                string baseTitle = nonZeroLevelCount > 1
+                    ? $"Đề thi {displayCategory} (Hỗn hợp)"
+                    : $"Đề thi {displayCategory} - {dominantLevel}";
+                string uniqueTitle = await EnsureUniqueExamTitleAsync(baseTitle);
+                string description = $"Đề thi gồm {draftQuestions.Count} câu hỏi chủ đề {displayCategory} (Phân bổ: {distSummary}).";
+                int timeLimit = plan.TimeLimitMinutes.HasValue
+                    ? Math.Clamp(plan.TimeLimitMinutes.Value, MinExamTimeLimitMinutes, MaxExamTimeLimitMinutes)
+                    : Math.Clamp(draftQuestions.Count * 2, MinExamTimeLimitMinutes, MaxExamTimeLimitMinutes);
+                int imgCount = selectionOutcome.FillSummary.WithImageCount;
+
+                string successMsg = $"Tôi đã soạn bản thảo đề thi \"{uniqueTitle}\" gồm {draftQuestions.Count} câu hỏi ({distSummary}) từ Ngân hàng câu hỏi, thời gian {timeLimit} phút" +
+                                    (imgCount > 0 ? $", có {imgCount} câu kèm hình ảnh" : string.Empty) +
+                                    ". Bạn có thể xem chi tiết và lưu nháp/xuất bản ở khung bên phải.";
+
+                var draftMeta = new DraftMetadataV2
+                {
+                    SchemaVersion = 2,
+                    DraftId = Guid.NewGuid().ToString("N"),
+                    Revision = 1,
+                    LinkedExamId = null,
+                    Intent = "create_exam",
+                    Title = uniqueTitle,
+                    Description = description,
+                    Category = displayCategory,
+                    Categories = actualCategories,
+                    Level = dominantLevel,
+                    LevelDistribution = levelDist,
+                    ImageQuestionCount = imgCount,
+                    TimeLimit = timeLimit,
+                    TotalScore = FixedExamTotalScore,
+                    CreatedByAI = true,
+                    FromFileImport = false,
+                    Questions = draftQuestions,
+                    Message = successMsg
+                };
+
+                _context.ChatMessages.Add(new ChatMessage
+                {
+                    Username = currentUsername,
+                    UserMessage = rawUserMsg,
+                    AiResponse = successMsg,
+                    Metadata = JsonSerializer.Serialize(draftMeta, DraftLockAndLinkService.MetadataJsonOptions),
+                    SentAt = DateTime.UtcNow
+                });
+                await _context.SaveChangesAsync(cancellationToken);
+
+                return Ok(BuildDraftResponsePayload(
+                    draftMeta,
+                    isModification: false,
+                    message: successMsg,
+                    warning: selectionOutcome.Warning,
+                    fillSummary: selectionOutcome.FillSummary,
+                    suggestedActions: null,
+                    requestedCount: plan.TotalCount));
+            }
+
+            // 4. NGOÀI PHẠM VI (OutOfScope) hoặc từ chối an toàn
+            string outMsg = routed.RefusalMessage ?? ExamOnlyAssistantNotice;
+            _context.ChatMessages.Add(new ChatMessage
+            {
+                Username = currentUsername,
+                UserMessage = rawUserMsg,
+                AiResponse = outMsg,
+                SentAt = DateTime.UtcNow
+            });
+            await _context.SaveChangesAsync(cancellationToken);
+
+            return Ok(new
+            {
+                message = outMsg,
+                hasDraft = false,
+                operationSucceeded = false,
+                draftUnchanged = true,
+                inventory = (BankInventoryDto?)null,
+                suggestedActions = new List<SuggestedActionDto>()
+            });
         }
 
         internal static (string Category, int Count, string Level) ParseExamIntentLocally(string message)
@@ -4612,6 +4703,12 @@ JSON OUTPUT FORMAT:
         public int? ResultId { get; set; }
         public int? QuestionOrder { get; set; }
         public int? QuestionId { get; set; }
+        // Mở rộng cho phiên bản Trợ lý AI soạn đề v2 (tương thích ngược 100%)
+        public bool? HasOpenDraft { get; set; }
+        public string? ExpectedDraftId { get; set; }
+        public int? ExpectedRevision { get; set; }
+        public int? DbExamId { get; set; }
+        public ClientDraftOverrides? ClientDraftOverrides { get; set; }
     }
 
     public class ImportFileQuestionItem

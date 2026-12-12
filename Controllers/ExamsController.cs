@@ -13,6 +13,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using QuizApi.Models;
 using QuizApi.Services;
+using QuizApi.Services.ExamAssistant;
 using ClosedXML.Excel;
 
 namespace QuizApi.Controllers
@@ -48,6 +49,9 @@ namespace QuizApi.Controllers
         public bool CreatedByAI { get; set; } = false;
         // If true, allows saving newly extracted questions from an uploaded file into QuestionBank on commit
         public bool FromFileImport { get; set; } = false;
+        // Tùy chọn đồng bộ khóa & liên kết bản thảo chat (AdminChatbot)
+        public string? DraftId { get; set; }
+        public int? ExpectedRevision { get; set; }
     }
 
     [Route("api/[controller]")]
@@ -741,87 +745,182 @@ namespace QuizApi.Controllers
 
         [HttpPost("{id}/approve")]
         [Authorize(Roles = "Admin")]
-        public async Task<IActionResult> ApproveExam(int id)
+        public async Task<IActionResult> ApproveExam(int id, [FromBody] ApproveExamRequest? request = null)
         {
             try
             {
-                var existingExam = await _context.Exams.FindAsync(id);
-                if (existingExam == null)
-                    return NotFound(new { message = "Không tìm thấy đề thi." });
+                var currentUsername = User?.Identity?.Name ?? "Admin";
 
-                if (existingExam.Status == "Published")
-                    return BadRequest(new { message = "Đề thi này đã được duyệt và xuất bản trước đó." });
-
-                if (existingExam.Status == "Archived")
-                    return BadRequest(new { message = "Đề thi đang ở trạng thái Lưu trữ. Vui lòng chuyển về Bản nháp trước khi duyệt." });
-
-                var normalizedTitle = (existingExam.Title ?? string.Empty).Trim();
-                if (string.IsNullOrWhiteSpace(normalizedTitle))
-                    return BadRequest(new { message = "Tên đề thi không hợp lệ." });
-
-                if (await IsDuplicateExamTitleAsync(normalizedTitle, excludeExamId: id))
-                    return Conflict(new { message = "Tên đề thi bị trùng với đề khác. Vui lòng đổi tên trước khi duyệt." });
-
-                if (!existingExam.TimeLimit.HasValue || existingExam.TimeLimit.Value < MinExamTimeLimitMinutes || existingExam.TimeLimit.Value > MaxExamTimeLimitMinutes)
-                    return BadRequest(new { message = $"Thời gian làm bài phải từ {MinExamTimeLimitMinutes} đến {MaxExamTimeLimitMinutes} phút trước khi duyệt." });
-
-                var linkedQuestions = await (from eq in _context.ExamQuestions.AsNoTracking()
-                                             join q in _context.QuestionBank.AsNoTracking() on eq.QuestionId equals q.QuestionId
-                                             where eq.ExamId == id
-                                             select q).ToListAsync();
-
-                var totalLinks = await _context.ExamQuestions.AsNoTracking().CountAsync(eq => eq.ExamId == id);
-                if (totalLinks != linkedQuestions.Count)
-                    return BadRequest(new { message = "Đề thi chứa câu hỏi không còn tồn tại trong ngân hàng câu hỏi." });
-
-                var invalidQuestions = linkedQuestions.Where(q => !IsValidQuestionForExam(q)).ToList();
-                if (invalidQuestions.Count > 0)
-                    return BadRequest(new { message = $"Đề thi có {invalidQuestions.Count} câu hỏi không hợp lệ hoặc đã bị ngừng sử dụng. Vui lòng kiểm tra lại." });
-
-                if (linkedQuestions.Count < MinExamQuestionCount)
+                // Tra trước bản thảo chat liên kết (nếu không truyền DraftId, VD duyệt từ trang AdminExams) để phối hợp khóa
+                string? lockUsername = null;
+                string? lockDraftId = null;
+                if (!string.IsNullOrWhiteSpace(request?.DraftId))
                 {
-                    return BadRequest(new
-                    {
-                        message = $"Đề thi phải có tối thiểu {MinExamQuestionCount} câu hỏi trước khi duyệt đăng (hiện có {linkedQuestions.Count}/{MinExamQuestionCount} câu)."
-                    });
+                    lockUsername = currentUsername;
+                    lockDraftId = request.DraftId.Trim();
                 }
-
-                if (linkedQuestions.Count > MaxExamQuestionCount)
+                else
                 {
-                    return BadRequest(new
+                    var linkedDraft = await DraftLockAndLinkService.FindLinkedDraftForExamAsync(_context, id);
+                    if (linkedDraft.HasValue)
                     {
-                        message = $"Đề thi chỉ được có tối đa {MaxExamQuestionCount} câu hỏi trước khi duyệt đăng (hiện có {linkedQuestions.Count}/{MaxExamQuestionCount} câu)."
-                    });
+                        lockUsername = linkedDraft.Value.Username;
+                        lockDraftId = linkedDraft.Value.DraftId;
+                    }
                 }
-
-                var approverId = await ResolveCurrentAdminUserIdAsync();
 
                 await using var transaction = await _context.Database.BeginTransactionAsync();
-
-                existingExam.TotalScore = FixedExamTotalScore;
-                existingExam.Status = "Published";
-                existingExam.ApprovedBy = approverId;
-                existingExam.ApprovedAt = DateTime.Now;
-
-                _context.Exams.Update(existingExam);
-
-                await RemoveExamNotificationsAsync(existingExam.ExamId);
-
-                var notification = new Notification
+                DraftLockHandle? lockHandle = null;
+                try
                 {
-                    Title = "Đề thi mới xuất bản",
-                    Message = $"Đề thi \"{existingExam.Title}\" ({existingExam.Category} - {existingExam.Level}) đã được đăng tải. Thử sức ngay!",
-                    Type = "Exam",
-                    TargetId = existingExam.ExamId,
-                    IsRead = false,
-                    CreatedAt = DateTime.Now
-                };
-                await _context.Notifications.AddAsync(notification);
-                await _context.SaveChangesAsync();
+                    if (!string.IsNullOrWhiteSpace(lockDraftId) && !string.IsNullOrWhiteSpace(lockUsername))
+                    {
+                        lockHandle = await DraftLockAndLinkService.AcquireLockAsync(
+                            _context,
+                            transaction,
+                            lockUsername,
+                            lockDraftId);
 
-                await transaction.CommitAsync();
+                        if (!lockHandle.Acquired)
+                        {
+                            await transaction.RollbackAsync();
+                            return Conflict(new
+                            {
+                                conflict = true,
+                                message = "Bản thảo đề thi đang được chỉnh sửa ở một thao tác khác. Vui lòng thử duyệt lại sau giây lát."
+                            });
+                        }
+                    }
 
-                return Ok(new { message = "Duyệt và xuất bản đề thi thành công.", data = existingExam });
+                    var existingExam = await _context.Exams.FirstOrDefaultAsync(e => e.ExamId == id);
+                    if (existingExam == null)
+                    {
+                        await transaction.RollbackAsync();
+                        return NotFound(new { message = "Không tìm thấy đề thi." });
+                    }
+
+                    if (existingExam.Status == "Published")
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { message = "Đề thi này đã được duyệt và xuất bản trước đó." });
+                    }
+
+                    if (existingExam.Status == "Archived")
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { message = "Đề thi đang ở trạng thái Lưu trữ. Vui lòng chuyển về Bản nháp trước khi duyệt." });
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(request?.DraftId))
+                    {
+                        var linkRes = await DraftLockAndLinkService.ValidateAndLinkDraftInTransactionAsync(
+                            _context,
+                            currentUsername,
+                            request.DraftId.Trim(),
+                            request.ExpectedRevision,
+                            id,
+                            requireExistingExamMatch: true);
+
+                        if (!linkRes.Success)
+                        {
+                            await transaction.RollbackAsync();
+                            return Conflict(new
+                            {
+                                conflict = true,
+                                message = linkRes.ErrorMessage ?? "Xung đột phiên bản bản thảo khi duyệt đề thi.",
+                                latestDraft = linkRes.LatestDraft
+                            });
+                        }
+                    }
+
+                    var normalizedTitle = (existingExam.Title ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(normalizedTitle))
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { message = "Tên đề thi không hợp lệ." });
+                    }
+
+                    if (await IsDuplicateExamTitleAsync(normalizedTitle, excludeExamId: id))
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new { message = "Tên đề thi bị trùng với đề khác. Vui lòng đổi tên trước khi duyệt." });
+                    }
+
+                    if (!existingExam.TimeLimit.HasValue || existingExam.TimeLimit.Value < MinExamTimeLimitMinutes || existingExam.TimeLimit.Value > MaxExamTimeLimitMinutes)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { message = $"Thời gian làm bài phải từ {MinExamTimeLimitMinutes} đến {MaxExamTimeLimitMinutes} phút trước khi duyệt." });
+                    }
+
+                    var linkedQuestions = await (from eq in _context.ExamQuestions.AsNoTracking()
+                                                 join q in _context.QuestionBank.AsNoTracking() on eq.QuestionId equals q.QuestionId
+                                                 where eq.ExamId == id
+                                                 select q).ToListAsync();
+
+                    var totalLinks = await _context.ExamQuestions.AsNoTracking().CountAsync(eq => eq.ExamId == id);
+                    if (totalLinks != linkedQuestions.Count)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { message = "Đề thi chứa câu hỏi không còn tồn tại trong ngân hàng câu hỏi." });
+                    }
+
+                    var invalidQuestions = linkedQuestions.Where(q => !IsValidQuestionForExam(q)).ToList();
+                    if (invalidQuestions.Count > 0)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { message = $"Đề thi có {invalidQuestions.Count} câu hỏi không hợp lệ hoặc đã bị ngừng sử dụng. Vui lòng kiểm tra lại." });
+                    }
+
+                    if (linkedQuestions.Count < MinExamQuestionCount)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new
+                        {
+                            message = $"Đề thi phải có tối thiểu {MinExamQuestionCount} câu hỏi trước khi duyệt đăng (hiện có {linkedQuestions.Count}/{MinExamQuestionCount} câu)."
+                        });
+                    }
+
+                    if (linkedQuestions.Count > MaxExamQuestionCount)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new
+                        {
+                            message = $"Đề thi chỉ được có tối đa {MaxExamQuestionCount} câu hỏi trước khi duyệt đăng (hiện có {linkedQuestions.Count}/{MaxExamQuestionCount} câu)."
+                        });
+                    }
+
+                    var approverId = await ResolveCurrentAdminUserIdAsync();
+
+                    existingExam.TotalScore = FixedExamTotalScore;
+                    existingExam.Status = "Published";
+                    existingExam.ApprovedBy = approverId;
+                    existingExam.ApprovedAt = DateTime.Now;
+
+                    _context.Exams.Update(existingExam);
+
+                    await RemoveExamNotificationsAsync(existingExam.ExamId);
+
+                    var notification = new Notification
+                    {
+                        Title = "Đề thi mới xuất bản",
+                        Message = $"Đề thi \"{existingExam.Title}\" ({existingExam.Category} - {existingExam.Level}) đã được đăng tải. Thử sức ngay!",
+                        Type = "Exam",
+                        TargetId = existingExam.ExamId,
+                        IsRead = false,
+                        CreatedAt = DateTime.Now
+                    };
+                    await _context.Notifications.AddAsync(notification);
+                    await _context.SaveChangesAsync();
+
+                    await transaction.CommitAsync();
+
+                    return Ok(new { message = "Duyệt và xuất bản đề thi thành công.", data = existingExam });
+                }
+                finally
+                {
+                    if (lockHandle != null)
+                        await lockHandle.DisposeAsync();
+                }
             }
             catch (Exception ex)
             {
@@ -1519,19 +1618,40 @@ namespace QuizApi.Controllers
             if (validation.Error != null)
                 return validation.Error;
 
+            var currentUsername = User?.Identity?.Name ?? "admin";
             await using var transaction = await _context.Database.BeginTransactionAsync();
+            DraftLockHandle? lockHandle = null;
             try
             {
+                if (!string.IsNullOrWhiteSpace(request!.DraftId))
+                {
+                    lockHandle = await DraftLockAndLinkService.AcquireLockAsync(
+                        _context,
+                        transaction,
+                        currentUsername,
+                        request.DraftId.Trim());
+
+                    if (!lockHandle.Acquired)
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            conflict = true,
+                            message = "Bản thảo đang được xử lý ở một thao tác khác. Vui lòng thử lại sau giây lát."
+                        });
+                    }
+                }
+
                 var newExam = new Exam
                 {
                     Title = validation.Title,
-                    Description = string.IsNullOrWhiteSpace(request!.Description) ? null : request.Description.Trim(),
+                    Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim(),
                     Category = validation.Category,
                     Level = validation.Level,
                     TimeLimit = validation.TimeLimit,
                     TotalScore = FixedExamTotalScore,
                     Status = "Draft", // Luôn lưu Nháp, chỉ xuất bản qua bước Duyệt (ApproveExam)
-                    CreatedBy = request.CreatedByAI ? "AI" : (User.Identity?.Name ?? "admin"),
+                    CreatedBy = request.CreatedByAI ? "AI" : currentUsername,
                     CreatedAt = DateTime.Now,
                     ApprovedBy = null,
                     ApprovedAt = null
@@ -1546,6 +1666,28 @@ namespace QuizApi.Controllers
                     validation.Questions,
                     requireExistingBankQuestions: requireExistingBankIds);
 
+                if (!string.IsNullOrWhiteSpace(request.DraftId))
+                {
+                    var linkRes = await DraftLockAndLinkService.ValidateAndLinkDraftInTransactionAsync(
+                        _context,
+                        currentUsername,
+                        request.DraftId.Trim(),
+                        request.ExpectedRevision,
+                        newExam.ExamId,
+                        requireExistingExamMatch: false);
+
+                    if (!linkRes.Success)
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            conflict = true,
+                            message = linkRes.ErrorMessage ?? "Xung đột phiên bản bản thảo khi lưu nháp.",
+                            latestDraft = linkRes.LatestDraft
+                        });
+                    }
+                }
+
                 await transaction.CommitAsync();
 
                 return Ok(new
@@ -1555,7 +1697,8 @@ namespace QuizApi.Controllers
                     status = newExam.Status,
                     totalScore = newExam.TotalScore,
                     questionCount = attachedCount,
-                    questionIds
+                    questionIds,
+                    linkedDraftId = request.DraftId?.Trim()
                 });
             }
             catch (Exception ex)
@@ -1564,6 +1707,11 @@ namespace QuizApi.Controllers
                 var innerMsg = ex.InnerException != null ? ex.InnerException.Message : "";
                 Console.WriteLine($"[CreateFullExam Error] {ex.Message}. Inner: {innerMsg}");
                 return StatusCode(500, new { message = "Lỗi khi lưu bộ đề đầy đủ.", error = ex.Message, innerError = innerMsg });
+            }
+            finally
+            {
+                if (lockHandle != null)
+                    await lockHandle.DisposeAsync();
             }
         }
 
@@ -1593,11 +1741,59 @@ namespace QuizApi.Controllers
             if (validation.Error != null)
                 return validation.Error;
 
+            var currentUsername = User?.Identity?.Name ?? "admin";
             await using var transaction = await _context.Database.BeginTransactionAsync();
+            DraftLockHandle? lockHandle = null;
             try
             {
+                if (!string.IsNullOrWhiteSpace(request!.DraftId))
+                {
+                    lockHandle = await DraftLockAndLinkService.AcquireLockAsync(
+                        _context,
+                        transaction,
+                        currentUsername,
+                        request.DraftId.Trim());
+
+                    if (!lockHandle.Acquired)
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            conflict = true,
+                            message = "Bản thảo đang được xử lý ở một thao tác khác. Vui lòng thử lại sau giây lát."
+                        });
+                    }
+
+                    // Kiểm tra lại trạng thái đề thi trong transaction sau khi giữ khóa
+                    await _context.Entry(existingExam).ReloadAsync();
+                    if (existingExam.Status != "Draft")
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { message = "Đề thi không còn ở trạng thái Bản nháp." });
+                    }
+
+                    var linkRes = await DraftLockAndLinkService.ValidateAndLinkDraftInTransactionAsync(
+                        _context,
+                        currentUsername,
+                        request.DraftId.Trim(),
+                        request.ExpectedRevision,
+                        id,
+                        requireExistingExamMatch: true);
+
+                    if (!linkRes.Success)
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            conflict = true,
+                            message = linkRes.ErrorMessage ?? "Xung đột phiên bản bản thảo khi cập nhật nháp.",
+                            latestDraft = linkRes.LatestDraft
+                        });
+                    }
+                }
+
                 existingExam.Title = validation.Title;
-                existingExam.Description = string.IsNullOrWhiteSpace(request!.Description) ? existingExam.Description : request.Description.Trim();
+                existingExam.Description = string.IsNullOrWhiteSpace(request.Description) ? existingExam.Description : request.Description.Trim();
                 existingExam.Category = validation.Category;
                 existingExam.Level = validation.Level;
                 existingExam.TimeLimit = validation.TimeLimit;
@@ -1628,7 +1824,8 @@ namespace QuizApi.Controllers
                     status = existingExam.Status,
                     totalScore = existingExam.TotalScore,
                     questionCount = attachedCount,
-                    questionIds
+                    questionIds,
+                    linkedDraftId = request.DraftId?.Trim()
                 });
             }
             catch (Exception ex)
@@ -1637,6 +1834,11 @@ namespace QuizApi.Controllers
                 var innerMsg = ex.InnerException != null ? ex.InnerException.Message : "";
                 Console.WriteLine($"[UpdateFullExam Error] {ex.Message}. Inner: {innerMsg}");
                 return StatusCode(500, new { message = "Lỗi khi cập nhật bản thảo đề thi.", error = ex.Message, innerError = innerMsg });
+            }
+            finally
+            {
+                if (lockHandle != null)
+                    await lockHandle.DisposeAsync();
             }
         }
 
