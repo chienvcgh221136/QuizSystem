@@ -1125,7 +1125,7 @@ namespace QuizApi.Tests
         [InlineData("Tạo đề SQL 5 câu")]
         [InlineData("Tạo đề SQL 120 câu")]
         [InlineData("Tạo đề SQL gồm 3 câu sơ cấp, 2 câu trung cấp")]
-        [InlineData("Tạo đề SQL 20 câu gồm 5 câu sơ cấp, 5 câu trung cấp")]
+        [InlineData("Tạo đề SQL 10 câu gồm 6 câu sơ cấp, 6 câu trung cấp")]
         public async Task Ask_ViolatingManualCountRules_ReturnsFriendlyMessageWithoutDraft(string prompt)
         {
             await using var conn = CreateConnection();
