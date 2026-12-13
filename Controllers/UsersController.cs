@@ -273,7 +273,7 @@ namespace QuizApi.Controllers
         [HttpPost("import-excel/preview")]
         [RequestSizeLimit(6_291_456)]
         public async Task<IActionResult> PreviewExcelImport(
-            [FromForm] IFormFile? file,
+            IFormFile? file,
             [FromForm] string? defaultPassword,
             CancellationToken cancellationToken = default)
         {
@@ -342,7 +342,7 @@ namespace QuizApi.Controllers
         [HttpPost("import-excel/commit")]
         [RequestSizeLimit(6_291_456)]
         public async Task<IActionResult> CommitExcelImport(
-            [FromForm] IFormFile? file,
+            IFormFile? file,
             [FromForm] string? defaultPassword,
             [FromForm] int[]? selectedRowNumbers,
             CancellationToken cancellationToken = default)
