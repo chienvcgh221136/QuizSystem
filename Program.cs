@@ -135,6 +135,9 @@ builder.Services.AddScoped<QuizApi.Services.IGroqVisionClient>(sp => sp.GetRequi
 builder.Services.AddScoped<QuizApi.Services.IGroqTutorClient>(sp => sp.GetRequiredService<QuizApi.Services.GroqService>());
 builder.Services.AddScoped<QuizApi.Services.FileParserService>();
 builder.Services.AddScoped<QuizApi.Services.WrongQuestionService>();
+builder.Services.AddScoped<QuizApi.Services.ExamAssignmentSyncService>();
+builder.Services.AddScoped<QuizApi.Services.ExamSessionFinalizationService>();
+builder.Services.AddHostedService<QuizApi.Services.ExpiredExamSessionWorker>();
 builder.Services.AddScoped<QuizApi.Services.ExamAssistant.BankInventoryService>();
 builder.Services.AddScoped<QuizApi.Services.ExamAssistant.BankQuestionSelector>();
 builder.Services.AddScoped<QuizApi.Services.ExamAssistant.ExamIntentRouter>();

@@ -63,6 +63,13 @@ namespace QuizApi.Migrations
 
                     SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("ExamId"));
 
+                    b.Property<string>("AccessMode")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(20)
+                        .HasColumnType("varchar(20)")
+                        .HasDefaultValueSql("('Public')");
+
                     b.Property<DateTime?>("ApprovedAt")
                         .HasColumnType("datetime");
 
@@ -116,7 +123,219 @@ namespace QuizApi.Migrations
 
                     b.ToTable("Exams", null, t =>
                         {
+                            t.HasCheckConstraint("CK_Exams_AccessMode", "[AccessMode] IN ('Public', 'Assigned')");
+
                             t.HasCheckConstraint("CK_Exams_Status", "[Status]='Archived' OR [Status]='Published' OR [Status]='Draft'");
+                        });
+                });
+
+            modelBuilder.Entity("QuizApi.Models.ExamAssignment", b =>
+                {
+                    b.Property<int>("AssignmentId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("AssignmentId"));
+
+                    b.Property<DateTime?>("CancelledAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int?>("CancelledBy")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("CreatedBy")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("DueAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("ExamId")
+                        .HasColumnType("int");
+
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValueSql("((1))");
+
+                    b.Property<DateTime?>("OpenAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Title")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<DateTime?>("UpdatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("AssignmentId")
+                        .HasName("PK_ExamAssignments");
+
+                    b.HasIndex("CancelledBy");
+
+                    b.HasIndex("CreatedBy");
+
+                    b.HasIndex(new[] { "ExamId", "IsActive" }, "IX_ExamAssignments_ExamId_IsActive");
+
+                    b.ToTable("ExamAssignments", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_ExamAssignments_ActiveCancelledState", "([IsActive] = 1 AND [CancelledAt] IS NULL) OR ([IsActive] = 0 AND [CancelledAt] IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_ExamAssignments_DueAfterOpen", "[OpenAt] IS NULL OR [DueAt] IS NULL OR [DueAt] > [OpenAt]");
+                        });
+                });
+
+            modelBuilder.Entity("QuizApi.Models.ExamAssignmentRecipient", b =>
+                {
+                    b.Property<int>("RecipientId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("RecipientId"));
+
+                    b.Property<int>("AssignmentId")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("GrantedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValueSql("((1))");
+
+                    b.Property<DateTime?>("RevokedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("RevokedReason")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<string>("SourceType")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("varchar(20)");
+
+                    b.Property<int>("UserId")
+                        .HasColumnType("int");
+
+                    b.HasKey("RecipientId")
+                        .HasName("PK_ExamAssignmentRecipients");
+
+                    b.HasIndex(new[] { "AssignmentId", "IsActive" }, "IX_ExamAssignmentRecipients_AssignmentId_IsActive");
+
+                    b.HasIndex(new[] { "UserId", "IsActive", "AssignmentId" }, "IX_ExamAssignmentRecipients_UserId_IsActive_AssignmentId");
+
+                    b.HasIndex(new[] { "AssignmentId", "UserId" }, "UQ_ExamAssignmentRecipients_Assignment_User")
+                        .IsUnique();
+
+                    b.ToTable("ExamAssignmentRecipients", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_ExamAssignmentRecipients_ActiveRevokedState", "([IsActive] = 1 AND [RevokedAt] IS NULL) OR ([IsActive] = 0 AND [RevokedAt] IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_ExamAssignmentRecipients_SourceType", "[SourceType] IN ('Group', 'Direct', 'Both')");
+                        });
+                });
+
+            modelBuilder.Entity("QuizApi.Models.ExamAssignmentRecipientHistory", b =>
+                {
+                    b.Property<int>("HistoryId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("HistoryId"));
+
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("varchar(20)");
+
+                    b.Property<DateTime>("ChangedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int?>("ChangedBy")
+                        .HasColumnType("int");
+
+                    b.Property<string>("NewSourceType")
+                        .HasMaxLength(20)
+                        .HasColumnType("varchar(20)");
+
+                    b.Property<string>("PreviousSourceType")
+                        .HasMaxLength(20)
+                        .HasColumnType("varchar(20)");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<int>("RecipientId")
+                        .HasColumnType("int");
+
+                    b.HasKey("HistoryId")
+                        .HasName("PK_ExamAssignmentRecipientHistory");
+
+                    b.HasIndex("ChangedBy");
+
+                    b.HasIndex(new[] { "RecipientId", "ChangedAt" }, "IX_ExamAssignmentRecipientHistory_RecipientId_ChangedAt");
+
+                    b.ToTable("ExamAssignmentRecipientHistory", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_ExamAssignmentRecipientHistory_Action", "[Action] IN ('Granted', 'Revoked', 'SourceChanged')");
+
+                            t.HasCheckConstraint("CK_ExamAssignmentRecipientHistory_NewSourceType", "[NewSourceType] IS NULL OR [NewSourceType] IN ('Group', 'Direct', 'Both')");
+
+                            t.HasCheckConstraint("CK_ExamAssignmentRecipientHistory_PreviousSourceType", "[PreviousSourceType] IS NULL OR [PreviousSourceType] IN ('Group', 'Direct', 'Both')");
+                        });
+                });
+
+            modelBuilder.Entity("QuizApi.Models.ExamAssignmentTarget", b =>
+                {
+                    b.Property<int>("TargetId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("TargetId"));
+
+                    b.Property<int>("AssignmentId")
+                        .HasColumnType("int");
+
+                    b.Property<int?>("GroupId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("TargetType")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("varchar(20)");
+
+                    b.Property<int?>("UserId")
+                        .HasColumnType("int");
+
+                    b.HasKey("TargetId")
+                        .HasName("PK_ExamAssignmentTargets");
+
+                    b.HasIndex(new[] { "AssignmentId", "TargetType" }, "IX_ExamAssignmentTargets_AssignmentId_TargetType");
+
+                    b.HasIndex(new[] { "GroupId", "AssignmentId" }, "IX_ExamAssignmentTargets_GroupId_AssignmentId")
+                        .HasFilter("[GroupId] IS NOT NULL");
+
+                    b.HasIndex(new[] { "UserId", "AssignmentId" }, "IX_ExamAssignmentTargets_UserId_AssignmentId")
+                        .HasFilter("[UserId] IS NOT NULL");
+
+                    b.HasIndex(new[] { "AssignmentId", "GroupId" }, "UQ_ExamAssignmentTargets_Assignment_Group")
+                        .IsUnique()
+                        .HasFilter("[GroupId] IS NOT NULL");
+
+                    b.HasIndex(new[] { "AssignmentId", "UserId" }, "UQ_ExamAssignmentTargets_Assignment_User")
+                        .IsUnique()
+                        .HasFilter("[UserId] IS NOT NULL");
+
+                    b.ToTable("ExamAssignmentTargets", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_ExamAssignmentTargets_TargetRef", "([TargetType] = 'Group' AND [GroupId] IS NOT NULL AND [UserId] IS NULL) OR ([TargetType] = 'User' AND [UserId] IS NOT NULL AND [GroupId] IS NULL)");
+
+                            t.HasCheckConstraint("CK_ExamAssignmentTargets_TargetType", "[TargetType] IN ('Group', 'User')");
                         });
                 });
 
@@ -149,8 +368,14 @@ namespace QuizApi.Migrations
 
                     SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("ResultId"));
 
+                    b.Property<int?>("AssignmentId")
+                        .HasColumnType("int");
+
                     b.Property<int?>("CorrectAnswers")
                         .HasColumnType("int");
+
+                    b.Property<DateTime?>("EffectiveDeadline")
+                        .HasColumnType("datetime2");
 
                     b.Property<int>("ExamId")
                         .HasColumnType("int");
@@ -201,7 +426,15 @@ namespace QuizApi.Migrations
 
                     b.HasKey("ResultId");
 
+                    b.HasIndex("AssignmentId");
+
                     b.HasIndex("ExamId");
+
+                    b.HasIndex(new[] { "Status", "EffectiveDeadline" }, "IX_ExamResults_Status_EffectiveDeadline")
+                        .HasFilter("[Status] = 'In_Progress' AND [EffectiveDeadline] IS NOT NULL");
+
+                    b.HasIndex(new[] { "Status", "StartTime" }, "IX_ExamResults_Status_StartTime")
+                        .HasFilter("[Status] = 'In_Progress' AND [EffectiveDeadline] IS NULL");
 
                     b.HasIndex(new[] { "UserId", "ExamId" }, "IX_ExamResults_UserId_ExamId");
 
@@ -216,6 +449,34 @@ namespace QuizApi.Migrations
 
                             t.HasCheckConstraint("CK_ExamResults_Status", "[Status]='Expired' OR [Status]='Submitted' OR [Status]='In_Progress'");
                         });
+                });
+
+            modelBuilder.Entity("QuizApi.Models.ExamResultAssignmentLink", b =>
+                {
+                    b.Property<int>("LinkId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("LinkId"));
+
+                    b.Property<int>("AssignmentId")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("ResultId")
+                        .HasColumnType("int");
+
+                    b.HasKey("LinkId")
+                        .HasName("PK_ExamResultAssignmentLinks");
+
+                    b.HasIndex(new[] { "AssignmentId", "ResultId" }, "IX_ExamResultAssignmentLinks_AssignmentId_ResultId");
+
+                    b.HasIndex(new[] { "ResultId", "AssignmentId" }, "UQ_ExamResultAssignmentLinks_Result_Assignment")
+                        .IsUnique();
+
+                    b.ToTable("ExamResultAssignmentLinks", (string)null);
                 });
 
             modelBuilder.Entity("QuizApi.Models.ExamSnapshotQuestion", b =>
@@ -310,6 +571,9 @@ namespace QuizApi.Migrations
 
                     SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("NotificationId"));
 
+                    b.Property<int?>("AssignmentId")
+                        .HasColumnType("int");
+
                     b.Property<DateTime>("CreatedAt")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("datetime2")
@@ -342,6 +606,11 @@ namespace QuizApi.Migrations
                         .HasColumnType("int");
 
                     b.HasKey("NotificationId");
+
+                    b.HasIndex("AssignmentId");
+
+                    b.HasIndex(new[] { "UserId", "AssignmentId" }, "IX_Notifications_UserId_AssignmentId")
+                        .HasFilter("[AssignmentId] IS NOT NULL");
 
                     b.ToTable("Notifications", (string)null);
                 });
@@ -423,6 +692,152 @@ namespace QuizApi.Migrations
                             t.HasCheckConstraint("CK_QuestionBank_CorrectOption", "[CorrectOption]='D' OR [CorrectOption]='C' OR [CorrectOption]='B' OR [CorrectOption]='A'");
 
                             t.HasCheckConstraint("CK_QuestionBank_Level", "[Level]=N'Cao cấp' OR [Level]=N'Trung cấp' OR [Level]=N'Sơ cấp'");
+                        });
+                });
+
+            modelBuilder.Entity("QuizApi.Models.RevokedToken", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("Id"));
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Jti")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<DateTime>("RevokedAtUtc")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("datetime2")
+                        .HasDefaultValueSql("(sysutcdatetime())");
+
+                    b.Property<int?>("UserId")
+                        .HasColumnType("int");
+
+                    b.HasKey("Id")
+                        .HasName("PK_RevokedTokens");
+
+                    b.HasIndex(new[] { "ExpiresAtUtc" }, "IX_RevokedTokens_ExpiresAtUtc");
+
+                    b.HasIndex(new[] { "Jti" }, "UQ_RevokedTokens_Jti")
+                        .IsUnique();
+
+                    b.ToTable("RevokedTokens", (string)null);
+                });
+
+            modelBuilder.Entity("QuizApi.Models.StudentGroup", b =>
+                {
+                    b.Property<int>("GroupId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("GroupId"));
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("CreatedBy")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("DeletedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int?>("DeletedBy")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Description")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValueSql("((1))");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
+
+                    b.Property<string>("NormalizedName")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
+
+                    b.Property<DateTime?>("UpdatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("GroupId")
+                        .HasName("PK_StudentGroups");
+
+                    b.HasIndex("CreatedBy");
+
+                    b.HasIndex("DeletedBy");
+
+                    b.HasIndex(new[] { "NormalizedName" }, "UQ_StudentGroups_NormalizedName_Active")
+                        .IsUnique()
+                        .HasFilter("[IsActive] = 1");
+
+                    b.ToTable("StudentGroups", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_StudentGroups_ActiveDeletedState", "([IsActive] = 1 AND [DeletedAt] IS NULL) OR ([IsActive] = 0 AND [DeletedAt] IS NOT NULL)");
+                        });
+                });
+
+            modelBuilder.Entity("QuizApi.Models.StudentGroupMember", b =>
+                {
+                    b.Property<int>("MemberId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("MemberId"));
+
+                    b.Property<DateTime>("AddedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int?>("AddedBy")
+                        .HasColumnType("int");
+
+                    b.Property<int>("GroupId")
+                        .HasColumnType("int");
+
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValueSql("((1))");
+
+                    b.Property<DateTime?>("RemovedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int?>("RemovedBy")
+                        .HasColumnType("int");
+
+                    b.Property<int>("UserId")
+                        .HasColumnType("int");
+
+                    b.HasKey("MemberId")
+                        .HasName("PK_StudentGroupMembers");
+
+                    b.HasIndex("AddedBy");
+
+                    b.HasIndex("RemovedBy");
+
+                    b.HasIndex(new[] { "GroupId", "IsActive" }, "IX_StudentGroupMembers_GroupId_IsActive");
+
+                    b.HasIndex(new[] { "UserId", "IsActive" }, "IX_StudentGroupMembers_UserId_IsActive");
+
+                    b.HasIndex(new[] { "GroupId", "UserId" }, "UQ_StudentGroupMembers_Group_User_Active")
+                        .IsUnique()
+                        .HasFilter("[IsActive] = 1");
+
+                    b.ToTable("StudentGroupMembers", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_StudentGroupMembers_ActiveRemovedState", "([IsActive] = 1 AND [RemovedAt] IS NULL) OR ([IsActive] = 0 AND [RemovedAt] IS NOT NULL)");
                         });
                 });
 
@@ -585,6 +1000,84 @@ namespace QuizApi.Migrations
                         .OnDelete(DeleteBehavior.NoAction);
                 });
 
+            modelBuilder.Entity("QuizApi.Models.ExamAssignment", b =>
+                {
+                    b.HasOne("QuizApi.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("CancelledBy")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .HasConstraintName("FK_ExamAssignments_Users_CancelledBy");
+
+                    b.HasOne("QuizApi.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("CreatedBy")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("FK_ExamAssignments_Users_CreatedBy");
+
+                    b.HasOne("QuizApi.Models.Exam", null)
+                        .WithMany()
+                        .HasForeignKey("ExamId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("FK_ExamAssignments_Exams_ExamId");
+                });
+
+            modelBuilder.Entity("QuizApi.Models.ExamAssignmentRecipient", b =>
+                {
+                    b.HasOne("QuizApi.Models.ExamAssignment", null)
+                        .WithMany()
+                        .HasForeignKey("AssignmentId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("FK_ExamAssignmentRecipients_ExamAssignments_AssignmentId");
+
+                    b.HasOne("QuizApi.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("FK_ExamAssignmentRecipients_Users_UserId");
+                });
+
+            modelBuilder.Entity("QuizApi.Models.ExamAssignmentRecipientHistory", b =>
+                {
+                    b.HasOne("QuizApi.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("ChangedBy")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .HasConstraintName("FK_ExamAssignmentRecipientHistory_Users_ChangedBy");
+
+                    b.HasOne("QuizApi.Models.ExamAssignmentRecipient", null)
+                        .WithMany()
+                        .HasForeignKey("RecipientId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("FK_ExamAssignmentRecipientHistory_Recipients_RecipientId");
+                });
+
+            modelBuilder.Entity("QuizApi.Models.ExamAssignmentTarget", b =>
+                {
+                    b.HasOne("QuizApi.Models.ExamAssignment", null)
+                        .WithMany()
+                        .HasForeignKey("AssignmentId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("FK_ExamAssignmentTargets_ExamAssignments_AssignmentId");
+
+                    b.HasOne("QuizApi.Models.StudentGroup", null)
+                        .WithMany()
+                        .HasForeignKey("GroupId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .HasConstraintName("FK_ExamAssignmentTargets_StudentGroups_GroupId");
+
+                    b.HasOne("QuizApi.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .HasConstraintName("FK_ExamAssignmentTargets_Users_UserId");
+                });
+
             modelBuilder.Entity("QuizApi.Models.ExamQuestion", b =>
                 {
                     b.HasOne("QuizApi.Models.Exam", null)
@@ -602,6 +1095,12 @@ namespace QuizApi.Migrations
 
             modelBuilder.Entity("QuizApi.Models.ExamResult", b =>
                 {
+                    b.HasOne("QuizApi.Models.ExamAssignment", null)
+                        .WithMany()
+                        .HasForeignKey("AssignmentId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .HasConstraintName("FK_ExamResults_ExamAssignments_AssignmentId");
+
                     b.HasOne("QuizApi.Models.Exam", null)
                         .WithMany()
                         .HasForeignKey("ExamId")
@@ -615,6 +1114,23 @@ namespace QuizApi.Migrations
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("QuizApi.Models.ExamResultAssignmentLink", b =>
+                {
+                    b.HasOne("QuizApi.Models.ExamAssignment", null)
+                        .WithMany()
+                        .HasForeignKey("AssignmentId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("FK_ExamResultAssignmentLinks_ExamAssignments_AssignmentId");
+
+                    b.HasOne("QuizApi.Models.ExamResult", null)
+                        .WithMany()
+                        .HasForeignKey("ResultId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("FK_ExamResultAssignmentLinks_ExamResults_ResultId");
+                });
+
             modelBuilder.Entity("QuizApi.Models.ExamSnapshotQuestion", b =>
                 {
                     b.HasOne("QuizApi.Models.ExamResult", null)
@@ -622,6 +1138,60 @@ namespace QuizApi.Migrations
                         .HasForeignKey("ResultId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("QuizApi.Models.Notification", b =>
+                {
+                    b.HasOne("QuizApi.Models.ExamAssignment", null)
+                        .WithMany()
+                        .HasForeignKey("AssignmentId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .HasConstraintName("FK_Notifications_ExamAssignments_AssignmentId");
+                });
+
+            modelBuilder.Entity("QuizApi.Models.StudentGroup", b =>
+                {
+                    b.HasOne("QuizApi.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("CreatedBy")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("FK_StudentGroups_Users_CreatedBy");
+
+                    b.HasOne("QuizApi.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("DeletedBy")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .HasConstraintName("FK_StudentGroups_Users_DeletedBy");
+                });
+
+            modelBuilder.Entity("QuizApi.Models.StudentGroupMember", b =>
+                {
+                    b.HasOne("QuizApi.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("AddedBy")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .HasConstraintName("FK_StudentGroupMembers_Users_AddedBy");
+
+                    b.HasOne("QuizApi.Models.StudentGroup", null)
+                        .WithMany()
+                        .HasForeignKey("GroupId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("FK_StudentGroupMembers_StudentGroups_GroupId");
+
+                    b.HasOne("QuizApi.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("RemovedBy")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .HasConstraintName("FK_StudentGroupMembers_Users_RemovedBy");
+
+                    b.HasOne("QuizApi.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("FK_StudentGroupMembers_Users_UserId");
                 });
 
             modelBuilder.Entity("QuizApi.Models.UserAnswer", b =>

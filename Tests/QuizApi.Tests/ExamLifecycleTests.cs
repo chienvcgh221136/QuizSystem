@@ -170,6 +170,7 @@ namespace QuizApi.Tests
                 );
             ";
             cmd.ExecuteNonQuery();
+            TestSqliteSchemaHelper.EnsureAssignmentSchema(connection);
             return connection;
         }
 
@@ -609,7 +610,8 @@ namespace QuizApi.Tests
 
             // Simulate elapsed time past 15-min limit + grace period, and Admin archives exam
             var trackedResult = await db.ExamResults.SingleAsync(r => r.ResultId == resultId);
-            trackedResult.StartTime = DateTime.Now.AddMinutes(-30);
+            trackedResult.StartTime = AppTimeHelper.NowVietnam().AddMinutes(-30);
+            trackedResult.EffectiveDeadline = trackedResult.StartTime.Value.AddMinutes(15);
             await db.SaveChangesAsync();
 
             await adminExamsCtrl.ArchiveExam(exam.ExamId);

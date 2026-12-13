@@ -20,5 +20,7 @@ namespace QuizApi.Models
         public decimal? Percentage { get; set; }
         public int? TimeLimitMinutes { get; set; }
         public int ExitCount { get; set; } = 0;
+        public int? AssignmentId { get; set; }
+        public DateTime? EffectiveDeadline { get; set; }
     }
 }
