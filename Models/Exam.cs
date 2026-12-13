@@ -14,6 +14,7 @@ namespace QuizApi.Models
         public int? TimeLimit { get; set; }
         public double? TotalScore { get; set; }
         public string? Status { get; set; }
+        public string AccessMode { get; set; } = "Public";
         public string? CreatedBy { get; set; }
         public DateTime? CreatedAt { get; set; }
         public int? ApprovedBy { get; set; }

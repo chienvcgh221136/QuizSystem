@@ -488,5 +488,6 @@ namespace QuizApi.Services.ExamAssistant
     {
         public string? DraftId { get; set; }
         public int? ExpectedRevision { get; set; }
+        public string? AccessMode { get; set; }
     }
 }

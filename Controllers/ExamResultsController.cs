@@ -3,6 +3,8 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using QuizApi.Models;
 using QuizApi.Services;
 using System;
@@ -22,15 +24,28 @@ namespace QuizApi.Controllers
         private readonly QuizDbContext _context;
         private readonly WrongQuestionService _wrongQuestionService;
         private readonly ILogger<ExamResultsController> _logger;
+        private readonly ExamSessionFinalizationService _finalizationService;
 
         public ExamResultsController(
             QuizDbContext context,
             WrongQuestionService wrongQuestionService,
             ILogger<ExamResultsController> logger)
+            : this(context, wrongQuestionService, logger, null)
+        {
+        }
+
+        [ActivatorUtilitiesConstructor]
+        public ExamResultsController(
+            QuizDbContext context,
+            WrongQuestionService wrongQuestionService,
+            ILogger<ExamResultsController> logger,
+            ExamSessionFinalizationService? finalizationService = null)
         {
             _context = context;
             _wrongQuestionService = wrongQuestionService;
             _logger = logger;
+            _finalizationService = finalizationService
+                ?? new ExamSessionFinalizationService(context, wrongQuestionService, NullLogger<ExamSessionFinalizationService>.Instance);
         }
 
         private bool TryGetCurrentUserId(out int userId)
@@ -62,7 +77,7 @@ namespace QuizApi.Controllers
         private void DetachFailedAttemptEntries()
         {
             var entries = _context.ChangeTracker.Entries()
-                .Where(e => (e.Entity is ExamResult || e.Entity is ExamSnapshotQuestion || e.Entity is UserAnswer)
+                .Where(e => (e.Entity is ExamResult || e.Entity is ExamSnapshotQuestion || e.Entity is UserAnswer || e.Entity is ExamResultAssignmentLink)
                             && (e.State == EntityState.Added || e.State == EntityState.Modified))
                 .ToList();
 
@@ -74,19 +89,7 @@ namespace QuizApi.Controllers
 
         private Task<ExamResult?> LockExamResultForUpdateAsync(int resultId, int userId, bool trackEntity)
         {
-            IQueryable<ExamResult> query = _context.Database.IsSqlServer()
-                ? _context.ExamResults.FromSqlInterpolated($@"
-                    SELECT *
-                    FROM dbo.ExamResults WITH (UPDLOCK, HOLDLOCK)
-                    WHERE ResultId = {resultId} AND UserId = {userId}")
-                : _context.ExamResults.Where(r => r.ResultId == resultId && r.UserId == userId);
-
-            if (!trackEntity)
-            {
-                query = query.AsNoTracking();
-            }
-
-            return query.FirstOrDefaultAsync();
+            return _finalizationService.LockExamResultForUpdateAsync(resultId, userId, trackEntity);
         }
 
         private static bool ValidateSubmitSnapshotIntegrity(
@@ -155,7 +158,7 @@ namespace QuizApi.Controllers
             return true;
         }
 
-        private const int SubmitGracePeriodSeconds = 60;
+        private const int SubmitGracePeriodSeconds = ExamTimingHelper.SubmitGracePeriodSeconds;
 
         private enum SubmitWindowClassification
         {
@@ -172,40 +175,13 @@ namespace QuizApi.Controllers
 
         private static bool TryEvaluateSubmitTime(
             ExamResult result,
+            Exam? exam,
             DateTime submitTime,
             out SubmitTimeEvaluation evaluation)
         {
             evaluation = default;
 
-            if (!result.StartTime.HasValue || !result.TimeLimitMinutes.HasValue || result.TimeLimitMinutes.Value <= 0)
-            {
-                return false;
-            }
-
-            var startTime = result.StartTime.Value;
-            var timeLimitMinutes = result.TimeLimitMinutes.Value;
-
-            long limitTicks = (long)timeLimitMinutes * TimeSpan.TicksPerMinute;
-            long graceTicks = (long)SubmitGracePeriodSeconds * TimeSpan.TicksPerSecond;
-
-            if (limitTicks > DateTime.MaxValue.Ticks - startTime.Ticks)
-            {
-                return false;
-            }
-
-            DateTime endTime;
-            DateTime graceEndTime;
-            try
-            {
-                endTime = startTime.AddTicks(limitTicks);
-                if (graceTicks > DateTime.MaxValue.Ticks - endTime.Ticks)
-                {
-                    return false;
-                }
-
-                graceEndTime = endTime.AddTicks(graceTicks);
-            }
-            catch (ArgumentOutOfRangeException)
+            if (!ExamTimingHelper.TryGetEffectiveEndAndGraceTime(result, exam, out var endTime, out var graceEndTime))
             {
                 return false;
             }
@@ -386,12 +362,7 @@ namespace QuizApi.Controllers
 
         private static int CalculateRemainingSeconds(ExamResult result, Exam? exam, DateTime serverTime)
         {
-            var startTime = result.StartTime ?? serverTime;
-            var timeLimitMinutes = result.TimeLimitMinutes ?? exam?.TimeLimit ?? 0;
-            if (timeLimitMinutes <= 0)
-                return 0;
-
-            return (int)Math.Max(0, Math.Floor((startTime.AddMinutes(timeLimitMinutes) - serverTime).TotalSeconds));
+            return ExamTimingHelper.CalculateRemainingSeconds(result, exam, serverTime);
         }
 
         private static ExamSessionResponse BuildExamSessionResponse(
@@ -402,10 +373,15 @@ namespace QuizApi.Controllers
             string message,
             List<SavedAnswerDto>? savedAnswers = null)
         {
-            var serverTime = DateTime.Now;
+            var serverTime = AppTimeHelper.NowVietnam();
             var startTime = result.StartTime ?? serverTime;
             var timeLimitMinutes = result.TimeLimitMinutes ?? exam?.TimeLimit ?? 0;
-            var remainingSeconds = CalculateRemainingSeconds(result, exam, serverTime);
+            bool hasWindow = ExamTimingHelper.TryGetEffectiveEndAndGraceTime(result, exam, out var effectiveEndTime, out var graceEndTime);
+            var remainingSeconds = hasWindow
+                ? (int)Math.Max(0, Math.Floor((effectiveEndTime - serverTime).TotalSeconds))
+                : 0;
+            bool inGracePeriod = hasWindow && serverTime > effectiveEndTime && serverTime <= graceEndTime;
+            bool isReadOnly = hasWindow && serverTime > effectiveEndTime;
 
             return new ExamSessionResponse
             {
@@ -413,6 +389,7 @@ namespace QuizApi.Controllers
                 Resumed = resumed,
                 ResultId = result.ResultId,
                 ExamId = result.ExamId,
+                AssignmentId = result.AssignmentId,
                 SnapshotVersion = result.SnapshotVersion,
                 ExitCount = result.ExitCount,
                 ExamInfo = new ExamSessionInfoDto
@@ -423,9 +400,12 @@ namespace QuizApi.Controllers
                     Category = exam?.Category,
                     TimeLimit = timeLimitMinutes
                 },
-                StartTime = startTime,
-                ServerTime = serverTime,
+                StartTime = AppTimeHelper.ToVietnamOffset(startTime),
+                ServerTime = AppTimeHelper.ToVietnamOffset(serverTime),
+                EffectiveDeadline = hasWindow ? AppTimeHelper.ToVietnamOffset(effectiveEndTime) : null,
                 RemainingSeconds = remainingSeconds,
+                IsReadOnly = isReadOnly,
+                InGracePeriod = inGracePeriod,
                 TotalQuestions = result.TotalQuestions ?? questions.Count,
                 Questions = questions,
                 SavedAnswers = savedAnswers ?? new List<SavedAnswerDto>()
@@ -488,13 +468,48 @@ namespace QuizApi.Controllers
             return Ok(BuildExamSessionResponse(result, exam, questions, resumed, message, savedAnswers));
         }
 
+        private async Task<List<ExamAssignment>> LoadActiveRecipientAssignmentsAsync(int examId, int userId)
+        {
+            return await (from r in _context.ExamAssignmentRecipients.AsNoTracking()
+                          join a in _context.ExamAssignments.AsNoTracking() on r.AssignmentId equals a.AssignmentId
+                          where r.UserId == userId
+                                && r.IsActive
+                                && a.ExamId == examId
+                                && a.IsActive
+                          select a)
+                .ToListAsync();
+        }
+
         [HttpPost("start")]
         public async Task<IActionResult> StartExam([FromBody] StartExamRequest? request)
         {
             try
             {
+                // (1) Xác thực User.IsActive == true và Role == "User" (Admin preview bị từ chối 403 ADMIN_PREVIEW_READONLY)
                 if (!TryGetCurrentUserId(out int userId))
                     return Unauthorized(new { message = "Thông tin xác thực không hợp lệ." });
+
+                var currentUser = await _context.Users
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(u => u.UserId == userId);
+
+                if (currentUser == null || currentUser.IsActive != true)
+                {
+                    return StatusCode(StatusCodes.Status403Forbidden, new
+                    {
+                        message = "Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+                        code = "ACCOUNT_INACTIVE"
+                    });
+                }
+
+                if (User.IsInRole("Admin") || !string.Equals(currentUser.Role, "User", StringComparison.OrdinalIgnoreCase))
+                {
+                    return StatusCode(StatusCodes.Status403Forbidden, new
+                    {
+                        message = "Tài khoản Quản trị viên chỉ hỗ trợ xem trước, không thể tạo lượt thi chính thức.",
+                        code = "ADMIN_PREVIEW_READONLY"
+                    });
+                }
 
                 if (request == null || request.ExamId <= 0)
                     return BadRequest(new { message = "ExamId không hợp lệ." });
@@ -502,9 +517,8 @@ namespace QuizApi.Controllers
                 var exam = await _context.Exams
                     .AsNoTracking()
                     .FirstOrDefaultAsync(e => e.ExamId == request.ExamId);
-                if (exam == null)
-                    return NotFound(new { message = "Không tìm thấy đề thi." });
 
+                // (2)-(4) Tìm ExamResult hiện có của (ExamId, UserId) TRƯỚC khi kiểm tra Published/AccessMode/recipient/lịch
                 var existing = await _context.ExamResults
                     .AsNoTracking()
                     .FirstOrDefaultAsync(r => r.ExamId == request.ExamId && r.UserId == userId);
@@ -548,13 +562,54 @@ namespace QuizApi.Controllers
                     });
                 }
 
-                // Chỉ kiểm tra trạng thái Published khi bắt đầu lượt thi MỚI (người đã có phiên In_Progress vẫn được resume)
-                bool isAdmin = User.IsInRole("Admin");
-                if (!isAdmin && exam.Status != "Published")
+                // (5) Chỉ khi chưa có ExamResult mới kiểm tra tồn tại đề, Published, TimeLimit > 0, quyền nhận đề và lịch Open
+                if (exam == null)
+                    return NotFound(new { message = "Không tìm thấy đề thi." });
+
+                if (exam.Status != "Published")
                     return BadRequest(new { message = "Đề thi này chưa được công bố." });
 
                 if (!exam.TimeLimit.HasValue || exam.TimeLimit.Value <= 0)
                     return BadRequest(new { message = "Thời gian làm bài của đề thi không hợp lệ." });
+
+                bool isAssignedMode = string.Equals(exam.AccessMode, "Assigned", StringComparison.OrdinalIgnoreCase);
+                if (isAssignedMode)
+                {
+                    var preNow = AppTimeHelper.NowVietnam();
+                    var activeUserAssignments = await LoadActiveRecipientAssignmentsAsync(exam.ExamId, userId);
+                    var preAggregated = ExamAssignmentQueryHelper.AggregateForUser(activeUserAssignments, exam.TimeLimit, preNow);
+
+                    if (preAggregated.AvailabilityStatus == "None")
+                    {
+                        return StatusCode(StatusCodes.Status403Forbidden, new
+                        {
+                            message = "Bạn không có quyền truy cập đề thi này.",
+                            code = "EXAM_NOT_ASSIGNED"
+                        });
+                    }
+
+                    if (preAggregated.AvailabilityStatus == "Upcoming")
+                    {
+                        return StatusCode(StatusCodes.Status403Forbidden, new
+                        {
+                            message = "Đề thi chưa đến giờ mở.",
+                            code = "EXAM_NOT_OPEN_YET",
+                            openAt = AppTimeHelper.ToVietnamOffset(preAggregated.DisplayOpenAt),
+                            serverTime = AppTimeHelper.ToVietnamOffset(preNow)
+                        });
+                    }
+
+                    if (preAggregated.AvailabilityStatus == "Overdue")
+                    {
+                        return StatusCode(StatusCodes.Status403Forbidden, new
+                        {
+                            message = "Đã quá hạn nộp bài, bạn không thể bắt đầu lượt thi mới.",
+                            code = "EXAM_OVERDUE",
+                            dueAt = AppTimeHelper.ToVietnamOffset(preAggregated.DisplayDueAt),
+                            serverTime = AppTimeHelper.ToVietnamOffset(preNow)
+                        });
+                    }
+                }
 
                 // Kiểm tra toàn bộ câu hỏi nguồn trước khi mở transaction ghi dữ liệu
                 var examQuestionCount = await _context.ExamQuestions
@@ -637,7 +692,52 @@ namespace QuizApi.Controllers
                 using var transaction = await _context.Database.BeginTransactionAsync();
                 try
                 {
-                    var startedAt = DateTime.Now;
+                    var startedAt = AppTimeHelper.NowVietnam();
+                    var durationEnd = startedAt.AddMinutes(exam.TimeLimit.Value);
+                    DateTime effectiveDeadline = durationEnd;
+                    int? representativeAssignmentId = null;
+                    var effectiveAssignments = new List<ExamAssignment>();
+
+                    if (isAssignedMode)
+                    {
+                        var txAssignments = await LoadActiveRecipientAssignmentsAsync(exam.ExamId, userId);
+                        var txAggregated = ExamAssignmentQueryHelper.AggregateForUser(txAssignments, exam.TimeLimit, startedAt);
+
+                        if (txAggregated.AvailabilityStatus != "Open")
+                        {
+                            await transaction.RollbackAsync();
+                            return txAggregated.AvailabilityStatus switch
+                            {
+                                "Upcoming" => StatusCode(StatusCodes.Status403Forbidden, new
+                                {
+                                    message = "Đề thi chưa đến giờ mở.",
+                                    code = "EXAM_NOT_OPEN_YET",
+                                    openAt = AppTimeHelper.ToVietnamOffset(txAggregated.DisplayOpenAt),
+                                    serverTime = AppTimeHelper.ToVietnamOffset(startedAt)
+                                }),
+                                "Overdue" => StatusCode(StatusCodes.Status403Forbidden, new
+                                {
+                                    message = "Đã quá hạn nộp bài, bạn không thể bắt đầu lượt thi mới.",
+                                    code = "EXAM_OVERDUE",
+                                    dueAt = AppTimeHelper.ToVietnamOffset(txAggregated.DisplayDueAt),
+                                    serverTime = AppTimeHelper.ToVietnamOffset(startedAt)
+                                }),
+                                _ => StatusCode(StatusCodes.Status403Forbidden, new
+                                {
+                                    message = "Bạn không có quyền truy cập đề thi này.",
+                                    code = "EXAM_NOT_ASSIGNED"
+                                })
+                            };
+                        }
+
+                        effectiveAssignments = txAggregated.EffectiveAssignments;
+                        representativeAssignmentId = txAggregated.RepresentativeAssignment?.AssignmentId;
+                        if (txAggregated.EffectiveDueAt.HasValue && txAggregated.EffectiveDueAt.Value < durationEnd)
+                        {
+                            effectiveDeadline = txAggregated.EffectiveDueAt.Value;
+                        }
+                    }
+
                     var result = new ExamResult
                     {
                         ExamId = exam.ExamId,
@@ -647,11 +747,27 @@ namespace QuizApi.Controllers
                         SnapshotVersion = 0,
                         ScoringVersion = "SCALE10_V1",
                         TotalQuestions = orderedQuestions.Count,
-                        TimeLimitMinutes = exam.TimeLimit
+                        TimeLimitMinutes = exam.TimeLimit.Value,
+                        AssignmentId = representativeAssignmentId,
+                        EffectiveDeadline = effectiveDeadline
                     };
 
                     _context.ExamResults.Add(result);
                     await _context.SaveChangesAsync();
+
+                    // Chốt bất biến liên kết kết quả với toàn bộ các đợt giao đang Open (ExamResultAssignmentLinks)
+                    if (effectiveAssignments.Count > 0)
+                    {
+                        foreach (var a in effectiveAssignments)
+                        {
+                            _context.ExamResultAssignmentLinks.Add(new ExamResultAssignmentLink
+                            {
+                                ResultId = result.ResultId,
+                                AssignmentId = a.AssignmentId,
+                                CreatedAt = startedAt
+                            });
+                        }
+                    }
 
                     var snapshots = new List<ExamSnapshotQuestion>(orderedQuestions.Count);
                     for (int i = 0; i < orderedQuestions.Count; i++)
@@ -807,7 +923,7 @@ namespace QuizApi.Controllers
                     return Conflict(new
                     {
                         message = "Phiên làm bài đã kết thúc.",
-                        code = "EXAM_ALREADY_SUBMITTED",
+                        code = result.Status == "Expired" ? "EXAM_EXPIRED" : "EXAM_ALREADY_SUBMITTED",
                         resultId = result.ResultId,
                         status = result.Status
                     });
@@ -827,6 +943,22 @@ namespace QuizApi.Controllers
                 var exam = await _context.Exams
                     .AsNoTracking()
                     .FirstOrDefaultAsync(e => e.ExamId == result.ExamId);
+
+                var now = AppTimeHelper.NowVietnam();
+                if (ExamTimingHelper.TryGetEffectiveEndAndGraceTime(result, exam, out _, out var graceEndTime)
+                    && now > graceEndTime)
+                {
+                    // Quá GraceEndTime -> chốt thụ động Expired idempotent và trả trạng thái đã hoàn tất để FE điều hướng sang kết quả
+                    var outcome = await _finalizationService.TryFinalizeExpiredSessionAsync(result.ResultId, userId, now);
+                    var finalStatus = outcome.FinalStatus ?? "Expired";
+                    return Conflict(new
+                    {
+                        message = "Phiên làm bài đã hết thời gian và được hệ thống chốt kết quả.",
+                        code = finalStatus == "Expired" ? "EXAM_EXPIRED" : "EXAM_ALREADY_SUBMITTED",
+                        resultId = result.ResultId,
+                        status = finalStatus
+                    });
+                }
 
                 return await LoadExistingSnapshotSessionAsync(
                     result, exam, resumed: true, "Khôi phục phiên làm bài thành công.");
@@ -881,23 +1013,23 @@ namespace QuizApi.Controllers
                 }
 
                 Exam? exam = null;
-                if (!result.TimeLimitMinutes.HasValue)
+                if (!result.EffectiveDeadline.HasValue && !result.TimeLimitMinutes.HasValue)
                 {
                     exam = await _context.Exams
                         .AsNoTracking()
                         .FirstOrDefaultAsync(e => e.ExamId == result.ExamId);
                 }
 
-                var serverTime = DateTime.Now;
-                var remainingSeconds = CalculateRemainingSeconds(result, exam, serverTime);
-                if (remainingSeconds <= 0)
+                var serverTime = AppTimeHelper.NowVietnam();
+                if (!ExamTimingHelper.TryGetEffectiveEndTime(result, exam, out var effectiveEndTime)
+                    || serverTime > effectiveEndTime)
                 {
                     return Conflict(new
                     {
                         message = "Đã hết thời gian làm bài.",
                         code = "EXAM_TIME_EXPIRED",
                         resultId = result.ResultId,
-                        serverTime,
+                        serverTime = AppTimeHelper.ToVietnamOffset(serverTime),
                         remainingSeconds = 0
                     });
                 }
@@ -1032,7 +1164,21 @@ namespace QuizApi.Controllers
                             });
                         }
 
-                        var savedAt = DateTime.Now;
+                        var savedAt = AppTimeHelper.NowVietnam();
+                        if (!ExamTimingHelper.TryGetEffectiveEndTime(lockedResult, exam, out var lockedEndTime)
+                            || savedAt > lockedEndTime)
+                        {
+                            await transaction.RollbackAsync();
+                            return Conflict(new
+                            {
+                                message = "Đã hết thời gian làm bài.",
+                                code = "EXAM_TIME_EXPIRED",
+                                resultId = lockedResult.ResultId,
+                                serverTime = AppTimeHelper.ToVietnamOffset(savedAt),
+                                remainingSeconds = 0
+                            });
+                        }
+
                         var existingMap = await _context.UserAnswers
                             .Where(ua => ua.ResultId == resultId && questionIds.Contains(ua.QuestionId))
                             .ToDictionaryAsync(ua => ua.QuestionId);
@@ -1090,7 +1236,7 @@ namespace QuizApi.Controllers
                     });
                 }
 
-                var responseTime = DateTime.Now;
+                var responseTime = AppTimeHelper.NowVietnam();
                 var remainingAfterSave = CalculateRemainingSeconds(lockedResult ?? result, exam, responseTime);
 
                 return Ok(new SaveAnswersResponse
@@ -1099,7 +1245,7 @@ namespace QuizApi.Controllers
                     ResultId = resultId,
                     SavedCount = normalizedItems.Count,
                     TotalAnswered = totalAnswered,
-                    ServerTime = responseTime,
+                    ServerTime = AppTimeHelper.ToVietnamOffset(responseTime),
                     RemainingSeconds = remainingAfterSave
                 });
             }
@@ -1155,7 +1301,15 @@ namespace QuizApi.Controllers
                 }), default, string.Empty, submitNow);
             }
 
-            if (!TryEvaluateSubmitTime(result, submitNow, out var timeEvaluation))
+            Exam? examForTiming = null;
+            if (!result.EffectiveDeadline.HasValue && !result.TimeLimitMinutes.HasValue)
+            {
+                examForTiming = await _context.Exams
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(e => e.ExamId == result.ExamId);
+            }
+
+            if (!TryEvaluateSubmitTime(result, examForTiming, submitNow, out var timeEvaluation))
             {
                 return (false, StatusCode(500, new
                 {
@@ -1168,9 +1322,11 @@ namespace QuizApi.Controllers
             var submitTime = timeEvaluation.SubmitTime;
             var submitClassification = timeEvaluation.Classification;
 
-            // Quá Grace Period: bỏ qua toàn bộ payload mới, chỉ dùng dữ liệu Autosave trong DB
+            // Quy tắc 4.5.A & 4.5.C: Sau EffectiveEndTime (cả Grace Period lẫn Expired),
+            // BỎ QUA toàn bộ payload đáp án mới, chỉ chấm từ UserAnswers đã lưu trong DB.
+            bool allowAnswerPayload = submitClassification == SubmitWindowClassification.SubmittedWithinTime;
             Dictionary<int, string?> submittedAnswersMap;
-            if (submitClassification == SubmitWindowClassification.Expired)
+            if (!allowAnswerPayload)
             {
                 submittedAnswersMap = new Dictionary<int, string?>();
             }
@@ -1198,7 +1354,7 @@ namespace QuizApi.Controllers
                 existingAnswers.TryGetValue(snapshot.QuestionId, out var existingUa);
 
                 string? payloadOption = null;
-                bool hasSubmittedOverride = submitClassification != SubmitWindowClassification.Expired
+                bool hasSubmittedOverride = allowAnswerPayload
                     && submittedAnswersMap.TryGetValue(snapshot.QuestionId, out payloadOption);
 
                 string? selectedOption;
@@ -1312,13 +1468,26 @@ namespace QuizApi.Controllers
                     .Select(e => new { e.Title, e.TimeLimit })
                     .FirstOrDefaultAsync();
 
-                var remainingSeconds = CalculateRemainingSeconds(
-                    active,
-                    exam == null ? null : new Exam { TimeLimit = exam.TimeLimit },
-                    DateTime.Now);
-
-                if (remainingSeconds <= 0)
+                var now = AppTimeHelper.NowVietnam();
+                var examStub = exam == null ? null : new Exam { TimeLimit = exam.TimeLimit };
+                if (!ExamTimingHelper.TryGetEffectiveEndAndGraceTime(active, examStub, out var effectiveEndTime, out var graceEndTime))
+                {
                     return Ok(new { hasActiveSession = false });
+                }
+
+                if (now > graceEndTime)
+                {
+                    // Chốt thụ động Expired theo cơ chế idempotent
+                    await _finalizationService.TryFinalizeExpiredSessionAsync(active.ResultId, userId, now);
+                    return Ok(new
+                    {
+                        hasActiveSession = false,
+                        expiredResultId = active.ResultId
+                    });
+                }
+
+                int remainingSeconds = (int)Math.Max(0, Math.Floor((effectiveEndTime - now).TotalSeconds));
+                bool inGracePeriod = now > effectiveEndTime && now <= graceEndTime;
 
                 return Ok(new
                 {
@@ -1327,7 +1496,11 @@ namespace QuizApi.Controllers
                     examId = active.ExamId,
                     examTitle = exam?.Title,
                     exitCount = active.ExitCount,
-                    remainingSeconds
+                    remainingSeconds,
+                    isReadOnly = inGracePeriod,
+                    inGracePeriod,
+                    effectiveDeadline = AppTimeHelper.ToVietnamOffset(effectiveEndTime),
+                    serverTime = AppTimeHelper.ToVietnamOffset(now)
                 });
             }
             catch (Exception ex)
@@ -1350,7 +1523,7 @@ namespace QuizApi.Controllers
 
                 for (int attempt = 1; attempt <= WrongQuestionService.MaxConcurrencyAttempts; attempt++)
                 {
-                    var exitNow = DateTime.Now;
+                    var exitNow = AppTimeHelper.NowVietnam();
                     await using var transaction = await _context.Database.BeginTransactionAsync();
                     try
                     {
@@ -1382,8 +1555,17 @@ namespace QuizApi.Controllers
                         {
                             if (request?.Answers != null && request.Answers.Count > 0 && result.SnapshotVersion == 1)
                             {
-                                var withinTime = TryEvaluateSubmitTime(result, exitNow, out var eval)
-                                    && eval.Classification != SubmitWindowClassification.Expired;
+                                Exam? exitExam = null;
+                                if (!result.EffectiveDeadline.HasValue && !result.TimeLimitMinutes.HasValue)
+                                {
+                                    exitExam = await _context.Exams
+                                        .AsNoTracking()
+                                        .FirstOrDefaultAsync(e => e.ExamId == result.ExamId);
+                                }
+
+                                // Quy tắc 4.5.A: chỉ lưu nháp đáp án mới khi now <= EffectiveEndTime
+                                var withinTime = TryEvaluateSubmitTime(result, exitExam, exitNow, out var eval)
+                                    && eval.Classification == SubmitWindowClassification.SubmittedWithinTime;
 
                                 if (withinTime)
                                 {
@@ -1506,7 +1688,7 @@ namespace QuizApi.Controllers
 
                 for (int attempt = 1; attempt <= WrongQuestionService.MaxConcurrencyAttempts; attempt++)
                 {
-                    var submitNow = DateTime.Now;
+                    var submitNow = AppTimeHelper.NowVietnam();
                     ExamResult? result;
 
                     await using var transaction = await _context.Database.BeginTransactionAsync();
@@ -2044,12 +2226,16 @@ namespace QuizApi.Controllers
         public bool Resumed { get; set; }
         public int ResultId { get; set; }
         public int ExamId { get; set; }
+        public int? AssignmentId { get; set; }
         public int SnapshotVersion { get; set; }
         public int ExitCount { get; set; }
         public ExamSessionInfoDto ExamInfo { get; set; } = new();
-        public DateTime StartTime { get; set; }
-        public DateTime ServerTime { get; set; }
+        public DateTimeOffset StartTime { get; set; }
+        public DateTimeOffset ServerTime { get; set; }
+        public DateTimeOffset? EffectiveDeadline { get; set; }
         public int RemainingSeconds { get; set; }
+        public bool IsReadOnly { get; set; }
+        public bool InGracePeriod { get; set; }
         public int TotalQuestions { get; set; }
         public List<ExamSessionQuestionDto> Questions { get; set; } = new();
         public List<SavedAnswerDto> SavedAnswers { get; set; } = new();
@@ -2099,7 +2285,7 @@ namespace QuizApi.Controllers
         public int ResultId { get; set; }
         public int SavedCount { get; set; }
         public int TotalAnswered { get; set; }
-        public DateTime ServerTime { get; set; }
+        public DateTimeOffset ServerTime { get; set; }
         public int RemainingSeconds { get; set; }
     }
 }

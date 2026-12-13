@@ -40,17 +40,38 @@ namespace QuizApi.Controllers
 
         private readonly QuizDbContext _context;
         private readonly ILogger<UsersController> _logger;
+        private readonly ExamAssignmentSyncService _syncService;
 
         public UsersController(QuizDbContext context)
-            : this(context, NullLogger<UsersController>.Instance)
+            : this(context, NullLogger<UsersController>.Instance, null)
         {
         }
 
         [ActivatorUtilitiesConstructor]
-        public UsersController(QuizDbContext context, ILogger<UsersController> logger)
+        public UsersController(QuizDbContext context, ILogger<UsersController> logger, ExamAssignmentSyncService? syncService = null)
         {
             _context = context;
             _logger = logger ?? NullLogger<UsersController>.Instance;
+            _syncService = syncService ?? new ExamAssignmentSyncService(context);
+        }
+
+        private async Task<int?> ResolveCurrentAdminUserIdAsync()
+        {
+            var idClaim = User?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (int.TryParse(idClaim, out int userId) && userId > 0)
+            {
+                bool exists = await _context.Users.AsNoTracking().AnyAsync(u => u.UserId == userId);
+                if (exists) return userId;
+            }
+
+            var username = User?.Identity?.Name;
+            if (!string.IsNullOrWhiteSpace(username))
+            {
+                var user = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Username == username);
+                if (user != null) return user.UserId;
+            }
+
+            return null;
         }
 
         [HttpGet]
@@ -63,6 +84,7 @@ namespace QuizApi.Controllers
                     u.FullName,
                     u.Email,
                     u.Role,
+                    IsActive = u.IsActive == true,
                     u.CreatedAt
                 })
                 .ToListAsync();
@@ -78,6 +100,7 @@ namespace QuizApi.Controllers
                     u.FullName,
                     u.Email,
                     u.Role,
+                    IsActive = u.IsActive == true,
                     u.CreatedAt
                 })
                 .FirstOrDefaultAsync(u => u.UserId == id);
@@ -122,27 +145,75 @@ namespace QuizApi.Controllers
         {
             if (id != user.UserId) return BadRequest();
 
-            var existing = await _context.Users.FindAsync(id);
-            if (existing == null) return NotFound();
+            var adminId = await ResolveCurrentAdminUserIdAsync();
 
-            user.FullName = user.FullName?.Trim();
-            user.Email = user.Email?.Trim();
-
-            existing.FullName = user.FullName;
-            existing.Email = user.Email;
-            existing.Role = user.Role;
-            if(!string.IsNullOrEmpty(user.PasswordHash))
-                existing.PasswordHash = BCrypt.Net.BCrypt.HashPassword(user.PasswordHash);
-            if (user.IsActive.HasValue)
-                existing.IsActive = user.IsActive;
-            try { await _context.SaveChangesAsync(); }
-            catch (DbUpdateConcurrencyException) { if (!UserExists(id)) return NotFound(); else throw; }
-            catch (DbUpdateException ex)
+            for (int attempt = 1; attempt <= ExamAssignmentSyncService.MaxConcurrencyAttempts; attempt++)
             {
-                return BadRequest(new { message = "Không thể cập nhật người dùng. Dữ liệu không hợp lệ.", error = ex.InnerException?.Message ?? ex.Message });
+                var now = AppTimeHelper.NowVietnam();
+                await using var transaction = await _context.Database.BeginTransactionAsync();
+                try
+                {
+                    var existing = await _context.Users.FindAsync(id);
+                    if (existing == null)
+                    {
+                        await transaction.RollbackAsync();
+                        return NotFound();
+                    }
+
+                    bool wasActive = existing.IsActive == true;
+                    bool nextActive = user.IsActive ?? wasActive;
+
+                    user.FullName = user.FullName?.Trim();
+                    user.Email = user.Email?.Trim();
+
+                    existing.FullName = user.FullName;
+                    existing.Email = user.Email;
+                    existing.Role = user.Role;
+                    if (!string.IsNullOrEmpty(user.PasswordHash))
+                        existing.PasswordHash = BCrypt.Net.BCrypt.HashPassword(user.PasswordHash);
+                    if (user.IsActive.HasValue)
+                        existing.IsActive = user.IsActive;
+
+                    await _context.SaveChangesAsync();
+
+                    // Đồng bộ quyền nhận đề khi thay đổi trạng thái kích hoạt tài khoản (Section 4.4.B mục 7)
+                    if (wasActive && !nextActive)
+                    {
+                        await _syncService.RevokeActiveRecipientsForDeactivatedUserAsync(id, adminId, now);
+                    }
+                    else if (!wasActive && nextActive && string.Equals(existing.Role, "User", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await _syncService.SyncAssignmentsForReactivatedUserAsync(id, adminId, now);
+                    }
+
+                    await transaction.CommitAsync();
+                    return NoContent();
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    await transaction.RollbackAsync();
+                    if (!UserExists(id)) return NotFound();
+                    throw;
+                }
+                catch (Exception ex) when (attempt < ExamAssignmentSyncService.MaxConcurrencyAttempts && ExamAssignmentSyncService.IsRetryableConcurrencyException(ex))
+                {
+                    await transaction.RollbackAsync();
+                    _context.ChangeTracker.Clear();
+                    await Task.Delay(Random.Shared.Next(20, 51));
+                }
+                catch (DbUpdateException ex)
+                {
+                    await transaction.RollbackAsync();
+                    return BadRequest(new { message = "Không thể cập nhật người dùng. Dữ liệu không hợp lệ.", error = ex.InnerException?.Message ?? ex.Message });
+                }
+                catch
+                {
+                    await transaction.RollbackAsync();
+                    throw;
+                }
             }
 
-            return NoContent();
+            return StatusCode(500, new { message = "Không thể cập nhật người dùng do xung đột đồng thời. Vui lòng thử lại." });
         }
 
         [HttpDelete("{id}")]
@@ -150,6 +221,26 @@ namespace QuizApi.Controllers
         {
             var user = await _context.Users.FindAsync(id);
             if (user == null) return NotFound();
+
+            // Quy tắc 4.4.B mục 7: chặn 409 Conflict nếu user có bất kỳ lịch sử/tham chiếu NO ACTION mới nào
+            bool hasNoActionReferences =
+                await _context.StudentGroups.AsNoTracking().AnyAsync(g => g.CreatedBy == id || g.DeletedBy == id)
+                || await _context.StudentGroupMembers.AsNoTracking().AnyAsync(m => m.UserId == id || m.AddedBy == id || m.RemovedBy == id)
+                || await _context.ExamAssignments.AsNoTracking().AnyAsync(a => a.CreatedBy == id || a.CancelledBy == id)
+                || await _context.ExamAssignmentTargets.AsNoTracking().AnyAsync(t => t.UserId == id)
+                || await _context.ExamAssignmentRecipients.AsNoTracking().AnyAsync(r => r.UserId == id)
+                || await _context.ExamAssignmentRecipientHistory.AsNoTracking().AnyAsync(h => h.ChangedBy == id)
+                || await _context.ExamResultAssignmentLinks.AsNoTracking()
+                    .AnyAsync(l => _context.ExamResults.Any(r => r.ResultId == l.ResultId && r.UserId == id));
+
+            if (hasNoActionReferences)
+            {
+                return Conflict(new
+                {
+                    message = "Không thể xóa vĩnh viễn tài khoản vì đã phát sinh lịch sử nhóm học viên hoặc giao đề thi. Vui lòng vô hiệu hóa tài khoản (IsActive = false) thay vì xóa.",
+                    code = "USER_HAS_ASSIGNMENT_HISTORY"
+                });
+            }
 
             await using var transaction = await _context.Database.BeginTransactionAsync();
             try

@@ -283,17 +283,20 @@ namespace QuizApi.Controllers
                     .Select(e => new { e.Title, e.TimeLimit })
                     .FirstOrDefaultAsync();
 
-                var serverNow = DateTime.Now;
-                var startTime = active.StartTime ?? serverNow;
-                var timeLimitMinutes = active.TimeLimitMinutes ?? exam?.TimeLimit ?? 0;
-                var remainingSeconds = timeLimitMinutes > 0
-                    ? (int)Math.Max(0, Math.Floor((startTime.AddMinutes(timeLimitMinutes) - serverNow).TotalSeconds))
-                    : 0;
-
-                if (remainingSeconds <= 0)
+                var serverNow = AppTimeHelper.NowVietnam();
+                var examStub = exam == null ? null : new Exam { TimeLimit = exam.TimeLimit };
+                if (!ExamTimingHelper.TryGetEffectiveEndAndGraceTime(active, examStub, out var effectiveEndTime, out var graceEndTime))
                 {
                     return null;
                 }
+
+                if (serverNow > graceEndTime)
+                {
+                    return null;
+                }
+
+                var remainingSeconds = (int)Math.Max(0, Math.Floor((effectiveEndTime - serverNow).TotalSeconds));
+                bool inGracePeriod = serverNow > effectiveEndTime && serverNow <= graceEndTime;
 
                 return new
                 {
@@ -301,7 +304,9 @@ namespace QuizApi.Controllers
                     examId = active.ExamId,
                     examTitle = exam?.Title,
                     exitCount = active.ExitCount,
-                    remainingSeconds
+                    remainingSeconds,
+                    isReadOnly = inGracePeriod,
+                    inGracePeriod
                 };
             }
             catch (DbException)

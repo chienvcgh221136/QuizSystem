@@ -36,7 +36,24 @@ namespace QuizApi.Controllers
                         && _context.Exams.Any(e =>
                             e.ExamId == n.TargetId.Value
                             && e.Status == "Published"
-                            && e.ApprovedAt != null))));
+                            && e.ApprovedAt != null
+                            && (
+                                // Nhánh 1: Thông báo gắn với đợt giao cụ thể -> độc lập với Exam.AccessMode, bắt buộc đợt & recipient đều active
+                                (n.AssignmentId != null
+                                    && userId != null
+                                    && _context.ExamAssignments.Any(a =>
+                                        a.AssignmentId == n.AssignmentId.Value
+                                        && a.ExamId == e.ExamId
+                                        && a.IsActive)
+                                    && _context.ExamAssignmentRecipients.Any(r =>
+                                        r.AssignmentId == n.AssignmentId.Value
+                                        && r.UserId == userId.Value
+                                        && r.IsActive))
+                                ||
+                                // Nhánh 2: Thông báo không gắn đợt giao (broadcast) -> chỉ hiển thị khi đề ở chế độ Public
+                                (n.AssignmentId == null
+                                    && e.AccessMode == "Public")
+                            )))));
         }
 
         [HttpGet]

@@ -168,6 +168,7 @@ namespace QuizApi.Tests
                 );
             ";
             cmd.ExecuteNonQuery();
+            TestSqliteSchemaHelper.EnsureAssignmentSchema(connection);
             return connection;
         }
 

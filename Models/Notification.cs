@@ -18,9 +18,11 @@ namespace QuizApi.Models
 
         public int? TargetId { get; set; }
 
+        public int? AssignmentId { get; set; }
+
         public bool IsRead { get; set; } = false;
 
-        public DateTime CreatedAt { get; set; } = DateTime.Now;
+        public DateTime CreatedAt { get; set; } = QuizApi.Services.AppTimeHelper.NowVietnam();
 
         public int? UserId { get; set; }
     }
