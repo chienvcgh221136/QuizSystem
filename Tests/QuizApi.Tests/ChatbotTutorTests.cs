@@ -658,7 +658,8 @@ namespace QuizApi.Tests
 
             var sysPrompt = groq.CapturedCalls.Single().SystemPrompt;
             Assert.Contains("SQL: 1 câu sai chưa thuộc", sysPrompt);
-            Assert.Contains($"[PRACTICE_Q#{sqlQuestion.QuestionId} | Môn: SQL | Mức: Trung cấp]", sysPrompt);
+            Assert.Contains("Câu ôn tập 1 (Môn: SQL | Mức: Trung cấp):", sysPrompt);
+            Assert.DoesNotContain($"PRACTICE_Q#{sqlQuestion.QuestionId}", sysPrompt);
             Assert.Contains("Đáp án đúng (GIẤU cho tới khi học viên trả lời): B", sysPrompt);
         }
 
@@ -1098,6 +1099,92 @@ namespace QuizApi.Tests
             }
             var remaining = await db.ChatMessages.SingleAsync();
             Assert.Equal("Câu hỏi phiên 1", remaining.UserMessage);
+        }
+
+        [Fact]
+        public async Task Tutor_AndStream_AndHistory_SanitizeInternalTagsWithoutBreakingCards()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "student_sanitize",
+                PasswordHash = "hash",
+                FullName = "Student Sanitize",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+            await db.SaveChangesAsync();
+
+            // 1. Kiểm tra SanitizeTutorOutput trực tiếp với nhiều thẻ nội bộ & giữ nguyên thẻ CARD_EXAM / CARD_RESULT
+            var rawMixed = "Bạn có thể luyện lại câu này trong kho flashcard [PRACTICE_Q#131].\n" +
+                           "Theo [NGUỒN_GIẢNG_BÀI]: đáp án là A [ResultId=99] ([PRACTICE_Q#131 | Môn: C# | Mức: Cao cấp]).\n" +
+                           "<student_memory>Nhớ ôn kỹ nhé!</student_memory>\n" +
+                           "[CARD_EXAM|5|Đề C# Trung cấp|C#]\n" +
+                           "[CARD_RESULT|12|Đề SQL|SQL]";
+            var cleaned = ChatbotController.SanitizeTutorOutput(rawMixed);
+            Assert.DoesNotContain("PRACTICE_Q", cleaned);
+            Assert.DoesNotContain("NGUỒN_GIẢNG_BÀI", cleaned);
+            Assert.DoesNotContain("ResultId=", cleaned);
+            Assert.DoesNotContain("student_memory", cleaned);
+            Assert.Contains("Bạn có thể luyện lại câu này trong kho flashcard.", cleaned);
+            Assert.Contains("Theo đáp án là A.", cleaned);
+            Assert.Contains("Nhớ ôn kỹ nhé!", cleaned);
+            Assert.Contains("[CARD_EXAM|5|Đề C# Trung cấp|C#]", cleaned);
+            Assert.Contains("[CARD_RESULT|12|Đề SQL|SQL]", cleaned);
+
+            // 2. TutorStream: thẻ [PRACTICE_Q#131] bị tách ngang nhiều chunk SSE -> không lọt ra delta, done hay DB
+            using var bodyStream = new MemoryStream();
+            var fakeTutor = new FakeGroqTutorClient
+            {
+                ChunksToYield = new List<string>
+                {
+                    "Bạn có thể luyện lại câu này trong kho flashcard ",
+                    "[PRAC",
+                    "TICE_Q#",
+                    "131]",
+                    " nhé!\n",
+                    "[CARD_EXAM|7|Đề C#|C#]"
+                }
+            };
+            var streamCtrl = CreateController(
+                db,
+                new FakeGroqChatClient(),
+                student.UserId,
+                student.Username,
+                tutorClient: fakeTutor,
+                responseBody: bodyStream);
+
+            await streamCtrl.TutorStream(new ChatRequest { Message = "Ôn lại câu sai" });
+            bodyStream.Position = 0;
+            var rawSse = new StreamReader(bodyStream, Encoding.UTF8).ReadToEnd();
+            Assert.DoesNotContain("PRACTICE_Q", rawSse);
+            Assert.DoesNotContain("#131", rawSse);
+            Assert.Contains("[CARD_EXAM|7|Đề C#|C#]", rawSse);
+
+            var savedStream = await db.ChatMessages.SingleAsync();
+            Assert.DoesNotContain("PRACTICE_Q", savedStream.AiResponse);
+            Assert.Equal("Bạn có thể luyện lại câu này trong kho flashcard nhé!\n[CARD_EXAM|7|Đề C#|C#]", savedStream.AiResponse);
+
+            // 3. GetTutorHistory: tự làm sạch cả bản ghi cũ từng lỡ lưu thẻ nội bộ trong DB
+            db.ChatMessages.Add(new ChatMessage
+            {
+                Username = student.Username,
+                UserMessage = "Câu cũ",
+                AiResponse = "Luyện lại trong flashcard [PRACTICE_Q#131] nhé!",
+                SentAt = DateTime.UtcNow.AddSeconds(1),
+                Metadata = ChatbotController.TutorChatMetadata
+            });
+            await db.SaveChangesAsync();
+
+            var histCtrl = CreateController(db, new FakeGroqChatClient(), student.UserId, student.Username);
+            var histRes = Assert.IsType<OkObjectResult>(await histCtrl.GetTutorHistory());
+            using var histDoc = JsonDocument.Parse(JsonSerializer.Serialize(histRes.Value));
+            var lastAiText = histDoc.RootElement.GetProperty("messages").EnumerateArray().Last().GetProperty("text").GetString();
+            Assert.Equal("Luyện lại trong flashcard nhé!", lastAiText);
         }
     }
 }

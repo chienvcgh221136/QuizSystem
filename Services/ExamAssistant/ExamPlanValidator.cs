@@ -215,6 +215,12 @@ namespace QuizApi.Services.ExamAssistant
             }
 
             // Xác định FillPolicy kỳ vọng cho độ khó
+            if (dist.Count == 0 && signals.MaximizeLevel == null &&
+                QuestionBankCandidateLoader.TryResolveExplicitLevel(text, out var explicitSingleLvl))
+            {
+                signals.ExplicitSingleLevel = explicitSingleLvl;
+            }
+
             if (signals.ExpectedFillPolicy == null)
             {
                 if (signals.MaximizeLevel != null)
@@ -1524,7 +1530,7 @@ namespace QuizApi.Services.ExamAssistant
                 }
             }
 
-            // 5. MaximizeLevel
+            // 5. MaximizeLevel & chống AI tự gán độ khó khi nguồn không yêu cầu độ khó
             if (!string.IsNullOrWhiteSpace(signals.MaximizeLevel))
             {
                 bool hasMax = plan.CategorySlices.Any(s => string.Equals(s.MaximizeLevel, signals.MaximizeLevel, StringComparison.Ordinal))
@@ -1532,6 +1538,20 @@ namespace QuizApi.Services.ExamAssistant
                 if (!hasMax)
                 {
                     mismatches.Add($"Thiếu MaximizeLevel '{signals.MaximizeLevel}' trong kế hoạch.");
+                }
+            }
+            else if (!signals.HasAnyLevelConstraint)
+            {
+                bool inventedLevel = plan.CategorySlices.Any(s =>
+                    s.ExactDistribution.Values.Any(v => v > 0) ||
+                    !string.IsNullOrWhiteSpace(s.MaximizeLevel))
+                    || (plan.GlobalConstraints != null &&
+                        (plan.GlobalConstraints.GlobalExactDistribution.Values.Any(v => v > 0) ||
+                         !string.IsNullOrWhiteSpace(plan.GlobalConstraints.GlobalMaximizeLevel)));
+
+                if (inventedLevel)
+                {
+                    mismatches.Add("Lệch độ khó: yêu cầu nguồn không chỉ định độ khó nhưng AI tự gán exactDistribution/maximizeLevel.");
                 }
             }
 

@@ -1506,5 +1506,91 @@ namespace QuizApi.Tests
                 if (Directory.Exists(parentDir)) Directory.Delete(parentDir, recursive: true);
             }
         }
+
+        [Fact]
+        public void ParseImportExcel_PreservesNewlinesIndentationAndLatex_WhileKeepingDuplicateDetection()
+        {
+            const string multilineCodeQuestion =
+                "Đoạn mã sau in ra gì?\r\n```python\r\ndef add(a, b):\r\n    return a + b\r\nprint(add(2, 3))\r\n```";
+            const string multilineExplanation =
+                "Bước 1: Gọi `add(2, 3)`.\r\nBước 2: Kết quả là $2 + 3 = 5$.";
+
+            var file = CreateExcelFormFile("multiline_questions.xlsx", ws =>
+            {
+                ws.Cell(1, 1).Value = "Nội dung câu hỏi (*)";
+                ws.Cell(1, 2).Value = "Đáp án A (*)";
+                ws.Cell(1, 3).Value = "Đáp án B (*)";
+                ws.Cell(1, 4).Value = "Đáp án C";
+                ws.Cell(1, 5).Value = "Đáp án D";
+                ws.Cell(1, 6).Value = "Đáp án đúng (*)";
+                ws.Cell(1, 7).Value = "Danh mục (*)";
+                ws.Cell(1, 8).Value = "Độ khó";
+                ws.Cell(1, 9).Value = "Giải thích";
+
+                ws.Cell(2, 1).Value = multilineCodeQuestion;
+                ws.Cell(2, 2).Value = "$5$";
+                ws.Cell(2, 3).Value = "$6$";
+                ws.Cell(2, 4).Value = "H<sub>2</sub>O";
+                ws.Cell(2, 5).Value = "Dòng 1\r\nDòng 2";
+                ws.Cell(2, 6).Value = "A";
+                ws.Cell(2, 7).Value = "Lập trình";
+                ws.Cell(2, 8).Value = "Trung cấp";
+                ws.Cell(2, 9).Value = multilineExplanation;
+
+                // Row 3: same logical content flattened to spaces -> must still be detected as duplicate
+                ws.Cell(3, 1).Value = "Đoạn mã sau in ra gì? ```python def add(a, b): return a + b print(add(2, 3)) ```";
+                ws.Cell(3, 2).Value = "$5$";
+                ws.Cell(3, 3).Value = "$6$";
+                ws.Cell(3, 4).Value = "H<sub>2</sub>O";
+                ws.Cell(3, 5).Value = "Dòng 1 Dòng 2";
+                ws.Cell(3, 6).Value = "A";
+                ws.Cell(3, 7).Value = "Lập trình";
+                ws.Cell(3, 8).Value = "Trung cấp";
+            });
+
+            using var stream = file.OpenReadStream();
+            var parsed = QuestionExcelHelper.ParseExcelWorkbook(stream, null, null);
+
+            Assert.Null(parsed.HeaderError);
+            Assert.Equal(2, parsed.Rows.Count);
+
+            var row1 = parsed.Rows[0];
+            Assert.Equal("valid", row1.Status);
+            Assert.Equal(
+                "Đoạn mã sau in ra gì?\n```python\ndef add(a, b):\n    return a + b\nprint(add(2, 3))\n```",
+                row1.Content);
+            Assert.Equal("Dòng 1\nDòng 2", row1.OptionD);
+            Assert.Equal("Bước 1: Gọi `add(2, 3)`.\nBước 2: Kết quả là $2 + 3 = 5$.", row1.Explanation);
+
+            var row2 = parsed.Rows[1];
+            Assert.Equal("duplicate_in_file", row2.Status);
+            Assert.Equal(2, row2.DuplicateRowNumber);
+        }
+
+        [Fact]
+        public async Task CreateQuestion_PreservesNewlinesAndCodeIndentation()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            var controller = CreateController(db);
+
+            var q = new QuestionBank
+            {
+                Category = "Lập trình",
+                Level = "Sơ cấp",
+                Content = "Cho đoạn code:\r\n```csharp\r\nvar x = 10;\r\n    Console.WriteLine(x);\r\n```",
+                OptionA = "`10`",
+                OptionB = "`0`",
+                CorrectOption = "A",
+                Explanation = "Dòng 1\r\nDòng 2"
+            };
+
+            var result = await controller.CreateQuestion(q);
+            Assert.IsType<OkObjectResult>(result);
+
+            var saved = await db.QuestionBank.SingleAsync();
+            Assert.Equal("Cho đoạn code:\n```csharp\nvar x = 10;\n    Console.WriteLine(x);\n```", saved.Content);
+            Assert.Equal("Dòng 1\nDòng 2", saved.Explanation);
+        }
     }
 }

@@ -2332,5 +2332,83 @@ namespace QuizApi.Tests
                     Directory.Delete(tempRoot, recursive: true);
             }
         }
+
+        [Fact]
+        public void QuestionFormattingRules_StripsOuterFenceWithoutDamagingInnerCodeBlocks_AndSanitizesLatexEscapes()
+        {
+            var raw = "```json\n" +
+                      "[{\"Text\":\"Đoạn mã sau in ra gì?\\n```python\\nfor i in range(2):\\n    print(i)\\n```\\nBiết $\\sqrt{4} = 2$ và $\\alpha > 0$.\",\"Options\":[\"$0, 1$\",\"$1, 2$\"],\"Answer\":\"A\"}]\n" +
+                      "```";
+
+            var stripped = QuestionFormattingRules.StripOuterJsonCodeFence(raw);
+            Assert.Contains("```python\\nfor i in range(2):\\n    print(i)\\n```", stripped);
+            Assert.StartsWith("[{", stripped);
+            Assert.EndsWith("}]", stripped);
+
+            // Simulate AI forgetting to double-escape \sqrt and \alpha inside JSON string
+            var unescapedLatexJson = "{\"Text\":\"Tính $\\sqrt{x} + \\alpha$ và xuống dòng\\nDòng 2\",\"Answer\":\"A\"}"
+                .Replace("\\\\sqrt", "\\sqrt")
+                .Replace("\\\\alpha", "\\alpha");
+
+            var sanitized = QuestionFormattingRules.SanitizeInvalidJsonEscapes(unescapedLatexJson);
+            using var doc = JsonDocument.Parse(sanitized);
+            Assert.Equal("Tính $\\sqrt{x} + \\alpha$ và xuống dòng\nDòng 2", doc.RootElement.GetProperty("Text").GetString());
+        }
+
+        [Fact]
+        public async Task ParseDocumentWithVisionSmart_PreservesFencedCodeBlockAndUnescapedLatexInJson()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            using var docxMs = new MemoryStream();
+            using (var doc = WordprocessingDocument.Create(docxMs, WordprocessingDocumentType.Document, true))
+            {
+                var mainPart = doc.AddMainDocumentPart();
+                mainPart.Document = new Document(new Body());
+                var body = mainPart.Document.Body!;
+                for (int i = 1; i <= 3; i++)
+                {
+                    body.AppendChild(new Paragraph(new Run(new Text($"Câu {i}: Cho hàm Python và biểu thức toán học, hãy chọn đáp án đúng trong các phương án sau."))));
+                    body.AppendChild(new Paragraph(new Run(new Text("A. 2  B. 4  C. 6  D. 8"))));
+                }
+                mainPart.Document.Save();
+            }
+
+            docxMs.Position = 0;
+            IFormFile formFile = new FormFile(docxMs, 0, docxMs.Length, "file", "code-math.docx");
+
+            // Outer ```json fence wrapping a question containing an inner ```python block and single-escaped \sqrt
+            var rawResponse = "```json\n" +
+                              "[{\"Text\":\"Đoạn mã sau in ra gì?\\n```python\\nprint(2 + 2)\\n```\\nVà tính $\\sqrt{16}$:\",\"Options\":[\"$4$\",\"$2$\",\"$6$\",\"$8$\"],\"Answer\":\"A\"}]\n" +
+                              "```";
+            rawResponse = rawResponse.Replace("\\\\sqrt", "\\sqrt");
+
+            var visionClient = new QueuedFakeGroqVisionClient(new[] { rawResponse });
+            var controller = CreateExamsController(db, visionClient: visionClient);
+            var tempRoot = Path.Combine(Path.GetTempPath(), $"quiz-vision-code-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempRoot);
+            var fakeEnv = new FakeWebHostEnvironment { WebRootPath = tempRoot, ContentRootPath = tempRoot };
+
+            try
+            {
+                var res = await controller.ParseDocumentWithVisionSmart(formFile, fakeEnv);
+                var payload = ToJsonElement(Assert.IsType<OkObjectResult>(res).Value);
+
+                Assert.NotEmpty(visionClient.CapturedCalls);
+                Assert.Contains("ĐỊNH DẠNG CÔNG THỨC, MÃ NGUỒN VÀ VĂN BẢN", visionClient.CapturedCalls[0].SystemPrompt);
+                Assert.Equal(1, payload.GetProperty("totalQuestions").GetInt32());
+
+                var text = payload.GetProperty("questions")[0].GetProperty("Text").GetString();
+                Assert.Contains("```python\nprint(2 + 2)\n```", text);
+                Assert.Contains("$\\sqrt{16}$", text);
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot))
+                    Directory.Delete(tempRoot, recursive: true);
+            }
+        }
     }
 }

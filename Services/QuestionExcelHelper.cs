@@ -100,6 +100,19 @@ namespace QuizApi.Services
             return Regex.Replace(value.Trim(), @"\s+", " ");
         }
 
+        /// <summary>
+        /// Chuẩn hóa nội dung câu hỏi / đáp án / giải thích có nhiều dòng:
+        /// - Quy đổi CRLF/CR về LF (\n)
+        /// - Cắt khoảng trắng/dòng trống thừa ở đầu và cuối
+        /// - Bảo toàn hoàn toàn xuống dòng nội bộ và thụt lề (code block, danh sách, công thức khối)
+        /// </summary>
+        public static string NormalizeMultilineText(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+            var normalized = value.Replace("\r\n", "\n").Replace("\r", "\n");
+            return normalized.Trim();
+        }
+
         public static string CanonicalizeCategory(string? category)
         {
             var normalized = NormalizeText(category);
@@ -234,14 +247,14 @@ namespace QuizApi.Services
         {
             var result = new QuestionFieldValidationResult
             {
-                Content = NormalizeText(content),
-                OptionA = NormalizeText(optionA),
-                OptionB = NormalizeText(optionB),
-                OptionC = string.IsNullOrWhiteSpace(optionC) ? null : NormalizeText(optionC),
-                OptionD = string.IsNullOrWhiteSpace(optionD) ? null : NormalizeText(optionD),
+                Content = NormalizeMultilineText(content),
+                OptionA = NormalizeMultilineText(optionA),
+                OptionB = NormalizeMultilineText(optionB),
+                OptionC = string.IsNullOrWhiteSpace(optionC) ? null : NormalizeMultilineText(optionC),
+                OptionD = string.IsNullOrWhiteSpace(optionD) ? null : NormalizeMultilineText(optionD),
                 CorrectOption = NormalizeCorrectOption(correctOption),
                 Category = CanonicalizeCategory(category),
-                Explanation = string.IsNullOrWhiteSpace(explanation) ? null : explanation.Trim(),
+                Explanation = string.IsNullOrWhiteSpace(explanation) ? null : NormalizeMultilineText(explanation),
                 ImageUrl = string.IsNullOrWhiteSpace(imageUrl) ? null : imageUrl.Trim()
             };
 
@@ -359,7 +372,8 @@ namespace QuizApi.Services
                 "5. Độ khó: chỉ nhận 'Sơ cấp', 'Trung cấp' hoặc 'Cao cấp'. Nếu để trống, hệ thống sẽ áp dụng Độ khó mặc định chọn trên màn hình import.",
                 "6. Mỗi đáp án tối đa 500 ký tự. Tối đa 1000 dòng mỗi lần import.",
                 "7. Câu hỏi trùng hoàn toàn (cùng nội dung, các đáp án và ảnh) với câu khác trong file hoặc trong Ngân hàng sẽ được đánh dấu trùng và tự động bỏ qua.",
-                "8. Cột 'Ảnh' (tùy chọn): bạn có thể chèn ảnh trực tiếp vào ô (Đặt trong ô / Place in Cell hoặc Đặt trên ô / Place over Cells; PNG/JPG/GIF/WEBP tối đa 5MB) HOẶC dán đường dẫn ảnh (/uploads/... hoặc https://...) vào ô. Không đặt cả ảnh nhúng và đường dẫn chữ khác nhau trong cùng một ô."
+                "8. Cột 'Ảnh' (tùy chọn): bạn có thể chèn ảnh trực tiếp vào ô (Đặt trong ô / Place in Cell hoặc Đặt trên ô / Place over Cells; PNG/JPG/GIF/WEBP tối đa 5MB) HOẶC dán đường dẫn ảnh (/uploads/... hoặc https://...) vào ô. Không đặt cả ảnh nhúng và đường dẫn chữ khác nhau trong cùng một ô.",
+                "9. Định dạng văn bản & công thức: hệ thống giữ nguyên xuống dòng trong ô (Alt+Enter trong Excel) và hỗ trợ Markdown (**đậm**, *nghiêng*, `code`, khối mã ```lang), chỉ số <sub>/<sup> và công thức LaTeX ($...$, $$...$$)."
             };
             for (int i = 0; i < notes.Length; i++)
             {
@@ -443,14 +457,20 @@ namespace QuizApi.Services
                 foreach (var q in questions)
                 {
                     ws.Cell(row, 1).Value = q.Content ?? string.Empty;
+                    ws.Cell(row, 1).Style.Alignment.WrapText = true;
                     ws.Cell(row, 2).Value = q.OptionA ?? string.Empty;
+                    ws.Cell(row, 2).Style.Alignment.WrapText = true;
                     ws.Cell(row, 3).Value = q.OptionB ?? string.Empty;
+                    ws.Cell(row, 3).Style.Alignment.WrapText = true;
                     ws.Cell(row, 4).Value = q.OptionC ?? string.Empty;
+                    ws.Cell(row, 4).Style.Alignment.WrapText = true;
                     ws.Cell(row, 5).Value = q.OptionD ?? string.Empty;
+                    ws.Cell(row, 5).Style.Alignment.WrapText = true;
                     ws.Cell(row, 6).Value = NormalizeCorrectOption(q.CorrectOption);
                     ws.Cell(row, 7).Value = CanonicalizeCategory(q.Category);
                     ws.Cell(row, 8).Value = TryNormalizeLevel(q.Level, out var lvl) ? lvl : (q.Level ?? string.Empty);
                     ws.Cell(row, 9).Value = q.Explanation ?? string.Empty;
+                    ws.Cell(row, 9).Style.Alignment.WrapText = true;
 
                     if (!string.IsNullOrWhiteSpace(q.ImageUrl))
                     {

@@ -2297,6 +2297,153 @@ namespace QuizApi.Controllers
                 .Trim();
         }
 
+        private static readonly System.Text.RegularExpressions.Regex TutorInternalTagRegex = new(
+            @"\[(?:PRACTICE_Q[^\]]*|ResultId\s*=\s*\d+|ĐỀ THI ĐANG XEM[^\]]*|NGUỒN_GIẢNG_BÀI|HÌNH_ẢNH|TRỐNG)\]\s*:?|<\/?(?:student_memory|strict_rules)>",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        private static readonly string[] TutorInternalFixedTagPrefixes =
+        {
+            "[NGUỒN_GIẢNG_BÀI]",
+            "[HÌNH_ẢNH]",
+            "[TRỐNG]",
+            "<student_memory>",
+            "</student_memory>",
+            "<strict_rules>",
+            "</strict_rules>"
+        };
+
+        private static readonly string[] TutorInternalDynamicTagPrefixes =
+        {
+            "[PRACTICE_Q",
+            "[ResultId",
+            "[ĐỀ THI ĐANG XEM"
+        };
+
+        internal static string SanitizeTutorOutput(string? text)
+        {
+            if (string.IsNullOrEmpty(text) || !TutorInternalTagRegex.IsMatch(text))
+            {
+                return text ?? string.Empty;
+            }
+
+            var lines = text.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                var line = lines[i];
+                if (!TutorInternalTagRegex.IsMatch(line))
+                {
+                    continue;
+                }
+
+                bool hasCr = line.EndsWith('\r');
+                var body = hasCr ? line[..^1] : line;
+
+                int leadingSpaces = 0;
+                while (leadingSpaces < body.Length && (body[leadingSpaces] == ' ' || body[leadingSpaces] == '\t'))
+                {
+                    leadingSpaces++;
+                }
+                var indent = body[..leadingSpaces];
+                var content = body[leadingSpaces..];
+
+                content = TutorInternalTagRegex.Replace(content, " ");
+                content = System.Text.RegularExpressions.Regex.Replace(content, @"[ \t]{2,}", " ");
+                content = System.Text.RegularExpressions.Regex.Replace(content, @"[ \t]+([.,;:!?\)\]»”])", "$1");
+                content = System.Text.RegularExpressions.Regex.Replace(content, @"([\(\[«“])[ \t]+", "$1");
+                content = System.Text.RegularExpressions.Regex.Replace(content, @"[ \t]*\(\s*\)", string.Empty);
+                content = content.Trim();
+
+                lines[i] = (string.IsNullOrEmpty(content) ? string.Empty : indent + content) + (hasCr ? "\r" : string.Empty);
+            }
+
+            var joined = string.Join('\n', lines);
+            joined = System.Text.RegularExpressions.Regex.Replace(joined, @"(\r?\n){3,}", "\n\n");
+            return joined.Trim();
+        }
+
+        internal sealed class TutorStreamSanitizer
+        {
+            private readonly StringBuilder _pending = new();
+
+            public string Push(string delta)
+            {
+                if (string.IsNullOrEmpty(delta)) return string.Empty;
+                _pending.Append(delta);
+
+                var current = _pending.ToString();
+                if (TutorInternalTagRegex.IsMatch(current))
+                {
+                    current = TutorInternalTagRegex.Replace(current, string.Empty);
+                    _pending.Clear();
+                    _pending.Append(current);
+                }
+
+                int holdIndex = FindPotentialInternalTagStart(current);
+                if (holdIndex < 0)
+                {
+                    _pending.Clear();
+                    return current;
+                }
+
+                var emit = holdIndex > 0 ? current[..holdIndex] : string.Empty;
+                _pending.Clear();
+                _pending.Append(current[holdIndex..]);
+                return emit;
+            }
+
+            public string Flush()
+            {
+                if (_pending.Length == 0) return string.Empty;
+                var remaining = TutorInternalTagRegex.Replace(_pending.ToString(), string.Empty);
+                _pending.Clear();
+                return remaining;
+            }
+
+            private static int FindPotentialInternalTagStart(string text)
+            {
+                if (string.IsNullOrEmpty(text)) return -1;
+                int searchFrom = Math.Max(0, text.Length - 128);
+                for (int i = text.Length - 1; i >= searchFrom; i--)
+                {
+                    char ch = text[i];
+                    if (ch == '\n' || ch == '\r') break;
+                    if (ch != '[' && ch != '<') continue;
+
+                    var tail = text[i..];
+                    if (ch == '[' && tail.IndexOf(']') >= 0) continue;
+                    if (ch == '<' && tail.IndexOf('>') >= 0) continue;
+
+                    if (CouldBeInternalTagPrefix(tail))
+                    {
+                        return i;
+                    }
+                }
+                return -1;
+            }
+
+            private static bool CouldBeInternalTagPrefix(string tail)
+            {
+                foreach (var p in TutorInternalFixedTagPrefixes)
+                {
+                    if (tail.Length <= p.Length && p.StartsWith(tail, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                foreach (var p in TutorInternalDynamicTagPrefixes)
+                {
+                    if (tail.Length <= p.Length)
+                    {
+                        if (p.StartsWith(tail, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                    else if (tail.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return tail.Length < 120;
+                    }
+                }
+                return false;
+            }
+        }
+
         private sealed class TutorPreparedContext
         {
             public string CurrentUsername { get; init; } = string.Empty;
@@ -2442,6 +2589,14 @@ namespace QuizApi.Controllers
                 .OrderBy(m => m.SentAt)
                 .ThenBy(m => m.MessageId)
                 .ToListAsync(cancellationToken);
+
+            foreach (var histMsg in history)
+            {
+                if (!string.IsNullOrEmpty(histMsg.AiResponse))
+                {
+                    histMsg.AiResponse = SanitizeTutorOutput(histMsg.AiResponse);
+                }
+            }
 
             string examHistoryContext = "Học viên chưa làm bài thi nào.";
             string examDetailsContext = "Chưa có dữ liệu câu hỏi chi tiết.";
@@ -2820,7 +2975,7 @@ namespace QuizApi.Controllers
 
                             if (practiceCandidates.Count > 0)
                             {
-                                practicePoolContext = string.Join("\n\n", practiceCandidates.Select(p =>
+                                practicePoolContext = string.Join("\n\n", practiceCandidates.Select((p, idx) =>
                                 {
                                     var opts = new List<string>
                                     {
@@ -2830,7 +2985,7 @@ namespace QuizApi.Controllers
                                     if (!string.IsNullOrWhiteSpace(p.OptionC)) opts.Add($"C. {p.OptionC}");
                                     if (!string.IsNullOrWhiteSpace(p.OptionD)) opts.Add($"D. {p.OptionD}");
                                     string expNote = string.IsNullOrWhiteSpace(p.Explanation) ? "(Chưa có ghi chú)" : p.Explanation!;
-                                    return $"[PRACTICE_Q#{p.QuestionId} | Môn: {p.Category} | Mức: {p.Level}]\n" +
+                                    return $"Câu ôn tập {idx + 1} (Môn: {p.Category} | Mức: {p.Level}):\n" +
                                            $"Nội dung: {p.Content}\n" +
                                            $"{string.Join("\n", opts)}\n" +
                                            $"Đáp án đúng (GIẤU cho tới khi học viên trả lời): {p.CorrectOption}\n" +
@@ -2952,7 +3107,7 @@ namespace QuizApi.Controllers
 </student_memory>
 
 <strict_rules>
-1. TỰ NHIÊN & BẢO MẬT THẺ NỘI BỘ: Xưng ""Mình"" và ""Bạn"". TUYỆT ĐỐI KHÔNG để lộ các thẻ/nhãn nội bộ như <student_memory>, <strict_rules>, [NGUỒN_GIẢNG_BÀI], [TRỐNG], [HÌNH_ẢNH], [PRACTICE_Q#...] ra ngoài.
+1. TỰ NHIÊN & BẢO MẬT THẺ NỘI BỘ: Xưng ""Mình"" và ""Bạn"". TUYỆT ĐỐI KHÔNG để lộ các thẻ/nhãn nội bộ hay mã ID hệ thống như <student_memory>, <strict_rules>, [NGUỒN_GIẢNG_BÀI], [TRỐNG], [HÌNH_ẢNH], [ResultId=...], [ĐỀ THI ĐANG XEM...], [PRACTICE_Q#...] ra ngoài.
 2. ĐÁNH SỐ CÂU: Khi nhắc lại câu hỏi trong bài thi, hãy gọi đúng ""CÂU SỐ X"". Nếu học viên hỏi về một câu không có trong danh sách <student_memory>, hãy nói rõ bạn chưa có dữ liệu câu đó thay vì tự bịa. Nếu câu hỏi ghi chú ảnh chưa được truyền vào mô hình, tuyệt đối không tự suy diễn nội dung trong ảnh.
 3. TRÌNH BÀY ĐỒNG NHẤT: Trình bày câu sai/bỏ trống rõ ràng, nhất quán (nêu câu hỏi, lựa chọn của học viên hoặc ghi nhận bỏ trống, đáp án đúng và giải thích ngắn gọn).
 4. NGUỒN GIẢI THÍCH: Nếu có [NGUỒN_GIẢNG_BÀI] thì ưu tiên bám sát nguồn đó. Nếu [NGUỒN_GIẢNG_BÀI] ghi [TRỐNG], hãy giải thích ngắn gọn, dễ hiểu dựa trên nội dung câu hỏi và đáp án đúng.
@@ -3015,7 +3170,7 @@ namespace QuizApi.Controllers
                 }
                 if (!string.IsNullOrWhiteSpace(row.AiResponse))
                 {
-                    items.Add(new { role = "ai", text = row.AiResponse, sentAt = row.SentAt });
+                    items.Add(new { role = "ai", text = SanitizeTutorOutput(row.AiResponse), sentAt = row.SentAt });
                 }
             }
 
@@ -3062,18 +3217,20 @@ namespace QuizApi.Controllers
                         cancellationToken);
                 }
 
+                var sanitizedResponse = SanitizeTutorOutput(aiRawResponse);
+
                 var chatMsg = new ChatMessage
                 {
                     Username = prepared.CurrentUsername,
                     UserMessage = prepared.UserMessage,
-                    AiResponse = aiRawResponse,
+                    AiResponse = sanitizedResponse,
                     SentAt = DateTime.UtcNow,
                     Metadata = ResolveTutorSessionMetadata()
                 };
                 _context.ChatMessages.Add(chatMsg);
                 await _context.SaveChangesAsync(cancellationToken);
 
-                return Ok(new { message = aiRawResponse });
+                return Ok(new { message = sanitizedResponse });
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -3139,6 +3296,7 @@ namespace QuizApi.Controllers
             }
 
             var fullResponse = new StringBuilder();
+            var streamSanitizer = new TutorStreamSanitizer();
             try
             {
                 if (_tutorClient != null)
@@ -3153,7 +3311,17 @@ namespace QuizApi.Controllers
                     {
                         if (string.IsNullOrEmpty(delta)) continue;
                         fullResponse.Append(delta);
-                        await WriteSseEventAsync(new { type = "delta", content = delta }, cancellationToken);
+                        var safeChunk = streamSanitizer.Push(delta);
+                        if (!string.IsNullOrEmpty(safeChunk))
+                        {
+                            await WriteSseEventAsync(new { type = "delta", content = safeChunk }, cancellationToken);
+                        }
+                    }
+
+                    var tailChunk = streamSanitizer.Flush();
+                    if (!string.IsNullOrEmpty(tailChunk))
+                    {
+                        await WriteSseEventAsync(new { type = "delta", content = tailChunk }, cancellationToken);
                     }
                 }
                 else
@@ -3167,11 +3335,15 @@ namespace QuizApi.Controllers
                     if (!string.IsNullOrEmpty(text))
                     {
                         fullResponse.Append(text);
-                        await WriteSseEventAsync(new { type = "delta", content = text }, cancellationToken);
+                        var safeText = SanitizeTutorOutput(text);
+                        if (!string.IsNullOrEmpty(safeText))
+                        {
+                            await WriteSseEventAsync(new { type = "delta", content = safeText }, cancellationToken);
+                        }
                     }
                 }
 
-                var finalText = fullResponse.ToString();
+                var finalText = SanitizeTutorOutput(fullResponse.ToString());
                 if (!string.IsNullOrWhiteSpace(finalText))
                 {
                     _context.ChatMessages.Add(new ChatMessage
@@ -4182,6 +4354,8 @@ STRICT RULES:
 5. {categoryRule}
 6. ALWAYS respond with raw valid JSON ONLY (NO markdown, NO ```json fence, NO text outside JSON).
 
+{QuestionFormattingRules.EnglishDocumentPromptRules}
+
 JSON OUTPUT FORMAT:
 {{
   ""intent"": ""create_exam"",
@@ -4208,7 +4382,7 @@ JSON OUTPUT FORMAT:
             try
             {
                 var aiRawResponse = await _groqService.ChatAsync(fileSystemPrompt, compactHistory, fileUserPrompt);
-                string cleanedResponse = aiRawResponse.Replace("```json", "").Replace("```", "").Trim();
+                string cleanedResponse = QuestionFormattingRules.StripOuterJsonCodeFence(aiRawResponse);
                 int start = cleanedResponse.IndexOf('{');
                 if (start == -1)
                 {
@@ -4219,7 +4393,9 @@ JSON OUTPUT FORMAT:
                     });
                 }
 
-                var data = JsonSerializer.Deserialize<JsonElement>(RepairTruncatedJson(cleanedResponse.Substring(start)));
+                var repairedJson = RepairTruncatedJson(cleanedResponse.Substring(start));
+                var data = JsonSerializer.Deserialize<JsonElement>(
+                    QuestionFormattingRules.SanitizeInvalidJsonEscapes(repairedJson));
                 string resolvedCategory = !string.IsNullOrWhiteSpace(preferredCategory)
                     ? preferredCategory
                     : (data.TryGetProperty("category", out var catProp) ? (catProp.GetString() ?? string.Empty) : string.Empty);
