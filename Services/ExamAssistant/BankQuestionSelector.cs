@@ -333,6 +333,57 @@ namespace QuizApi.Services.ExamAssistant
                 sliceStates.Add(state);
             }
 
+            // Helper: rút slot từ một danh sách mức độ cho một cặp (img, tier)
+            int TakeFromLevelsForImage(
+                SliceWorkingState st,
+                int countNeeded,
+                IReadOnlyList<string> levelOrder,
+                bool img,
+                int tier,
+                bool alternateLastTwo)
+            {
+                if (countNeeded <= 0) return 0;
+                int taken = 0;
+
+                if (alternateLastTwo && levelOrder.Count == 2)
+                {
+                    int idx = 0;
+                    bool progressed = true;
+                    while (taken < countNeeded && progressed)
+                    {
+                        progressed = false;
+                        for (int attempt = 0; attempt < 2 && taken < countNeeded; attempt++)
+                        {
+                            var lvl = levelOrder[(idx + attempt) % 2];
+                            var key = (lvl, img, tier);
+                            if (st.RemainingCapacity(key) > 0)
+                            {
+                                st.Allocated[key] = st.Allocated.GetValueOrDefault(key) + 1;
+                                taken++;
+                                progressed = true;
+                                idx = (idx + attempt + 1) % 2;
+                                break;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var lvl in levelOrder)
+                    {
+                        if (taken >= countNeeded) break;
+                        var key = (lvl, img, tier);
+                        int avail = st.RemainingCapacity(key);
+                        if (avail <= 0) continue;
+                        int take = Math.Min(avail, countNeeded - taken);
+                        st.Allocated[key] = st.Allocated.GetValueOrDefault(key) + take;
+                        taken += take;
+                    }
+                }
+
+                return taken;
+            }
+
             // Helper: rút slot từ một state theo danh sách khóa ưu tiên (luôn Tier 1 trước Tier 2)
             int TakeFromState(
                 SliceWorkingState st,
@@ -356,7 +407,16 @@ namespace QuizApi.Services.ExamAssistant
                             ? new[] { true, false }
                             : new[] { false, true };
 
-                    if (alternateLastTwo && levelOrder.Count == 2)
+                    if (preferImage && !requireImage.HasValue)
+                    {
+                        // Khi ưu tiên ảnh trên nhiều mức độ cho phép, lấy câu có ảnh trước trên tất cả các mức rồi mới lấy câu chữ
+                        foreach (var img in imgOrder)
+                        {
+                            if (taken >= countNeeded) break;
+                            taken += TakeFromLevelsForImage(st, countNeeded - taken, levelOrder, img, tier, alternateLastTwo);
+                        }
+                    }
+                    else if (alternateLastTwo && levelOrder.Count == 2)
                     {
                         // Luân phiên giữa 2 mức (VD Cao cấp <-> Sơ cấp khi bù cho Trung cấp)
                         int idx = 0;

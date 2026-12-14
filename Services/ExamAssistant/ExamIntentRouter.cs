@@ -911,6 +911,7 @@ STRICT RULES:
    - reorderMode: ""None"" | ""EasyToHard"" | ""HardToEasy"" | ""Random""
 7. NUANCE RULES:
    - ""nhiều [mức] nhất có thể"" / ""ưu tiên [mức]"" -> maximizeLevel=""[mức]"", fillPolicy=""Flexible"".
+   - If the user does NOT specify any difficulty level (Sơ cấp/Trung cấp/Cao cấp), keep exactDistribution={{}} and maximizeLevel=null (NEVER guess or default to ""Trung cấp"" or any other level).
    - ""10 câu trong đó có 9 câu cao cấp"" -> totalCount=10, exactDistribution={{""Cao cấp"":9}}, fillPolicy=""Strict"" (the remaining 1 slot auto-fills).
    - ""ít nhất X câu ảnh"" / ""tối thiểu X câu ảnh"" -> minImageCount=X, minImageFillPolicy=""Strict"".
    - ""trong đó có X câu ảnh"" / ""khoảng X câu ảnh"" -> minImageCount=X, minImageFillPolicy=""Flexible"".
@@ -934,8 +935,8 @@ For CreateExam:
       ""targetCount"": 20,
       ""isExplicitCategoryCount"": false,
       ""exactDistribution"": {{}},
-      ""maximizeLevel"": ""Cao cấp"",
-      ""fillPolicy"": ""Flexible"",
+      ""maximizeLevel"": null,
+      ""fillPolicy"": ""Strict"",
       ""keywords"": [],
       ""keywordMatchMode"": ""Prefer"",
       ""keywordOperator"": ""Or"",

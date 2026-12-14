@@ -1011,6 +1011,67 @@ namespace QuizApi.Tests
             Assert.Equal(25, compPayload.GetProperty("inventory").GetProperty("categories").GetArrayLength());
         }
 
+        [Fact]
+        public async Task Ask_PreferImageWithoutLevelConstraint_PicksImageFromOtherLevel_AndBlocksHallucinatedLevelFromGroq()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            // Mô phỏng đúng kho C# thực tế: 18 Trung cấp chữ, 8 Sơ cấp chữ, 8 Cao cấp chữ, 1 Cao cấp có ảnh
+            await SeedQuestionsAsync(db, "C#", "Trung cấp", 18, withImage: false);
+            await SeedQuestionsAsync(db, "C#", "Sơ cấp", 8, withImage: false);
+            await SeedQuestionsAsync(db, "C#", "Cao cấp", 8, withImage: false);
+            await SeedQuestionsAsync(db, "C#", "Cao cấp", 1, withImage: true);
+
+            // Case 1: Groq trả kế hoạch chuẩn (không ép độ khó) -> phải lấy được 1 câu ảnh ở Cao cấp!
+            var cleanGroq = new ScriptedGroqClient(
+                JsonSerializer.Serialize(new
+                {
+                    intent = "CreateExam",
+                    totalCount = 10,
+                    categorySlices = new[]
+                    {
+                        new { category = "C#", targetCount = 10, imagePreference = "PreferImage" }
+                    }
+                }));
+
+            var ctrl1 = CreateChatbotController(db, cleanGroq);
+            var res1 = await ctrl1.Ask(new ChatRequest { Message = "Tạo đề C# 10 câu ưu tiên câu có hình ảnh" });
+            var p1 = ToJson(Assert.IsType<OkObjectResult>(res1).Value);
+            Assert.True(p1.GetProperty("hasDraft").GetBoolean());
+            Assert.Equal(1, p1.GetProperty("imageQuestionCount").GetInt32());
+            Assert.Equal(1, p1.GetProperty("levelDistribution").GetProperty("Cao cấp").GetInt32());
+            Assert.Equal(9, p1.GetProperty("levelDistribution").GetProperty("Trung cấp").GetInt32());
+
+            // Case 2: Groq tự bịa exactDistribution = {"Trung cấp": 10} dù user không nêu độ khó
+            // -> Layer 3 phải chặn và LocalFallbackParser vẫn lấy được 1 câu ảnh ở Cao cấp!
+            var hallucinatingGroq = new ScriptedGroqClient(
+                JsonSerializer.Serialize(new
+                {
+                    intent = "CreateExam",
+                    totalCount = 10,
+                    categorySlices = new[]
+                    {
+                        new
+                        {
+                            category = "C#",
+                            targetCount = 10,
+                            exactDistribution = new Dictionary<string, int> { ["Trung cấp"] = 10 },
+                            fillPolicy = "Strict",
+                            imagePreference = "PreferImage"
+                        }
+                    }
+                }));
+
+            var ctrl2 = CreateChatbotController(db, hallucinatingGroq, username: "admin2");
+            var res2 = await ctrl2.Ask(new ChatRequest { Message = "Tạo đề C# 10 câu ưu tiên câu có hình ảnh" });
+            var p2 = ToJson(Assert.IsType<OkObjectResult>(res2).Value);
+            Assert.True(p2.GetProperty("hasDraft").GetBoolean());
+            Assert.Equal(1, p2.GetProperty("imageQuestionCount").GetInt32());
+            Assert.Equal(1, p2.GetProperty("levelDistribution").GetProperty("Cao cấp").GetInt32());
+        }
+
         // =========================================================================
         // 6. ExamDraftModifierTests + Atomic Rollback + Concurrency + LinkedExamId Authority
         // =========================================================================

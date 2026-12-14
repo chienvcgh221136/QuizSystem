@@ -2387,25 +2387,25 @@ namespace QuizApi.Controllers
                     return BadRequest(new { message = "Không thể đọc nội dung từ file. File có thể bị hỏng hoặc rỗng." });
 
                 // 2. System Prompt chi tiết cho AI Vision
-                const string systemPrompt = @"
+                string systemPrompt = $@"
 Bạn là một chuyên gia trích xuất và cấu trúc hóa dữ liệu đề thi.
 Bên dưới là ảnh chụp từng trang của một đề thi. Hãy đọc toàn bộ nội dung, nhận dạng từng câu hỏi trắc nghiệm và trả về dữ liệu theo định dạng JSON mảng sau:
 
 [
-  {
+  {{
     ""Text"": ""Nội dung đầy đủ của câu hỏi (bao gồm cả đoạn văn, biểu đồ mô tả bằng text nếu có)"",
     ""Options"": [""Phương án A"", ""Phương án B"", ""Phương án C"", ""Phương án D""],
     ""Answer"": ""A""
-  }
+  }}
 ]
 
 Quy tắc bắt buộc:
 - Chỉ trả về JSON thuần, không thêm bất kỳ giải thích nào trước hoặc sau.
 - Trường Answer phải là một trong các giá trị: A, B, C, hoặc D.
 - Nếu đáp án không rõ ràng trong ảnh, hãy đặt Answer là ""A"".
-- Nếu câu hỏi có công thức toán học, hãy dùng ký hiệu LaTeX inline (e.g., $x^2 + y^2$).
 - Nếu câu hỏi liên quan đến sơ đồ/hình ảnh không có mô tả chữ, hãy mô tả ngắn gọn nội dung hình ảnh đó trong trường Text.
 - Bỏ qua các phần như tiêu đề đề thi, thời gian, họ tên thí sinh.
+{QuestionFormattingRules.VietnameseExtractionRules}
 ";
 
                 // 3. Chia nhỏ ảnh thành các chunk (tối đa 3 trang/request theo giới hạn Qwen Vision)
@@ -2580,7 +2580,8 @@ Quy tắc bắt buộc:
 
             try
             {
-                using var jsonDoc = JsonDocument.Parse(cleaned);
+                using var jsonDoc = JsonDocument.Parse(
+                    QuestionFormattingRules.SanitizeInvalidJsonEscapes(cleaned));
                 if (jsonDoc.RootElement.ValueKind != JsonValueKind.Array) return result;
 
                 foreach (var qElem in jsonDoc.RootElement.EnumerateArray())
@@ -2619,22 +2620,7 @@ Quy tắc bắt buộc:
         {
             if (string.IsNullOrWhiteSpace(text)) return string.Empty;
 
-            var trimmed = Regex.Replace(text.Trim(), @"<think>[\s\S]*?(?:</think>|$)", string.Empty, RegexOptions.IgnoreCase).Trim();
-
-            // Gỡ bỏ markdown code fence (kể cả khi response bị cắt trước closing ```)
-            var fenceMatch = Regex.Match(trimmed, @"```(?:json)?\s*([\s\S]*?)```", RegexOptions.IgnoreCase);
-            if (fenceMatch.Success)
-            {
-                trimmed = fenceMatch.Groups[1].Value.Trim();
-            }
-            else if (trimmed.StartsWith("```", StringComparison.Ordinal))
-            {
-                var firstNewLine = trimmed.IndexOf('\n');
-                if (firstNewLine >= 0)
-                    trimmed = trimmed.Substring(firstNewLine + 1).Trim();
-                if (trimmed.EndsWith("```", StringComparison.Ordinal))
-                    trimmed = trimmed.Substring(0, trimmed.Length - 3).Trim();
-            }
+            var trimmed = QuestionFormattingRules.StripOuterJsonCodeFence(text);
 
             // Nếu AI bọc trong object { "questions": [ ... ] }, thử parse hoặc tìm mảng bên trong
             var firstBrace = trimmed.IndexOf('{');
@@ -2643,7 +2629,8 @@ Quy tắc bắt buộc:
             {
                 try
                 {
-                    using var objDoc = JsonDocument.Parse(trimmed.Substring(firstBrace));
+                    using var objDoc = JsonDocument.Parse(
+                        QuestionFormattingRules.SanitizeInvalidJsonEscapes(trimmed.Substring(firstBrace)));
                     if (objDoc.RootElement.ValueKind == JsonValueKind.Object &&
                         TryGetPropertyCaseInsensitive(objDoc.RootElement, out var arrProp, "questions", "items", "data", "results") &&
                         arrProp.ValueKind == JsonValueKind.Array)
@@ -3011,9 +2998,9 @@ Trả về JSON mảng duy nhất:
 
 Quy tắc QUAN TRỌNG:
 - Chỉ trả về JSON mảng thuần, KHÔNG markdown code fence, KHÔNG giải thích ngoài JSON.
-- Giữ nguyên công thức toán/code trong trường Text và Options; không thêm tiền tố 'A. ', 'B. ' vào Options nếu không cần.
 - Trường Answer chỉ là ""A"", ""B"", ""C"" hoặc ""D"" (dựa theo dòng 'Đáp án' hoặc dấu * nếu có trong văn bản; nếu không rõ để ""A"").
-- ImageKey luôn là null.{partNote}
+- ImageKey luôn là null.
+{QuestionFormattingRules.VietnameseExtractionRules}{partNote}
 
 VĂN BẢN ĐỀ THI:
 {textChunks[i]}";
@@ -3051,6 +3038,7 @@ Quy tắc QUAN TRỌNG:
 - Đáp án: chỉ ""A"", ""B"", ""C"" hoặc ""D"". Nếu không rõ thì để ""A"".
 - ImageKey luôn là null (chế độ toàn trang, không cắt ảnh riêng lẻ).
 - Không bỏ sót câu hỏi nào dù câu có hình vẽ hay bảng phức tạp.
+{QuestionFormattingRules.VietnameseExtractionRules}
 ";
                     // Giảm xuống 2 trang/request để tránh vượt payload & TPM của Groq Vision; nếu lỗi tự động fallback 1 trang
                     const int pageChunkSize = 2;
@@ -3103,6 +3091,7 @@ Quy tắc:
 - Chỉ JSON thuần, không markdown, không giải thích.
 - ImageKey: tên placeholder (ví dụ ""IMG_1"") nếu câu hỏi gắn với ảnh đó, nếu không có ảnh thì null.
 - Answer: A, B, C hoặc D. Nếu không rõ để ""A"".
+{QuestionFormattingRules.VietnameseExtractionRules}
 
 VĂN BẢN ĐỀ THI:
 {textSlice}

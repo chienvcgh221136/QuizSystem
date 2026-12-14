@@ -177,6 +177,11 @@ namespace QuizApi.Services.ExamAssistant
         public List<(string Category, int? Count)> CategorySlices { get; set; } = new();
         public Dictionary<string, int> ExactDistribution { get; set; } = new(StringComparer.Ordinal);
         public string? MaximizeLevel { get; set; }
+        public string? ExplicitSingleLevel { get; set; }
+        public bool HasAnyLevelConstraint =>
+            ExactDistribution.Count > 0 ||
+            !string.IsNullOrWhiteSpace(MaximizeLevel) ||
+            !string.IsNullOrWhiteSpace(ExplicitSingleLevel);
         public bool HasSoftFillCue { get; set; }
         public bool HasStrictCue { get; set; }
         public FillPolicy? ExpectedFillPolicy { get; set; }
