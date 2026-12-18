@@ -204,6 +204,11 @@ namespace QuizApi.Services.ExamAssistant
                     ? mProp.GetString()
                     : msg.AiResponse;
 
+                string? sessionKey = root.TryGetProperty("sessionKey", out var skProp) && skProp.ValueKind == JsonValueKind.String &&
+                                     !string.IsNullOrWhiteSpace(skProp.GetString())
+                    ? skProp.GetString()!.Trim()
+                    : null;
+
                 var questions = new List<DraftQuestionItem>();
                 foreach (var qElem in qsProp.EnumerateArray())
                 {
@@ -288,7 +293,8 @@ namespace QuizApi.Services.ExamAssistant
                     CreatedByAI = createdByAI,
                     FromFileImport = fromFileImport,
                     Questions = questions,
-                    Message = message
+                    Message = message,
+                    SessionKey = sessionKey
                 };
 
                 return new DraftSnapshot
@@ -383,10 +389,45 @@ namespace QuizApi.Services.ExamAssistant
             };
         }
 
+        public static bool MatchesAdminSession(string? metadataJson, string? sessionKey)
+        {
+            if (string.IsNullOrWhiteSpace(sessionKey)) return true;
+            if (string.IsNullOrWhiteSpace(metadataJson) ||
+                metadataJson.StartsWith(TutorChatMetadataPrefix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(metadataJson);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
+                if (!doc.RootElement.TryGetProperty("sessionKey", out var skProp) ||
+                    skProp.ValueKind != JsonValueKind.String)
+                {
+                    return false;
+                }
+
+                return string.Equals(skProp.GetString(), sessionKey.Trim(), StringComparison.Ordinal);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static Task<DraftSnapshot?> ResolveTargetDraftAsync(
+            QuizDbContext context,
+            string username,
+            string? expectedDraftId,
+            CancellationToken cancellationToken = default)
+            => ResolveTargetDraftAsync(context, username, expectedDraftId, sessionKey: null, cancellationToken);
+
         public static async Task<DraftSnapshot?> ResolveTargetDraftAsync(
             QuizDbContext context,
             string username,
             string? expectedDraftId,
+            string? sessionKey,
             CancellationToken cancellationToken = default)
         {
             var rawMessages = await context.ChatMessages
@@ -415,7 +456,13 @@ namespace QuizApi.Services.ExamAssistant
             foreach (var m in rawMessages)
             {
                 var snap = TryParseDraftMessage(m, qIdMap, allowedCategories);
-                if (snap != null) snapshots.Add(snap);
+                if (snap == null) continue;
+                if (!string.IsNullOrWhiteSpace(sessionKey) &&
+                    !string.Equals(snap.Metadata.SessionKey, sessionKey.Trim(), StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                snapshots.Add(snap);
             }
 
             if (snapshots.Count == 0) return null;
@@ -442,9 +489,16 @@ namespace QuizApi.Services.ExamAssistant
                 .First();
         }
 
+        public static Task<DraftSnapshot?> GetLatestEditableDraftAsync(
+            QuizDbContext context,
+            string username,
+            CancellationToken cancellationToken = default)
+            => GetLatestEditableDraftAsync(context, username, sessionKey: null, cancellationToken);
+
         public static async Task<DraftSnapshot?> GetLatestEditableDraftAsync(
             QuizDbContext context,
             string username,
+            string? sessionKey,
             CancellationToken cancellationToken = default)
         {
             var rawMessages = await context.ChatMessages
@@ -473,7 +527,13 @@ namespace QuizApi.Services.ExamAssistant
             foreach (var m in rawMessages)
             {
                 var snap = TryParseDraftMessage(m, qIdMap, allowedCategories);
-                if (snap != null) parsed.Add(snap);
+                if (snap == null) continue;
+                if (!string.IsNullOrWhiteSpace(sessionKey) &&
+                    !string.Equals(snap.Metadata.SessionKey, sessionKey.Trim(), StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                parsed.Add(snap);
             }
 
             if (parsed.Count == 0) return null;

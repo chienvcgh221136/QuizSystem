@@ -120,19 +120,53 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
 builder.Services.AddDbContext<QuizDbContext>(options =>
     options.UseSqlServer(Environment.GetEnvironmentVariable("DB_CONNECTION_STRING") ?? builder.Configuration.GetConnectionString("DefaultConnection")));
 
-// HttpClient cho GroqService với timeout dài hơn (5 phút) vì Vision API tốn thời gian xử lý nhiều ảnh
-builder.Services.AddHttpClient<QuizApi.Services.GroqService>(client =>
+// Cấu hình & kiểm tra AI Resilience (Groq + Gemini Fallback, Bulkhead, Daily Quota, Cache) lúc khởi động
+var aiResilienceOptions = QuizApi.Services.AiResilienceOptions.FromConfiguration(builder.Configuration);
+QuizApi.Services.AiConfigurationValidator.Validate(aiResilienceOptions);
+builder.Services.AddSingleton(aiResilienceOptions);
+
+// Named HttpClient cho GroqService và GeminiFallbackService với timeout 5 phút (300s > VisionTotalTimeout 270s)
+builder.Services.AddHttpClient("GroqClient", client =>
 {
     client.Timeout = TimeSpan.FromMinutes(5);
 });
+builder.Services.AddHttpClient("GeminiClient", client =>
+{
+    client.Timeout = TimeSpan.FromMinutes(5);
+});
+// HttpClient chuyên biệt cho khôi phục ảnh Cloudinary an toàn (chặn redirect + giới hạn timeout 10s)
+builder.Services.AddHttpClient(QuizApi.Controllers.ChatbotController.SafeImageHttpClientName, client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(10);
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+{
+    AllowAutoRedirect = false
+});
 builder.Services.AddHttpClient();
 builder.Services.AddMemoryCache();
+// In-memory trackers/caches cho deployment 1 backend instance
+builder.Services.AddSingleton(sp => new QuizApi.Services.GroqQuotaTracker(sp.GetRequiredService<QuizApi.Services.AiResilienceOptions>()));
+builder.Services.AddSingleton<QuizApi.Services.ProviderHealthTracker>();
+builder.Services.AddSingleton<QuizApi.Services.GeminiBulkhead>();
+builder.Services.AddSingleton<QuizApi.Services.UserAiDailyQuotaService>();
+builder.Services.AddSingleton<QuizApi.Services.WrongQuestionAiCacheService>();
+builder.Services.AddSingleton<QuizApi.Services.IAiUsageLogger, QuizApi.Services.StructuredAiUsageLogger>();
 builder.Services.AddScoped<QuizApi.Services.ITokenRevocationService, QuizApi.Services.TokenRevocationService>();
 builder.Services.AddHostedService<QuizApi.Services.RevokedTokenCleanupService>();
-builder.Services.AddScoped<QuizApi.Services.GroqService>();
-builder.Services.AddScoped<QuizApi.Services.IGroqChatClient>(sp => sp.GetRequiredService<QuizApi.Services.GroqService>());
-builder.Services.AddScoped<QuizApi.Services.IGroqVisionClient>(sp => sp.GetRequiredService<QuizApi.Services.GroqService>());
-builder.Services.AddScoped<QuizApi.Services.IGroqTutorClient>(sp => sp.GetRequiredService<QuizApi.Services.GroqService>());
+builder.Services.AddScoped(sp => new QuizApi.Services.GroqService(
+    sp.GetRequiredService<IHttpClientFactory>().CreateClient("GroqClient"),
+    sp.GetRequiredService<IConfiguration>(),
+    sp.GetRequiredService<QuizApi.Services.GroqQuotaTracker>(),
+    sp.GetRequiredService<QuizApi.Services.AiResilienceOptions>()));
+builder.Services.AddScoped(sp => new QuizApi.Services.GeminiFallbackService(
+    sp.GetRequiredService<IHttpClientFactory>().CreateClient("GeminiClient"),
+    sp.GetRequiredService<QuizApi.Services.AiResilienceOptions>(),
+    sp.GetRequiredService<QuizApi.Services.GeminiBulkhead>()));
+builder.Services.AddScoped<QuizApi.Services.ResilientAiClient>();
+builder.Services.AddScoped<QuizApi.Services.IGroqChatClient>(sp => sp.GetRequiredService<QuizApi.Services.ResilientAiClient>());
+builder.Services.AddScoped<QuizApi.Services.IGroqVisionClient>(sp => sp.GetRequiredService<QuizApi.Services.ResilientAiClient>());
+builder.Services.AddScoped<QuizApi.Services.IGroqTutorClient>(sp => sp.GetRequiredService<QuizApi.Services.ResilientAiClient>());
+builder.Services.AddScoped<QuizApi.Services.IVisionBatchingPolicy>(sp => sp.GetRequiredService<QuizApi.Services.ResilientAiClient>());
 builder.Services.AddScoped<QuizApi.Services.FileParserService>();
 builder.Services.AddScoped<QuizApi.Services.WrongQuestionService>();
 builder.Services.AddScoped<QuizApi.Services.ExamAssignmentSyncService>();

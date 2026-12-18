@@ -236,19 +236,26 @@ namespace QuizApi.Tests
         private static ChatbotController CreateChatbotController(
             QuizDbContext db,
             IGroqChatClient groqClient,
-            string username = "admin")
+            string username = "admin",
+            string? jti = null)
         {
+            var claims = new List<Claim>
+            {
+                new Claim(ClaimTypes.NameIdentifier, "1"),
+                new Claim(ClaimTypes.Name, username),
+                new Claim(ClaimTypes.Role, "Admin")
+            };
+            if (!string.IsNullOrWhiteSpace(jti))
+            {
+                claims.Add(new Claim(System.IdentityModel.Tokens.Jwt.JwtRegisteredClaimNames.Jti, jti));
+            }
+
             var controller = new ChatbotController(groqClient, db, new FileParserService());
             controller.ControllerContext = new ControllerContext
             {
                 HttpContext = new DefaultHttpContext
                 {
-                    User = new ClaimsPrincipal(new ClaimsIdentity(new[]
-                    {
-                        new Claim(ClaimTypes.NameIdentifier, "1"),
-                        new Claim(ClaimTypes.Name, username),
-                        new Claim(ClaimTypes.Role, "Admin")
-                    }, "TestAuth"))
+                    User = new ClaimsPrincipal(new ClaimsIdentity(claims, "TestAuth"))
                 }
             };
             return controller;
@@ -1273,6 +1280,62 @@ namespace QuizApi.Tests
             Assert.False(noOpenRes.GetProperty("hasDraft").GetBoolean());
             Assert.Contains(noOpenRes.GetProperty("suggestedActions").EnumerateArray(),
                 a => a.GetProperty("actionType").GetString() == "restore_latest_draft");
+        }
+
+        [Fact]
+        public async Task AdminChatSession_IsolatedPerLoginJti_StartsFreshOnNewLogin()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "C#", "Trung cấp", 12);
+            await SeedQuestionsAsync(db, "SQL", "Trung cấp", 12);
+
+            // Phiên đăng nhập 1: Admin tạo bản thảo C#
+            var groq1 = new ScriptedGroqClient();
+            var ctrl1 = CreateChatbotController(db, groq1, "admin", jti: "admin-login-jti-1");
+            var res1 = ToJson(Assert.IsType<OkObjectResult>(await ctrl1.Ask(new ChatRequest
+            {
+                Message = "Tạo đề C# 10 câu trung cấp"
+            })).Value);
+            Assert.True(res1.GetProperty("hasDraft").GetBoolean());
+
+            var latest1 = ToJson(Assert.IsType<OkObjectResult>(await ctrl1.GetLatestEditableDraft()).Value);
+            Assert.True(latest1.GetProperty("hasDraft").GetBoolean());
+
+            // Phiên đăng nhập 2 (cùng tài khoản Admin đăng nhập lại với jti mới):
+            // 1) Không còn bản thảo mở từ phiên đăng nhập trước
+            var groq2 = new ScriptedGroqClient("{\"intent\":\"out_of_scope\"}");
+            var ctrl2 = CreateChatbotController(db, groq2, "admin", jti: "admin-login-jti-2");
+
+            var latest2 = ToJson(Assert.IsType<OkObjectResult>(await ctrl2.GetLatestEditableDraft()).Value);
+            Assert.False(latest2.GetProperty("hasDraft").GetBoolean());
+
+            // 2) Yêu cầu sửa khi chưa có draft không gợi ý khôi phục bản thảo của phiên đăng nhập 1
+            var noOpen2 = ToJson(Assert.IsType<OkObjectResult>(await ctrl2.Ask(new ChatRequest
+            {
+                Message = "Đổi thời gian thành 50 phút",
+                HasOpenDraft = false
+            })).Value);
+            Assert.False(noOpen2.GetProperty("hasDraft").GetBoolean());
+            Assert.DoesNotContain(noOpen2.GetProperty("suggestedActions").EnumerateArray(),
+                a => a.GetProperty("actionType").GetString() == "restore_latest_draft");
+
+            // 3) Chat mới ở phiên 2 không nhận history từ phiên 1
+            var ask2 = ToJson(Assert.IsType<OkObjectResult>(await ctrl2.Ask(new ChatRequest
+            {
+                Message = "Xin chào",
+                HasOpenDraft = false
+            })).Value);
+            Assert.False(ask2.GetProperty("hasDraft").GetBoolean());
+            Assert.Single(groq2.Calls);
+            Assert.DoesNotContain("Tạo đề C#", groq2.Calls[0].UserMessage);
+
+            // 4) ClearHistory("admin") ở phiên 2 chỉ xóa bản ghi của phiên 2, giữ nguyên phiên 1
+            Assert.IsType<OkObjectResult>(await ctrl2.ClearHistory("admin"));
+            var remaining = await db.ChatMessages.ToListAsync();
+            Assert.Single(remaining);
+            Assert.Equal("Tạo đề C# 10 câu trung cấp", remaining[0].UserMessage);
         }
     }
 }

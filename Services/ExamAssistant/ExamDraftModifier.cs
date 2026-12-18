@@ -933,7 +933,8 @@ namespace QuizApi.Services.ExamAssistant
                     CreatedByAI = meta.CreatedByAI,
                     FromFileImport = false,
                     Questions = workingQuestions,
-                    Message = summaryMsg
+                    Message = summaryMsg,
+                    SessionKey = meta.SessionKey
                 };
 
                 // Bước 8: Ghi phiên bản mới (latestRevision + 1) & Commit Transaction

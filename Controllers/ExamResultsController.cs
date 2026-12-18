@@ -2174,8 +2174,15 @@ namespace QuizApi.Controllers
                     });
                 }
 
+                var userRole = User.FindFirst(ClaimTypes.Role)?.Value;
+                var correlationId = Request.Headers["X-Correlation-Id"].FirstOrDefault();
                 var outcome = await _wrongQuestionService.AskAiWrongQuestionAsync(
-                    userId, questionId, cancellationToken);
+                    userId, questionId, cancellationToken, userRole, correlationId);
+
+                if (outcome.RetryAfterSeconds.HasValue)
+                {
+                    Response.Headers["Retry-After"] = outcome.RetryAfterSeconds.Value.ToString();
+                }
 
                 return outcome.StatusCode switch
                 {
@@ -2183,7 +2190,10 @@ namespace QuizApi.Controllers
                     400 => BadRequest(new { message = outcome.Message, code = outcome.Code }),
                     404 => NotFound(new { message = outcome.Message, code = outcome.Code }),
                     409 => Conflict(new { message = outcome.Message, code = outcome.Code, questionId = outcome.QuestionId }),
+                    413 => StatusCode(413, new { message = outcome.Message, code = outcome.Code }),
+                    429 => StatusCode(429, new { message = outcome.Message, code = outcome.Code, retryAfterSeconds = outcome.RetryAfterSeconds }),
                     503 => StatusCode(503, new { message = outcome.Message, code = outcome.Code }),
+                    504 => StatusCode(504, new { message = outcome.Message, code = outcome.Code }),
                     _ => StatusCode(500, new { message = outcome.Message, code = outcome.Code })
                 };
             }
