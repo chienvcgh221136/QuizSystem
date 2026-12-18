@@ -660,7 +660,19 @@ namespace QuizApi.Tests
             Assert.Contains("SQL: 1 câu sai chưa thuộc", sysPrompt);
             Assert.Contains("Câu ôn tập 1 (Môn: SQL | Mức: Trung cấp):", sysPrompt);
             Assert.DoesNotContain($"PRACTICE_Q#{sqlQuestion.QuestionId}", sysPrompt);
-            Assert.Contains("Đáp án đúng (GIẤU cho tới khi học viên trả lời): B", sysPrompt);
+            Assert.Contains("[ĐÃ ẨN ĐÁP ÁN & GIẢI THÍCH Ở LƯỢT ĐỐ LẠI]", sysPrompt);
+            Assert.DoesNotContain("Đáp án đúng (GIẤU cho tới khi học viên trả lời): B", sysPrompt);
+            Assert.DoesNotContain(sqlQuestion.Explanation!, sysPrompt);
+            Assert.Contains("<current_turn_mode>", sysPrompt);
+
+            // Lượt 2: khi học viên gửi câu trả lời, đáp án & giải thích được nạp lại để đối chiếu
+            var answerRes = await controller.Tutor(new ChatRequest { Message = "Mình chọn B" });
+            Assert.IsType<OkObjectResult>(answerRes);
+
+            var answerSysPrompt = groq.CapturedCalls[1].SystemPrompt;
+            Assert.Contains("Đáp án đúng (GIẤU cho tới khi học viên trả lời): B", answerSysPrompt);
+            Assert.Contains(sqlQuestion.Explanation!, answerSysPrompt);
+            Assert.DoesNotContain("<current_turn_mode>", answerSysPrompt);
         }
 
         [Fact]
@@ -913,7 +925,8 @@ namespace QuizApi.Tests
             var savedTutorMsg = await db.ChatMessages
                 .OrderByDescending(m => m.MessageId)
                 .FirstAsync();
-            Assert.Equal(ChatbotController.TutorChatMetadata, savedTutorMsg.Metadata);
+            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.IsInSession(savedTutorMsg.Metadata, ChatbotController.TutorChatMetadata));
+            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.ParseOrLegacy(savedTutorMsg.Metadata, ChatbotController.TutorChatMetadata).IsComplete);
         }
 
         [Fact]
@@ -1011,7 +1024,8 @@ namespace QuizApi.Tests
             var saved = await db.ChatMessages.SingleAsync();
             Assert.Equal("Chào AI", saved.UserMessage);
             Assert.Equal("Xin chào bạn!", saved.AiResponse);
-            Assert.Equal(ChatbotController.TutorChatMetadata, saved.Metadata);
+            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.IsInSession(saved.Metadata, ChatbotController.TutorChatMetadata));
+            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.ParseOrLegacy(saved.Metadata, ChatbotController.TutorChatMetadata).IsComplete);
         }
 
         [Fact]
@@ -1185,6 +1199,255 @@ namespace QuizApi.Tests
             using var histDoc = JsonDocument.Parse(JsonSerializer.Serialize(histRes.Value));
             var lastAiText = histDoc.RootElement.GetProperty("messages").EnumerateArray().Last().GetProperty("text").GetString();
             Assert.Equal("Luyện lại trong flashcard nhé!", lastAiText);
+        }
+
+        [Fact]
+        public void IsFlashcardQuizRequest_DistinguishesQuizRequestsFromAnswersAndExplanations()
+        {
+            Assert.True(ChatbotController.IsFlashcardQuizRequest("Đố lại 1 câu từng sai"));
+            Assert.True(ChatbotController.IsFlashcardQuizRequest("Đố lại 1 câu C# từng sai"));
+            Assert.True(ChatbotController.IsFlashcardQuizRequest("Đố lại câu số 3"));
+            Assert.True(ChatbotController.IsFlashcardQuizRequest("Luyện tập 1 câu flashcard đi"));
+
+            Assert.False(ChatbotController.IsFlashcardQuizRequest("B"));
+            Assert.False(ChatbotController.IsFlashcardQuizRequest("Mình chọn B"));
+            Assert.False(ChatbotController.IsFlashcardQuizRequest("Đáp án đúng là B phải không?"));
+            Assert.False(ChatbotController.IsFlashcardQuizRequest("Giải thích các câu sai ở bài này"));
+            Assert.False(ChatbotController.IsFlashcardQuizRequest("Giải thích câu số 3 giúp mình"));
+            Assert.False(ChatbotController.IsFlashcardQuizRequest("Phân tích bài thi này giúp mình"));
+        }
+
+        [Fact]
+        public async Task Tutor_FlashcardQuizTurn_StripsLeakedAnswerAndExplanationInBothNonStreamAndStream()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "student_quiz_guard",
+                PasswordHash = "hash",
+                FullName = "Student Guard",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+
+            var sqlQuestion = new QuestionBank
+            {
+                Category = "SQL",
+                Level = "Trung cấp",
+                Content = "Khi bạn viết COUNT(*) và COUNT(column) trong một truy vấn, sự khác biệt chính là gì?",
+                OptionA = "COUNT(*) và COUNT(column) đều đếm tất cả dòng, kể cả NULL.",
+                OptionB = "COUNT(column) bỏ qua các giá trị NULL trong cột, còn COUNT(*) đếm tất cả.",
+                OptionC = "COUNT(*) chỉ đếm các dòng có NULL, còn COUNT(column) đếm tất cả.",
+                OptionD = "COUNT(*) và COUNT(column) đều bỏ qua NULL.",
+                CorrectOption = "B",
+                Explanation = "COUNT(*) đếm tất cả dòng; COUNT(column) bỏ qua NULL.",
+                ScorePerQuestion = 1,
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.QuestionBank.Add(sqlQuestion);
+            await db.SaveChangesAsync();
+
+            db.WrongQuestionProgress.Add(new WrongQuestionProgress
+            {
+                UserId = student.UserId,
+                QuestionId = sqlQuestion.QuestionId,
+                IsMastered = false,
+                IsDismissed = false,
+                LastMissedAt = DateTime.UtcNow,
+                AttemptCount = 1
+            });
+            await db.SaveChangesAsync();
+
+            var leakedModelOutput =
+                "Đố lại câu số 3 – Flashcard\n\n" +
+                "> **Nội dung**\n" +
+                "> Khi bạn viết `COUNT(*)` và `COUNT(column)` trong một truy vấn, sự khác biệt chính là gì?\n\n" +
+                "- **A.** `COUNT(*)` và `COUNT(column)` đều đếm tất cả dòng, kể cả `NULL`.\n" +
+                "- **B.** `COUNT(column)` bỏ qua các giá trị `NULL` trong cột, còn `COUNT(*)` đếm tất cả.\n" +
+                "- **C.** `COUNT(*)` chỉ đếm các dòng có `NULL`, còn `COUNT(column)` đếm tất cả.\n" +
+                "- **D.** `COUNT(*)` và `COUNT(column)` đều bỏ qua `NULL`.\n\n" +
+                "> **Đáp án đúng: B**\n\n" +
+                "> **Giải thích ngắn gọn**\n" +
+                "> - `COUNT(*)` đếm **tất cả** dòng trong nhóm.\n" +
+                "> - `COUNT(column)` bỏ qua `NULL`.\n\n" +
+                "Bạn thử trả lời rồi mình sẽ xem!";
+
+            // 1. Non-streaming Tutor endpoint
+            var groq = new FakeGroqChatClient { ResponseToReturn = leakedModelOutput };
+            var controller = CreateController(db, groq, student.UserId, student.Username);
+            var res = Assert.IsType<OkObjectResult>(
+                await controller.Tutor(new ChatRequest { Message = "Đố lại 1 câu từng sai" }));
+
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(res.Value));
+            var nonStreamMsg = doc.RootElement.GetProperty("message").GetString() ?? string.Empty;
+            Assert.Contains("COUNT(*)", nonStreamMsg);
+            Assert.Contains("- **B.**", nonStreamMsg);
+            Assert.DoesNotContain("Đáp án đúng", nonStreamMsg);
+            Assert.DoesNotContain("Giải thích ngắn gọn", nonStreamMsg);
+            Assert.Contains("Bạn thử trả lời rồi mình sẽ xem!", nonStreamMsg);
+
+            // 2. Streaming TutorStream endpoint (chunks split mid-line)
+            using var bodyStream = new MemoryStream();
+            var fakeTutor = new FakeGroqTutorClient
+            {
+                ChunksToYield = new List<string>
+                {
+                    "Đố lại câu số 3 – Flashcard\n\n",
+                    "Khi bạn viết `COUNT(*)` và `COUNT(column)` trong một truy vấn, sự khác biệt chính là gì?\n\n",
+                    "- **A.** A text\n- **B.** B text\n- **C.** C text\n- **D.** D text\n\n",
+                    "> [!NOTE]\n> **Đáp án",
+                    " đúng: B**\n\n",
+                    "<details><summary>Giải thích</summary>\nChi tiết ở đây\n</details>\n\n",
+                    "Bạn thử trả lời rồi mình sẽ xem!"
+                }
+            };
+            var streamCtrl = CreateController(
+                db,
+                new FakeGroqChatClient(),
+                student.UserId,
+                student.Username,
+                tutorClient: fakeTutor,
+                responseBody: bodyStream);
+
+            await streamCtrl.TutorStream(new ChatRequest { Message = "Đố lại 1 câu SQL từng sai" });
+            bodyStream.Position = 0;
+            var rawSse = new StreamReader(bodyStream, Encoding.UTF8).ReadToEnd();
+            Assert.DoesNotContain("Đáp án đúng", rawSse);
+            Assert.DoesNotContain("Chi tiết ở đây", rawSse);
+            Assert.Contains("- **B.** B text", rawSse);
+            Assert.Contains("Bạn thử trả lời rồi mình sẽ xem!", rawSse);
+
+            // 3. Normal explain turn must NOT strip answer or explanation
+            var explainOut = ChatbotController.SanitizeTutorOutput(leakedModelOutput, hideQuizAnswers: false);
+            Assert.Contains("Đáp án đúng: B", explainOut);
+            Assert.Contains("Giải thích ngắn gọn", explainOut);
+        }
+
+        [Fact]
+        public async Task Tutor_ExamAnalysisWithPartiallyOmittedQuestions_IncludesExactCorrectAndBlankCountsAndCleansDanglingTags()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "user01",
+                PasswordHash = "hash",
+                FullName = "User 01",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+
+            var exam = new Exam
+            {
+                Title = "Đề thi tổng hợp SQL",
+                Category = "SQL",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                TotalScore = 10,
+                Status = "Published",
+                CreatedBy = "admin",
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Exams.Add(exam);
+            await db.SaveChangesAsync();
+
+            var result = new ExamResult
+            {
+                ExamId = exam.ExamId,
+                UserId = student.UserId,
+                StartTime = DateTime.UtcNow.AddMinutes(-10),
+                SubmitTime = DateTime.UtcNow,
+                Score = 0.67,
+                Status = "Submitted",
+                SnapshotVersion = 1,
+                ScoringVersion = ScoringVersionHelper.Scale10V1,
+                TotalQuestions = 15,
+                CorrectAnswers = 1,
+                Percentage = 6.67m
+            };
+            db.ExamResults.Add(result);
+            await db.SaveChangesAsync();
+
+            var questions = Enumerable.Range(1, 15).Select(i => new QuestionBank
+            {
+                Category = "SQL",
+                Level = "Trung cấp",
+                Content = $"Câu hỏi SQL số {i}",
+                OptionA = "A",
+                OptionB = "B",
+                OptionC = "C",
+                OptionD = "D",
+                CorrectOption = "A",
+                ScorePerQuestion = 1,
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            }).ToList();
+            db.QuestionBank.AddRange(questions);
+            await db.SaveChangesAsync();
+
+            for (int i = 0; i < 15; i++)
+            {
+                db.ExamSnapshotQuestions.Add(new ExamSnapshotQuestion
+                {
+                    ResultId = result.ResultId,
+                    ExamId = exam.ExamId,
+                    QuestionId = questions[i].QuestionId,
+                    QuestionContent = questions[i].Content,
+                    OptionA = "A",
+                    OptionB = "B",
+                    OptionC = "C",
+                    OptionD = "D",
+                    CorrectOption = "A",
+                    QuestionOrder = i + 1,
+                    SnapshotVersion = 1,
+                    CreatedAt = DateTime.UtcNow
+                });
+            }
+
+            // Chỉ câu 1 làm đúng; 14 câu còn lại bỏ trống
+            db.UserAnswers.Add(new UserAnswer
+            {
+                ResultId = result.ResultId,
+                QuestionId = questions[0].QuestionId,
+                SelectedOption = "A",
+                IsCorrect = true,
+                AnsweredAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+
+            var groq = new FakeGroqChatClient
+            {
+                ResponseToReturn =
+                    "**Câu sai / bỏ trống** (các câu đã được liệt kê trong <student_memory>)\n" +
+                    "Kiểm tra lại (ngữ cảnh trong <student_memory>)"
+            };
+            var controller = CreateController(db, groq, student.UserId, student.Username);
+
+            var res = Assert.IsType<OkObjectResult>(await controller.Tutor(new ChatRequest
+            {
+                Message = "Phân tích bài thi này giúp mình",
+                ResultId = result.ResultId
+            }));
+
+            var sysPrompt = groq.CapturedCalls.Single().SystemPrompt;
+            Assert.Contains("Đúng: 1/15 câu", sysPrompt);
+            Assert.Contains("Tổng số câu: 15 | Làm ĐÚNG: 1/15 (Câu 1) | Làm SAI: 0 (Không có) | BỎ TRỐNG: 14 (Câu 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)", sysPrompt);
+            Assert.Contains("cụ thể các câu chưa in chi tiết là: Câu 10, 11, 12, 13, 14, 15", sysPrompt);
+
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(res.Value));
+            var aiMsg = doc.RootElement.GetProperty("message").GetString() ?? string.Empty;
+            Assert.DoesNotContain("student_memory", aiMsg);
+            Assert.DoesNotContain("trong)", aiMsg);
+            Assert.Contains("(các câu đã được liệt kê)", aiMsg);
+            Assert.Contains("(ngữ cảnh)", aiMsg);
         }
     }
 }

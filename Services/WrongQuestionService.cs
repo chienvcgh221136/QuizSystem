@@ -17,19 +17,32 @@ namespace QuizApi.Services
         private readonly QuizDbContext _context;
         private readonly ILogger<WrongQuestionService> _logger;
         private readonly IServiceProvider _serviceProvider;
+        private readonly UserAiDailyQuotaService? _dailyQuota;
+        private readonly WrongQuestionAiCacheService? _aiCache;
+        private readonly IAiUsageLogger? _usageLogger;
+        private readonly AiResilienceOptions _aiOptions;
 
         public const int MaxConcurrencyAttempts = 3;
         public const int MaxAiPromptInputChars = 8000;
-        public const int MaxAiResponseTokens = 800;
+        public const int MaxAiResponseTokens = 2000;
+        public const int CurrentAiPromptVersion = 1;
 
         public WrongQuestionService(
             QuizDbContext context,
             ILogger<WrongQuestionService> logger,
-            IServiceProvider serviceProvider)
+            IServiceProvider serviceProvider,
+            UserAiDailyQuotaService? dailyQuota = null,
+            WrongQuestionAiCacheService? aiCache = null,
+            IAiUsageLogger? usageLogger = null,
+            AiResilienceOptions? aiOptions = null)
         {
             _context = context;
             _logger = logger;
             _serviceProvider = serviceProvider;
+            _dailyQuota = dailyQuota;
+            _aiCache = aiCache;
+            _usageLogger = usageLogger;
+            _aiOptions = aiOptions ?? new AiResilienceOptions();
         }
 
         /// <summary>
@@ -533,8 +546,11 @@ namespace QuizApi.Services
         public async Task<AskAiOutcome> AskAiWrongQuestionAsync(
             int userId,
             int questionId,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string? userRole = null,
+            string? correlationId = null)
         {
+            var startedAtUtc = DateTimeOffset.UtcNow;
             var phase1 = await ExecuteShortLockedReadAsync(
                 () => ReadLockedProgressAndQuestionAsync(userId, questionId, cancellationToken),
                 cancellationToken);
@@ -552,6 +568,7 @@ namespace QuizApi.Services
 
             var initialQuestion = phase1.Resolution!.Question!;
             bool initialIsMastered = phase1.InitialIsMastered;
+            string initialMode = initialIsMastered ? "explain" : "hint";
 
             if (!TryBuildAiPrompts(initialQuestion, initialIsMastered, out var systemPrompt, out var userPrompt))
             {
@@ -562,77 +579,363 @@ namespace QuizApi.Services
                     questionId);
             }
 
-            var (firstSuccess, firstAnswer, firstError) = await InvokeGroqSafelyAsync(
-                questionId,
-                systemPrompt,
-                userPrompt,
-                cancellationToken);
-
-            if (!firstSuccess)
+            // Mode A Daily Quota reservation (after Phase 1 validation)
+            AiDailyQuotaReservationHandle? reservation = null;
+            if (_dailyQuota != null)
             {
-                return firstError!;
+                var reserve = _dailyQuota.TryReserve(
+                    userId,
+                    userRole ?? "User",
+                    TimeSpan.FromSeconds(_aiOptions.StandardReservationTtlSeconds));
+                if (!reserve.Allowed)
+                {
+                    if (reserve.CapacitySaturated)
+                    {
+                        return AskAiOutcome.Error(
+                            503,
+                            "AI_PROVIDER_BUSY",
+                            "Hệ thống gia sư AI đang tạm quá tải. Vui lòng thử lại sau ít giây.",
+                            questionId,
+                            reserve.RetryAfterSeconds);
+                    }
+
+                    return AskAiOutcome.Error(
+                        429,
+                        "AI_DAILY_QUOTA_EXCEEDED",
+                        $"Bạn đã sử dụng hết {reserve.DailyLimit} lượt hỏi AI trong ngày hôm nay. Hạn mức sẽ được đặt lại vào 00:00.",
+                        questionId,
+                        reserve.RetryAfterSeconds);
+                }
+
+                reservation = reserve.Handle;
             }
 
-            var phase3a = await ExecuteShortLockedReadAsync(
-                () => RecheckLockedProgressAfterGroqAsync(
+            bool ownershipTransferred = false;
+            bool reservationSettledLocally = false;
+            string cacheStatus = "Miss";
+            string usageOutcomeLabel = "Completed";
+            string? usageFailureReason = null;
+            var totalTimeout = TimeSpan.FromSeconds(_aiOptions.WrongQuestionsTotalTimeoutSeconds);
+            var normalizedCorrelationId = _usageLogger?.NormalizeCorrelationId(correlationId) ?? Guid.NewGuid().ToString("N");
+            var logicalRequestId = Guid.NewGuid().ToString("N");
+            var localExecContext = new AiExecutionContext(
+                normalizedCorrelationId,
+                logicalRequestId,
+                reservation?.ReservationId,
+                "WrongQuestionsAskAi",
+                startedAtUtc.Add(totalTimeout),
+                startedAtUtc);
+
+            try
+            {
+                GroqCompletionResult? firstResult = null;
+                AskAiOutcome? firstError = null;
+                bool firstSuccess = false;
+
+                var initialCacheKey = _aiCache?.BuildCacheKey(
+                    questionId,
+                    initialMode,
+                    CurrentAiPromptVersion,
+                    userPrompt,
+                    initialQuestion.ImageUrl,
+                    MaxAiResponseTokens,
+                    "low");
+
+                // Pre-Flight Cache Hit Order: run Phase 3a BEFORE committing quota!
+                if (_aiCache != null && initialCacheKey != null && _aiCache.TryGet(initialCacheKey, out var preFlightCached) && preFlightCached != null)
+                {
+                    cacheStatus = "Hit";
+                    var preFlightPhase3a = await ExecuteShortLockedReadAsync(
+                        () => RecheckLockedProgressAfterGroqAsync(
+                            userId,
+                            questionId,
+                            initialIsMastered,
+                            phase1.InitialLastMissedResultId,
+                            phase1.InitialLastMissedAt,
+                            cancellationToken),
+                        cancellationToken);
+
+                    if (preFlightPhase3a.IsDismissed)
+                    {
+                        _dailyQuota?.Refund(reservation);
+                        reservationSettledLocally = true;
+                        usageOutcomeLabel = "DismissedBeforeReturn";
+                        usageFailureReason = "WRONG_QUESTION_NOT_FOUND";
+                        return AskAiOutcome.Error(404, "WRONG_QUESTION_NOT_FOUND", "Câu hỏi không thuộc danh sách câu sai cần ôn của bạn.");
+                    }
+
+                    if (!initialIsMastered || !preFlightPhase3a.NeedsHintRegeneration)
+                    {
+                        _dailyQuota?.SettleByOutcome(reservation, AiExecutionOutcome.CacheHitSuccess());
+                        reservationSettledLocally = true;
+                        return AskAiOutcome.Ok(new AskWrongQuestionAiResponse
+                        {
+                            QuestionId = questionId,
+                            Mode = initialMode,
+                            Answer = preFlightCached.Answer,
+                            IsTruncated = preFlightCached.IsTruncated,
+                            FinishReason = preFlightCached.FinishReason
+                        });
+                    }
+
+                    // Rare case: initial explain hit cache, but Phase 3a requires hint regeneration!
+                    cacheStatus = "RegenHint";
+                    var regenOutcome = await HandleHintRegenerationAsync(
+                        userId,
+                        questionId,
+                        preFlightPhase3a,
+                        reservation,
+                        localExecContext,
+                        totalTimeout,
+                        onOwnershipTransferred: () => ownershipTransferred = true,
+                        cancellationToken);
+                    reservationSettledLocally = regenOutcome.SettledLocally;
+                    usageOutcomeLabel = regenOutcome.Outcome.StatusCode == 200 ? "Completed" : "Failed";
+                    usageFailureReason = regenOutcome.Outcome.Code;
+                    return regenOutcome.Outcome;
+                }
+
+                // Cache Miss (or cache disabled): execute via Single-flight or direct AI call
+                if (_aiCache != null && initialCacheKey != null)
+                {
+                    ownershipTransferred = true;
+                    var sfResult = await _aiCache.ExecuteSingleFlightAsync(
+                        initialCacheKey,
+                        reservation,
+                        totalTimeout,
+                        async (flightCtx, flightCt) =>
+                        {
+                            var (ok, completion, err) = await InvokeGroqSafelyAsync(
+                                questionId,
+                                systemPrompt,
+                                userPrompt,
+                                flightCt);
+
+                            var quotaOutcome = flightCtx.ToOutcome(explicitSuccess: ok && completion != null);
+                            return new SingleFlightExecutionOutcome(
+                                Success: ok,
+                                Completion: completion,
+                                ErrorOutcome: err,
+                                QuotaOutcome: quotaOutcome,
+                                Cacheable: ok && completion != null && completion.Status == GroqCompletionStatus.Complete && !completion.IsSafetyBlocked);
+                        },
+                        cancellationToken);
+
+                    cacheStatus = sfResult.WasCacheHit ? "Hit" : sfResult.WasSharedWaiter ? "SingleFlightWaiter" : "Miss";
+                    firstSuccess = sfResult.Success;
+                    firstResult = sfResult.Completion;
+                    firstError = sfResult.ErrorOutcome;
+                    CopyTelemetryToContext(sfResult.Telemetry, localExecContext);
+                }
+                else
+                {
+                    using (AiExecutionScope.Begin(localExecContext))
+                    {
+                        (firstSuccess, firstResult, firstError) = await InvokeGroqSafelyAsync(
+                            questionId,
+                            systemPrompt,
+                            userPrompt,
+                            cancellationToken);
+                    }
+
+                    _dailyQuota?.SettleByOutcome(reservation, localExecContext.ToOutcome(explicitSuccess: firstSuccess && firstResult != null));
+                    reservationSettledLocally = true;
+                }
+
+                if (!firstSuccess || firstResult == null)
+                {
+                    usageOutcomeLabel = "Failed";
+                    usageFailureReason = firstError?.Code;
+                    return firstError!;
+                }
+
+                // Every caller runs its OWN independent Phase 3a SQL locked recheck!
+                var phase3a = await ExecuteShortLockedReadAsync(
+                    () => RecheckLockedProgressAfterGroqAsync(
+                        userId,
+                        questionId,
+                        initialIsMastered,
+                        phase1.InitialLastMissedResultId,
+                        phase1.InitialLastMissedAt,
+                        cancellationToken),
+                    cancellationToken);
+
+                if (phase3a.IsDismissed)
+                {
+                    usageOutcomeLabel = "DismissedAfterAi";
+                    usageFailureReason = "WRONG_QUESTION_NOT_FOUND";
+                    return AskAiOutcome.Error(404, "WRONG_QUESTION_NOT_FOUND", "Câu hỏi không thuộc danh sách câu sai cần ôn của bạn.");
+                }
+
+                if (!initialIsMastered)
+                {
+                    return AskAiOutcome.Ok(new AskWrongQuestionAiResponse
+                    {
+                        QuestionId = questionId,
+                        Mode = "hint",
+                        Answer = firstResult.Content.Trim(),
+                        IsTruncated = firstResult.Status != GroqCompletionStatus.Complete,
+                        FinishReason = firstResult.FinishReason
+                    });
+                }
+
+                if (!phase3a.NeedsHintRegeneration)
+                {
+                    return AskAiOutcome.Ok(new AskWrongQuestionAiResponse
+                    {
+                        QuestionId = questionId,
+                        Mode = "explain",
+                        Answer = firstResult.Content.Trim(),
+                        IsTruncated = firstResult.Status != GroqCompletionStatus.Complete,
+                        FinishReason = firstResult.FinishReason
+                    });
+                }
+
+                // NeedsHintRegeneration after explain call: reservation already owned/settled above -> pass null reservation!
+                cacheStatus = "RegenHint";
+                var secondPass = await HandleHintRegenerationAsync(
                     userId,
                     questionId,
-                    initialIsMastered,
-                    phase1.InitialLastMissedResultId,
-                    phase1.InitialLastMissedAt,
-                    cancellationToken),
-                cancellationToken);
-
-            if (phase3a.IsDismissed)
-            {
-                return AskAiOutcome.Error(404, "WRONG_QUESTION_NOT_FOUND", "Câu hỏi không thuộc danh sách câu sai cần ôn của bạn.");
+                    phase3a,
+                    reservation: null,
+                    localExecContext,
+                    totalTimeout,
+                    onOwnershipTransferred: null,
+                    cancellationToken);
+                usageOutcomeLabel = secondPass.Outcome.StatusCode == 200 ? "Completed" : "Failed";
+                usageFailureReason = secondPass.Outcome.Code;
+                return secondPass.Outcome;
             }
-
-            if (!initialIsMastered)
+            catch (OperationCanceledException)
             {
-                return AskAiOutcome.Ok(new AskWrongQuestionAiResponse
+                usageOutcomeLabel = "Canceled";
+                usageFailureReason = "CLIENT_CANCELED";
+                throw;
+            }
+            catch (Exception ex)
+            {
+                usageOutcomeLabel = "Error";
+                usageFailureReason = ex.GetType().Name;
+                throw;
+            }
+            finally
+            {
+                if (reservation != null && !ownershipTransferred && !reservationSettledLocally)
                 {
-                    QuestionId = questionId,
-                    Mode = "hint",
-                    Answer = firstAnswer!
-                });
-            }
+                    _dailyQuota?.Refund(reservation);
+                }
 
-            if (!phase3a.NeedsHintRegeneration)
+                LogWrongQuestionUsage(userId, localExecContext, cacheStatus, usageOutcomeLabel, usageFailureReason);
+            }
+        }
+
+        private static void CopyTelemetryToContext(SingleFlightTelemetry? telemetry, AiExecutionContext target)
+        {
+            if (telemetry == null) return;
+            if (telemetry.Provider.HasValue && !string.IsNullOrEmpty(telemetry.Model))
             {
-                return AskAiOutcome.Ok(new AskWrongQuestionAiResponse
-                {
-                    QuestionId = questionId,
-                    Mode = "explain",
-                    Answer = firstAnswer!
-                });
+                target.SetProviderModel(telemetry.Provider.Value, telemetry.Model);
             }
+            target.SetUsage(telemetry.Usage, telemetry.UsageStatus);
+            for (int a = 0; a < telemetry.ProviderAttemptCount; a++) target.IncrementProviderAttempt();
+            for (int f = 0; f < telemetry.FallbackCount; f++) target.IncrementFallback();
+        }
 
+        private async Task<(AskAiOutcome Outcome, bool SettledLocally)> HandleHintRegenerationAsync(
+            int userId,
+            int questionId,
+            Phase3aReadResult phase3a,
+            AiDailyQuotaReservationHandle? reservation,
+            AiExecutionContext localExecContext,
+            TimeSpan flightTimeout,
+            Action? onOwnershipTransferred,
+            CancellationToken cancellationToken)
+        {
             var phase3Error = MapResolutionError(phase3a.LatestResolution, questionId);
             if (phase3Error != null)
             {
-                return phase3Error;
+                if (reservation != null) _dailyQuota?.Refund(reservation);
+                return (phase3Error, reservation != null);
             }
 
             var latestQuestion = phase3a.LatestResolution!.Question!;
             if (!TryBuildAiPrompts(latestQuestion, isMastered: false, out var hintSystemPrompt, out var hintUserPrompt))
             {
-                return AskAiOutcome.Error(
+                if (reservation != null) _dailyQuota?.Refund(reservation);
+                return (AskAiOutcome.Error(
                     400,
                     "QUESTION_CONTENT_TOO_LONG_FOR_AI",
                     "Nội dung câu hỏi quá dài để gửi cho gia sư AI.",
-                    questionId);
+                    questionId), reservation != null);
             }
 
-            var (secondSuccess, secondAnswer, secondError) = await InvokeGroqSafelyAsync(
-                questionId,
-                hintSystemPrompt,
-                hintUserPrompt,
-                cancellationToken);
+            bool secondSuccess;
+            GroqCompletionResult? secondResult;
+            AskAiOutcome? secondError;
+            bool settledLocally = false;
 
-            if (!secondSuccess)
+            var hintCacheKey = _aiCache?.BuildCacheKey(
+                questionId,
+                "hint",
+                CurrentAiPromptVersion,
+                hintUserPrompt,
+                latestQuestion.ImageUrl,
+                MaxAiResponseTokens,
+                "low");
+
+            if (_aiCache != null && hintCacheKey != null)
             {
-                return secondError!;
+                if (reservation != null)
+                {
+                    onOwnershipTransferred?.Invoke();
+                }
+
+                var sfHint = await _aiCache.ExecuteSingleFlightAsync(
+                    hintCacheKey,
+                    reservation,
+                    flightTimeout,
+                    async (flightCtx, flightCt) =>
+                    {
+                        var (ok, completion, err) = await InvokeGroqSafelyAsync(
+                            questionId,
+                            hintSystemPrompt,
+                            hintUserPrompt,
+                            flightCt);
+                        return new SingleFlightExecutionOutcome(
+                            Success: ok,
+                            Completion: completion,
+                            ErrorOutcome: err,
+                            QuotaOutcome: flightCtx.ToOutcome(explicitSuccess: ok && completion != null),
+                            Cacheable: ok && completion != null && completion.Status == GroqCompletionStatus.Complete && !completion.IsSafetyBlocked);
+                    },
+                    cancellationToken);
+
+                secondSuccess = sfHint.Success;
+                secondResult = sfHint.Completion;
+                secondError = sfHint.ErrorOutcome;
+                CopyTelemetryToContext(sfHint.Telemetry, localExecContext);
+            }
+            else
+            {
+                using (AiExecutionScope.Begin(localExecContext))
+                {
+                    (secondSuccess, secondResult, secondError) = await InvokeGroqSafelyAsync(
+                        questionId,
+                        hintSystemPrompt,
+                        hintUserPrompt,
+                        cancellationToken);
+                }
+
+                if (reservation != null)
+                {
+                    _dailyQuota?.SettleByOutcome(reservation, localExecContext.ToOutcome(explicitSuccess: secondSuccess && secondResult != null));
+                    settledLocally = true;
+                }
+            }
+
+            if (!secondSuccess || secondResult == null)
+            {
+                return (secondError!, settledLocally);
             }
 
             var isDismissedAtPhase3b = await ExecuteShortLockedReadAsync(
@@ -641,15 +944,44 @@ namespace QuizApi.Services
 
             if (isDismissedAtPhase3b)
             {
-                return AskAiOutcome.Error(404, "WRONG_QUESTION_NOT_FOUND", "Câu hỏi không thuộc danh sách câu sai cần ôn của bạn.");
+                return (AskAiOutcome.Error(404, "WRONG_QUESTION_NOT_FOUND", "Câu hỏi không thuộc danh sách câu sai cần ôn của bạn."), settledLocally);
             }
 
-            return AskAiOutcome.Ok(new AskWrongQuestionAiResponse
+            return (AskAiOutcome.Ok(new AskWrongQuestionAiResponse
             {
                 QuestionId = questionId,
                 Mode = "hint",
-                Answer = secondAnswer!
-            });
+                Answer = secondResult.Content.Trim(),
+                IsTruncated = secondResult.Status != GroqCompletionStatus.Complete,
+                FinishReason = secondResult.FinishReason
+            }), settledLocally);
+        }
+
+        private void LogWrongQuestionUsage(int userId, AiExecutionContext ctx, string cacheStatus, string outcome, string? failureReason)
+        {
+            if (_usageLogger == null) return;
+            var completedAt = DateTimeOffset.UtcNow;
+            var usage = ctx.LastUsage;
+            _usageLogger.Log(new AiUsageLogEntry(
+                CorrelationId: ctx.CorrelationId,
+                LogicalRequestId: ctx.LogicalRequestId,
+                ReservationId: ctx.ReservationId,
+                UserIdHash: _usageLogger.ComputeUserIdHash(userId),
+                Feature: ctx.Feature,
+                Provider: ctx.LastProvider,
+                Model: ctx.LastModel,
+                ProviderAttemptCount: ctx.ProviderAttemptCount,
+                ChunkCount: Math.Max(1, ctx.ChunkCount),
+                UsageStatus: ctx.UsageStatus,
+                PromptTokens: usage?.PromptTokens,
+                CompletionTokens: usage?.CompletionTokens,
+                StartedAtUtc: ctx.StartedAtUtc,
+                CompletedAtUtc: completedAt,
+                DurationMs: (long)Math.Max(0, (completedAt - ctx.StartedAtUtc).TotalMilliseconds),
+                FallbackCount: ctx.FallbackCount,
+                CacheStatus: cacheStatus,
+                Outcome: outcome,
+                FailureReason: failureReason));
         }
 
         private async Task<T> ExecuteShortLockedReadAsync<T>(
@@ -945,7 +1277,7 @@ namespace QuizApi.Services
             return true;
         }
 
-        private async Task<(bool Success, string? Answer, AskAiOutcome? ErrorOutcome)> InvokeGroqSafelyAsync(
+        private async Task<(bool Success, GroqCompletionResult? Result, AskAiOutcome? ErrorOutcome)> InvokeGroqSafelyAsync(
             int questionId,
             string systemPrompt,
             string userPrompt,
@@ -970,24 +1302,74 @@ namespace QuizApi.Services
 
             try
             {
-                var answer = await groqClient.ChatAsync(
+                var completion = await groqClient.ChatDetailedAsync(
                     systemPrompt,
                     new List<ChatMessage>(),
                     userPrompt,
-                    MaxAiResponseTokens,
+                    new GroqRequestOptions(MaxTokens: MaxAiResponseTokens, ReasoningEffort: "low"),
                     cancellationToken);
 
-                if (string.IsNullOrWhiteSpace(answer))
+                if (string.IsNullOrWhiteSpace(completion.Content))
                 {
                     _logger.LogWarning("Groq trả về phản hồi rỗng cho QuestionId={QuestionId}", questionId);
                     return (false, null, AskAiOutcome.Error(503, "AI_SERVICE_UNAVAILABLE", "Dịch vụ gia sư AI hiện không phản hồi hợp lệ. Vui lòng thử lại sau."));
                 }
 
-                return (true, answer.Trim(), null);
+                return (true, completion, null);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
+            }
+            catch (GroqApiException groqEx)
+            {
+                _logger.LogError(groqEx, "Gọi Groq API thất bại ({FailureKind}) trong AskAiWrongQuestionAsync (QuestionId={QuestionId})", groqEx.FailureKind, questionId);
+                return groqEx.FailureKind switch
+                {
+                    GroqFailureKind.RateLimited => (
+                        false,
+                        null,
+                        AskAiOutcome.Error(
+                            429,
+                            "RATE_LIMITED",
+                            groqEx.RetryAfterSeconds.HasValue
+                                ? $"Dịch vụ gia sư AI đang chạm giới hạn tần suất. Vui lòng thử lại sau khoảng {groqEx.RetryAfterSeconds.Value} giây."
+                                : "Dịch vụ gia sư AI đang chạm giới hạn tần suất. Vui lòng đợi ít giây rồi thử lại.",
+                            questionId,
+                            groqEx.RetryAfterSeconds)),
+                    GroqFailureKind.ContextTooLong => (
+                        false,
+                        null,
+                        AskAiOutcome.Error(
+                            413,
+                            "CONTEXT_TOO_LONG",
+                            "Nội dung câu hỏi quá dài để gửi cho gia sư AI.",
+                            questionId)),
+                    GroqFailureKind.ModelUnavailable => (
+                        false,
+                        null,
+                        AskAiOutcome.Error(
+                            503,
+                            "MODEL_UNAVAILABLE",
+                            "Mô hình gia sư AI hiện không khả dụng. Vui lòng thử lại sau.",
+                            questionId)),
+                    GroqFailureKind.HttpClientTimeout => (
+                        false,
+                        null,
+                        AskAiOutcome.Error(
+                            504,
+                            "UPSTREAM_TIMEOUT",
+                            "Dịch vụ gia sư AI phản hồi quá thời gian cho phép. Vui lòng thử lại sau.",
+                            questionId)),
+                    _ => (
+                        false,
+                        null,
+                        AskAiOutcome.Error(
+                            503,
+                            "AI_SERVICE_UNAVAILABLE",
+                            "Dịch vụ gia sư AI đang tạm thời gián đoạn. Vui lòng thử lại sau.",
+                            questionId))
+                };
             }
             catch (Exception ex)
             {
@@ -1566,6 +1948,8 @@ namespace QuizApi.Services
         public int QuestionId { get; set; }
         public string Mode { get; set; } = string.Empty;
         public string Answer { get; set; } = string.Empty;
+        public bool IsTruncated { get; set; }
+        public string? FinishReason { get; set; }
     }
 
     public class AskAiOutcome
@@ -1574,12 +1958,25 @@ namespace QuizApi.Services
         public string? Code { get; private set; }
         public string? Message { get; private set; }
         public int? QuestionId { get; private set; }
+        public int? RetryAfterSeconds { get; private set; }
         public AskWrongQuestionAiResponse? Data { get; private set; }
 
         public static AskAiOutcome Ok(AskWrongQuestionAiResponse data) =>
             new() { StatusCode = 200, Data = data };
 
-        public static AskAiOutcome Error(int statusCode, string code, string message, int? questionId = null) =>
-            new() { StatusCode = statusCode, Code = code, Message = message, QuestionId = questionId };
+        public static AskAiOutcome Error(
+            int statusCode,
+            string code,
+            string message,
+            int? questionId = null,
+            int? retryAfterSeconds = null) =>
+            new()
+            {
+                StatusCode = statusCode,
+                Code = code,
+                Message = message,
+                QuestionId = questionId,
+                RetryAfterSeconds = retryAfterSeconds
+            };
     }
 }

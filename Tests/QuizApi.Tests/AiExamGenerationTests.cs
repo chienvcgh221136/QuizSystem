@@ -259,6 +259,7 @@ namespace QuizApi.Tests
 
         private sealed class QueuedFakeGroqVisionClient : IGroqVisionClient
         {
+            private readonly object _sync = new();
             private readonly Queue<string> _responses = new();
             public List<(string SystemPrompt, int ImageCount)> CapturedCalls { get; } = new();
 
@@ -273,13 +274,17 @@ namespace QuizApi.Tests
                 List<string> base64Images,
                 System.Threading.CancellationToken cancellationToken = default)
             {
-                CapturedCalls.Add((systemPrompt, base64Images?.Count ?? 0));
-                return Task.FromResult(_responses.Count > 0 ? _responses.Dequeue() : "[]");
+                lock (_sync)
+                {
+                    CapturedCalls.Add((systemPrompt, base64Images?.Count ?? 0));
+                    return Task.FromResult(_responses.Count > 0 ? _responses.Dequeue() : "[]");
+                }
             }
         }
 
         private sealed class DualFakeGroqClient : IGroqVisionClient, IGroqChatClient
         {
+            private readonly object _sync = new();
             private readonly Queue<string> _chatResponses = new();
             public List<(string SystemPrompt, string UserMessage)> ChatCalls { get; } = new();
             public List<(string SystemPrompt, int ImageCount)> VisionCalls { get; } = new();
@@ -297,8 +302,11 @@ namespace QuizApi.Tests
                 int? maxTokens = null,
                 System.Threading.CancellationToken cancellationToken = default)
             {
-                ChatCalls.Add((systemPrompt, userMessage));
-                return Task.FromResult(_chatResponses.Count > 0 ? _chatResponses.Dequeue() : "[]");
+                lock (_sync)
+                {
+                    ChatCalls.Add((systemPrompt, userMessage));
+                    return Task.FromResult(_chatResponses.Count > 0 ? _chatResponses.Dequeue() : "[]");
+                }
             }
 
             public Task<string> ChatWithVisionAsync(
@@ -306,13 +314,17 @@ namespace QuizApi.Tests
                 List<string> base64Images,
                 System.Threading.CancellationToken cancellationToken = default)
             {
-                VisionCalls.Add((systemPrompt, base64Images?.Count ?? 0));
-                return Task.FromResult("[]");
+                lock (_sync)
+                {
+                    VisionCalls.Add((systemPrompt, base64Images?.Count ?? 0));
+                    return Task.FromResult("[]");
+                }
             }
         }
 
         private sealed class SplitFallbackVisionClient : IGroqVisionClient
         {
+            private readonly object _sync = new();
             private readonly Queue<string> _singleResponses = new();
             public List<int> BatchSizesAttempted { get; } = new();
 
@@ -328,10 +340,13 @@ namespace QuizApi.Tests
                 System.Threading.CancellationToken cancellationToken = default)
             {
                 int count = base64Images?.Count ?? 0;
-                BatchSizesAttempted.Add(count);
-                if (count > 1)
-                    throw new Exception("Groq API Error: RequestEntityTooLarge - 413 payload too large");
-                return Task.FromResult(_singleResponses.Count > 0 ? _singleResponses.Dequeue() : "[]");
+                lock (_sync)
+                {
+                    BatchSizesAttempted.Add(count);
+                    if (count > 1)
+                        throw new Exception("Groq API Error: RequestEntityTooLarge - 413 payload too large");
+                    return Task.FromResult(_singleResponses.Count > 0 ? _singleResponses.Dequeue() : "[]");
+                }
             }
         }
 
@@ -2263,14 +2278,27 @@ namespace QuizApi.Tests
             var config = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>
                 {
+                    ["GroqSettings:ApiKey"] = "test-groq-key",
+                    ["GroqSettings:VisionFallbackModels:0"] = "qwen/qwen3.6-27b"
+                })
+                .Build();
+
+            var defaultConfig = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
                     ["GroqSettings:ApiKey"] = "test-groq-key"
                 })
                 .Build();
 
             var prevVisionEnv = Environment.GetEnvironmentVariable("GROQ_VISION_MODEL");
+            var prevVisionFallbackEnv = Environment.GetEnvironmentVariable("GROQ_VISION_FALLBACK_MODELS");
             Environment.SetEnvironmentVariable("GROQ_VISION_MODEL", null);
+            Environment.SetEnvironmentVariable("GROQ_VISION_FALLBACK_MODELS", null);
             try
             {
+                var defaultGroq = new GroqService(new HttpClient(handler), defaultConfig);
+                Assert.Equal(new[] { "qwen/qwen3.8-27b" }, defaultGroq.VisionCandidateModels);
+
                 var groq = new GroqService(httpClient, config);
                 var result = await groq.ChatWithVisionAsync("prompt", new List<string> { "AAAA" });
 
@@ -2280,6 +2308,7 @@ namespace QuizApi.Tests
             finally
             {
                 Environment.SetEnvironmentVariable("GROQ_VISION_MODEL", prevVisionEnv);
+                Environment.SetEnvironmentVariable("GROQ_VISION_FALLBACK_MODELS", prevVisionFallbackEnv);
             }
         }
 

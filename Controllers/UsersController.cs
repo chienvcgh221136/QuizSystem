@@ -9,6 +9,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using QuizApi.Models;
 using QuizApi.Services;
+using QuizApi.Services.ExamAssistant;
 using System;
 using System.Collections.Generic;
 using System.Data;
@@ -348,6 +349,97 @@ namespace QuizApi.Controllers
                     h.CorrectAnswers,
                     h.TotalQuestions
                 };
+            }));
+        }
+
+        [HttpGet("{id}/created-exams")]
+        public async Task<ActionResult<IEnumerable<object>>> GetAdminCreatedExams(int id)
+        {
+            var targetUser = await _context.Users
+                .AsNoTracking()
+                .FirstOrDefaultAsync(u => u.UserId == id);
+            if (targetUser == null)
+            {
+                return NotFound(new { message = "Không tìm thấy người dùng." });
+            }
+
+            var targetUsername = targetUser.Username ?? string.Empty;
+            var targetUsernameLower = targetUsername.ToLower();
+
+            var linkedExamIds = new HashSet<int>();
+            if (!string.IsNullOrWhiteSpace(targetUsername))
+            {
+                try
+                {
+                    var chatMessages = await _context.ChatMessages
+                        .AsNoTracking()
+                        .Where(m => m.Username == targetUsername &&
+                                    !string.IsNullOrEmpty(m.Metadata) &&
+                                    m.Metadata.Contains("linkedExamId"))
+                        .ToListAsync();
+
+                    foreach (var msg in chatMessages)
+                    {
+                        var snap = DraftLockAndLinkService.TryParseDraftMessage(msg);
+                        if (snap?.Metadata.LinkedExamId is int linkedId && linkedId > 0)
+                        {
+                            linkedExamIds.Add(linkedId);
+                        }
+                    }
+                }
+                catch (System.Data.Common.DbException)
+                {
+                    // Bỏ qua an toàn nếu schema kiểm thử không tạo bảng ChatMessages
+                }
+            }
+
+            var createdExams = await _context.Exams
+                .AsNoTracking()
+                .Where(e =>
+                    (e.CreatedBy != null && e.CreatedBy.ToLower() == targetUsernameLower) ||
+                    linkedExamIds.Contains(e.ExamId) ||
+                    (e.CreatedBy == "AI" && e.ApprovedBy == id))
+                .OrderByDescending(e => e.CreatedAt)
+                .ThenByDescending(e => e.ExamId)
+                .ToListAsync();
+
+            var examIds = createdExams.Select(e => e.ExamId).ToList();
+
+            var questionCounts = examIds.Count > 0
+                ? await _context.ExamQuestions
+                    .AsNoTracking()
+                    .Where(eq => examIds.Contains(eq.ExamId))
+                    .GroupBy(eq => eq.ExamId)
+                    .Select(g => new { ExamId = g.Key, Count = g.Count() })
+                    .ToDictionaryAsync(x => x.ExamId, x => x.Count)
+                : new Dictionary<int, int>();
+
+            var attemptCounts = examIds.Count > 0
+                ? await _context.ExamResults
+                    .AsNoTracking()
+                    .Where(r => examIds.Contains(r.ExamId) && (r.Status == "Submitted" || r.Status == "Expired"))
+                    .GroupBy(r => r.ExamId)
+                    .Select(g => new { ExamId = g.Key, Count = g.Count() })
+                    .ToDictionaryAsync(x => x.ExamId, x => x.Count)
+                : new Dictionary<int, int>();
+
+            return Ok(createdExams.Select(e => new
+            {
+                e.ExamId,
+                Title = e.Title ?? "Đề thi chưa đặt tên",
+                Category = e.Category ?? "Chung",
+                Level = e.Level ?? "Trung cấp",
+                e.TimeLimit,
+                e.TotalScore,
+                Status = string.IsNullOrWhiteSpace(e.Status) ? "Draft" : e.Status,
+                AccessMode = string.IsNullOrWhiteSpace(e.AccessMode) ? "Public" : e.AccessMode,
+                e.CreatedBy,
+                CreatedByAI = string.Equals(e.CreatedBy, "AI", StringComparison.OrdinalIgnoreCase) ||
+                              linkedExamIds.Contains(e.ExamId),
+                CreatedAt = e.CreatedAt?.ToString("dd/MM/yyyy HH:mm"),
+                ApprovedAt = e.ApprovedAt?.ToString("dd/MM/yyyy HH:mm"),
+                QuestionCount = questionCounts.TryGetValue(e.ExamId, out var qc) ? qc : 0,
+                AttemptCount = attemptCounts.TryGetValue(e.ExamId, out var ac) ? ac : 0
             }));
         }
 

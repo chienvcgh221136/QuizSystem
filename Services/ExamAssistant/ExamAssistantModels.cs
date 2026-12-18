@@ -162,6 +162,8 @@ namespace QuizApi.Services.ExamAssistant
         public bool UsedLocalFallback { get; set; }
         public bool ServiceUnavailable { get; set; }
         public bool PayloadTooLarge { get; set; }
+        public bool RateLimited { get; set; }
+        public int? RetryAfterSeconds { get; set; }
         public string? RefusalMessage { get; set; }
         public ExamCreationPlan? CreationPlan { get; set; }
         public ExamModificationPlan? ModificationPlan { get; set; }
@@ -463,6 +465,10 @@ namespace QuizApi.Services.ExamAssistant
 
         [JsonPropertyName("message")]
         public string? Message { get; set; }
+
+        [JsonPropertyName("sessionKey")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? SessionKey { get; set; }
     }
 
     public sealed class DraftSnapshot

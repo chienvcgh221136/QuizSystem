@@ -64,13 +64,26 @@ namespace QuizApi.Controllers
         private readonly FileParserService _fileParser;
         private readonly IGroqVisionClient _groqService;
         private readonly CloudinaryService _cloudinary;
+        private readonly UserAiDailyQuotaService? _dailyQuota;
+        private readonly IAiUsageLogger? _usageLogger;
+        private readonly AiResilienceOptions _aiOptions;
 
-        public ExamsController(QuizDbContext context, FileParserService fileParser, IGroqVisionClient groqService, CloudinaryService cloudinary)
+        public ExamsController(
+            QuizDbContext context,
+            FileParserService fileParser,
+            IGroqVisionClient groqService,
+            CloudinaryService cloudinary,
+            UserAiDailyQuotaService? dailyQuota = null,
+            IAiUsageLogger? usageLogger = null,
+            AiResilienceOptions? aiOptions = null)
         {
-            _context    = context;
-            _fileParser = fileParser;
+            _context     = context;
+            _fileParser  = fileParser;
             _groqService = groqService;
             _cloudinary  = cloudinary;
+            _dailyQuota  = dailyQuota;
+            _usageLogger = usageLogger;
+            _aiOptions   = aiOptions ?? new AiResilienceOptions();
         }
 
         private const double FixedExamTotalScore = 10.0;
@@ -2372,19 +2385,48 @@ namespace QuizApi.Controllers
             if (extension != ".pdf" && extension != ".docx")
                 return BadRequest(new { message = "Chỉ hỗ trợ file .pdf hoặc .docx." });
 
+            var (userId, userRole) = ResolveVisionCallerIdentity();
+            AiDailyQuotaReservationHandle? reservation = null;
+            if (!TryReserveVisionQuota(userId, userRole, out reservation, out var quotaError))
+            {
+                return quotaError!;
+            }
+
+            var startedAtUtc = DateTimeOffset.UtcNow;
+            var totalTimeout = TimeSpan.FromSeconds(_aiOptions.VisionTotalTimeoutSeconds);
+            using var visionTotalCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext?.RequestAborted ?? CancellationToken.None);
+            visionTotalCts.CancelAfter(totalTimeout);
+
+            var correlationId = _usageLogger?.NormalizeCorrelationId(Request?.Headers["X-Correlation-Id"].FirstOrDefault())
+                ?? Guid.NewGuid().ToString("N");
+            var execContext = new AiExecutionContext(
+                correlationId,
+                Guid.NewGuid().ToString("N"),
+                reservation?.ReservationId,
+                "ExamsParseVision",
+                startedAtUtc.Add(totalTimeout),
+                startedAtUtc);
+
+            string outcomeLabel = "Completed";
+            string? failureReason = null;
+
             try
             {
-                // 1. Trích xuất từng trang thành ảnh Base64
+                // 1. Trích xuất từng trang thành ảnh Base64 (tối đa MaxPdfPages = 30 trang)
                 ParsedDocument parsed;
                 using (var stream = file.OpenReadStream())
                 {
                     parsed = extension == ".pdf"
-                        ? await _fileParser.ExtractFromPdfAsync(stream)
-                        : await _fileParser.ExtractFromDocxAsync(stream);
+                        ? await _fileParser.ExtractFromPdfAsync(stream, _aiOptions.MaxPdfPages)
+                        : await _fileParser.ExtractFromDocxAsync(stream, _aiOptions.MaxPdfPages);
                 }
 
                 if (parsed.TotalPages == 0)
+                {
+                    outcomeLabel = "ValidationError";
+                    failureReason = "EMPTY_DOCUMENT";
                     return BadRequest(new { message = "Không thể đọc nội dung từ file. File có thể bị hỏng hoặc rỗng." });
+                }
 
                 // 2. System Prompt chi tiết cho AI Vision
                 string systemPrompt = $@"
@@ -2408,28 +2450,50 @@ Quy tắc bắt buộc:
 {QuestionFormattingRules.VietnameseExtractionRules}
 ";
 
-                // 3. Chia nhỏ ảnh thành các chunk (tối đa 3 trang/request theo giới hạn Qwen Vision)
-                const int chunkSize = 3;
-                var allQuestions = new List<object>();
-                var acceptedSignatures = new List<(string Fingerprint, string OptionSig)>();
-                var exactFingerprints = new HashSet<string>(StringComparer.Ordinal);
-                var pageImages = parsed.PageImages;
-                var chunkErrors = new List<string>();
+                // 3. Chia nhỏ ảnh thành các chunk theo capability provider (1 khi Qwen OTPM active, ngược lại 2 trang/chunk) và giới hạn MaxVisionChunks = 15
+                bool conservativeOtpm = ShouldUseConservativeVisionBatching();
+                int chunkSize = conservativeOtpm ? 1 : 2;
+                var pageImages = parsed.PageImages.Take(_aiOptions.MaxPdfPages).ToList();
+                var workItems = new List<(string Prompt, List<string> Images, bool PreferChatClient)>();
 
-                for (int i = 0; i < pageImages.Count; i += chunkSize)
+                for (int i = 0; i < pageImages.Count && workItems.Count < _aiOptions.MaxVisionChunks; i += chunkSize)
                 {
                     var chunk = pageImages.Skip(i).Take(chunkSize).ToList();
                     var chunkPrompt = pageImages.Count > chunkSize
                         ? $"{systemPrompt}\n\n[Đây là trang {i + 1} đến {Math.Min(i + chunkSize, pageImages.Count)} trong tổng số {pageImages.Count} trang. Chỉ trích xuất câu hỏi từ các trang này.]"
                         : systemPrompt;
+                    workItems.Add((chunkPrompt, chunk, false));
+                }
 
-                    var rawResponses = await InvokeVisionOrChatWithRetryAsync(
-                        chunkPrompt,
-                        chunk,
-                        preferChatClient: false,
-                        chunkErrors);
+                if (!ValidateVisionWorkItemsBytes(workItems, out var byteLimitError))
+                {
+                    outcomeLabel = "ValidationError";
+                    failureReason = "VISION_BYTES_EXCEEDED";
+                    return BadRequest(new { message = byteLimitError, code = "AI_BAD_REQUEST" });
+                }
 
-                    foreach (var rawResponse in rawResponses)
+                var chunkErrors = new List<string>();
+                List<VisionExtractionBatchResult> orderedResults;
+                using (AiExecutionScope.Begin(execContext))
+                {
+                    orderedResults = await ExecuteVisionChunksOrderedAsync(
+                        workItems,
+                        conservativeOtpm,
+                        execContext,
+                        chunkErrors,
+                        visionTotalCts.Token);
+                }
+
+                var allQuestions = new List<object>();
+                var acceptedSignatures = new List<(string Fingerprint, string OptionSig)>();
+                var exactFingerprints = new HashSet<string>(StringComparer.Ordinal);
+                bool anyTruncated = false;
+
+                foreach (var batchRes in orderedResults)
+                {
+                    if (batchRes.AnyTruncated) anyTruncated = true;
+
+                    foreach (var rawResponse in batchRes.RawResponses)
                     {
                         foreach (var pq in ParseVisionQuestionsFromRaw(rawResponse, acceptedSignatures, exactFingerprints))
                         {
@@ -2448,12 +2512,23 @@ Quy tắc bắt buộc:
                     message = $"Đã trích xuất thành công {allQuestions.Count} câu hỏi từ {parsed.TotalPages} trang.",
                     totalPages = parsed.TotalPages,
                     totalQuestions = allQuestions.Count,
-                    questions = allQuestions
+                    questions = allQuestions,
+                    isTruncated = anyTruncated,
+                    warning = anyTruncated
+                        ? "Một hoặc nhiều trang đã chạm giới hạn độ dài đầu ra của AI; danh sách câu hỏi có thể chưa đầy đủ."
+                        : null
                 });
             }
             catch (Exception ex)
             {
+                outcomeLabel = "Error";
+                failureReason = ex.GetType().Name;
                 return StatusCode(500, new { message = "Lỗi khi xử lý file với Vision AI.", error = ex.Message });
+            }
+            finally
+            {
+                _dailyQuota?.SettleByOutcome(reservation, execContext.ToOutcome());
+                LogVisionAiUsage(userId, execContext, outcomeLabel, failureReason);
             }
         }
 
@@ -2808,63 +2883,140 @@ Quy tắc bắt buộc:
                 || msg.Contains("rate_limit", StringComparison.OrdinalIgnoreCase);
         }
 
-        private async Task<List<string>> InvokeVisionOrChatWithRetryAsync(
+        private const int MaxVisionRateLimitAutoWaitSeconds = 15;
+
+        private sealed class VisionExtractionBatchResult
+        {
+            public List<string> RawResponses { get; } = new();
+            public bool AnyTruncated { get; set; }
+            public int? MaxRetryAfterSeconds { get; set; }
+        }
+
+        private async Task<VisionExtractionBatchResult> InvokeVisionOrChatWithRetryAsync(
             string prompt,
             List<string> images,
             bool preferChatClient,
-            List<string> chunkErrors)
+            List<string> chunkErrors,
+            CancellationToken cancellationToken = default)
         {
-            var responses = new List<string>();
+            var batchResult = new VisionExtractionBatchResult();
 
-            async Task<string> CallSingleAsync()
+            async Task<GroqCompletionResult> CallSingleAsync()
             {
                 if (preferChatClient && images.Count == 0 && _groqService is IGroqChatClient chatClient)
                 {
-                    return await chatClient.ChatAsync(
+                    return await chatClient.ChatDetailedAsync(
                         prompt,
                         new List<ChatMessage>(),
                         "Hãy trích xuất toàn bộ câu hỏi trắc nghiệm từ tài liệu trên theo đúng định dạng JSON mảng.",
-                        maxTokens: 8000);
+                        new GroqRequestOptions(MaxTokens: 4000, ReasoningEffort: "low"),
+                        cancellationToken);
                 }
-                return await _groqService.ChatWithVisionAsync(prompt, images);
+
+                // Vision: truyền trần bảo thủ 900; GroqService.ChatWithVisionDetailedAsync sẽ reserve OTPM và gửi thẳng GrantedMaxTokens vào max_tokens
+                return await _groqService.ChatWithVisionDetailedAsync(
+                    prompt,
+                    images,
+                    new GroqRequestOptions(MaxTokens: GroqQuotaTracker.DefaultConservativeVisionCeiling),
+                    cancellationToken);
+            }
+
+            void RecordCompletion(GroqCompletionResult completion)
+            {
+                if (!string.IsNullOrWhiteSpace(completion.Content))
+                {
+                    batchResult.RawResponses.Add(completion.Content);
+                }
+                if (completion.Status != GroqCompletionStatus.Complete)
+                {
+                    batchResult.AnyTruncated = true;
+                }
             }
 
             try
             {
-                responses.Add(await CallSingleAsync());
-                return responses;
+                RecordCompletion(await CallSingleAsync());
+                return batchResult;
+            }
+            catch (GroqApiException groqEx) when (groqEx.FailureKind == GroqFailureKind.RateLimited)
+            {
+                // ResilientAiClient đã tự điều phối fallback/retry theo ngân sách MaxChunkProviderAttempts = 6 -> không nhân đôi retry ở tầng Controller!
+                if (_groqService is ResilientAiClient)
+                {
+                    if (groqEx.RetryAfterSeconds.HasValue)
+                    {
+                        batchResult.MaxRetryAfterSeconds = Math.Max(batchResult.MaxRetryAfterSeconds ?? 0, groqEx.RetryAfterSeconds.Value);
+                    }
+                    chunkErrors.Add(groqEx.Message);
+                    return batchResult;
+                }
+
+                // Legacy non-ResilientAiClient path: giữ tối đa 1 lần chờ Retry-After (<= 15s)
+                int waitSeconds = groqEx.RetryAfterSeconds ?? 10;
+                batchResult.MaxRetryAfterSeconds = Math.Max(batchResult.MaxRetryAfterSeconds ?? 0, waitSeconds);
+
+                if (waitSeconds <= MaxVisionRateLimitAutoWaitSeconds)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(waitSeconds + 1), cancellationToken);
+                    try
+                    {
+                        RecordCompletion(await CallSingleAsync());
+                        return batchResult;
+                    }
+                    catch (GroqApiException retryEx)
+                    {
+                        if (retryEx.RetryAfterSeconds.HasValue)
+                        {
+                            batchResult.MaxRetryAfterSeconds = Math.Max(batchResult.MaxRetryAfterSeconds ?? 0, retryEx.RetryAfterSeconds.Value);
+                        }
+                        Console.WriteLine($"[Vision] Chunk lỗi sau retry 429: {retryEx.Message}");
+                        chunkErrors.Add(retryEx.Message);
+                        return batchResult;
+                    }
+                    catch (Exception retryEx)
+                    {
+                        Console.WriteLine($"[Vision] Chunk lỗi sau retry 429: {retryEx.Message}");
+                        chunkErrors.Add(retryEx.Message);
+                        return batchResult;
+                    }
+                }
+
+                Console.WriteLine($"[Vision] Bỏ qua retry vì Retry-After={waitSeconds}s > {MaxVisionRateLimitAutoWaitSeconds}s: {groqEx.Message}");
+                chunkErrors.Add(groqEx.Message);
+                return batchResult;
             }
             catch (Exception firstEx)
             {
                 if (IsRateLimitException(firstEx))
                 {
-                    await Task.Delay(1200);
-                    try
-                    {
-                        responses.Add(await CallSingleAsync());
-                        return responses;
-                    }
-                    catch (Exception retryEx)
-                    {
-                        firstEx = retryEx;
-                    }
+                    // Legacy non-GroqApiException 429: tuyệt đối không chia đôi chunk
+                    Console.WriteLine($"[Vision] Chunk bị rate limit (429): {firstEx.Message}");
+                    chunkErrors.Add(firstEx.Message);
+                    return batchResult;
                 }
 
-                // Nếu gửi nhiều ảnh một lúc bị lỗi (413/timeout/429), tự động chia nhỏ từng nửa hoặc từng trang
-                if (images.Count > 1)
+                // Chỉ tách nhỏ batch khi gặp lỗi kích thước payload (413 ContextTooLong), KHÔNG tách khi 429 OTPM
+                bool isPayloadTooLarge = firstEx is GroqApiException { FailureKind: GroqFailureKind.ContextTooLong }
+                    || (firstEx.Message?.Contains("413", StringComparison.OrdinalIgnoreCase) ?? false)
+                    || (firstEx.Message?.Contains("RequestEntityTooLarge", StringComparison.OrdinalIgnoreCase) ?? false);
+
+                if (isPayloadTooLarge && images.Count > 1)
                 {
                     int mid = images.Count / 2;
                     var firstHalf = images.Take(mid).ToList();
                     var secondHalf = images.Skip(mid).ToList();
 
-                    responses.AddRange(await InvokeVisionOrChatWithRetryAsync(prompt, firstHalf, preferChatClient: false, chunkErrors));
-                    responses.AddRange(await InvokeVisionOrChatWithRetryAsync(prompt, secondHalf, preferChatClient: false, chunkErrors));
-                    return responses;
+                    var r1 = await InvokeVisionOrChatWithRetryAsync(prompt, firstHalf, preferChatClient: false, chunkErrors, cancellationToken);
+                    var r2 = await InvokeVisionOrChatWithRetryAsync(prompt, secondHalf, preferChatClient: false, chunkErrors, cancellationToken);
+                    batchResult.RawResponses.AddRange(r1.RawResponses);
+                    batchResult.RawResponses.AddRange(r2.RawResponses);
+                    batchResult.AnyTruncated = r1.AnyTruncated || r2.AnyTruncated;
+                    return batchResult;
                 }
 
                 Console.WriteLine($"[Vision] Chunk lỗi: {firstEx.Message}");
-                chunkErrors.Add(firstEx.Message);
-                return responses;
+                chunkErrors.Add(firstEx.Message ?? "Lỗi không xác định khi gọi Vision AI.");
+                return batchResult;
             }
         }
 
@@ -2878,6 +3030,237 @@ Quy tắc bắt buộc:
         /// → Gửi text + ảnh lên Groq Vision → AI trả về câu hỏi JSON
         /// → Lưu ảnh vào disk → gắn ImageUrl đúng cho từng câu hỏi
         /// </summary>
+        private (int UserId, string? Role) ResolveVisionCallerIdentity()
+        {
+            int userId = 0;
+            var idClaim = User?.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
+            if (int.TryParse(idClaim, out var parsed) && parsed > 0)
+            {
+                userId = parsed;
+            }
+            var role = User?.FindFirst(System.Security.Claims.ClaimTypes.Role)?.Value ?? "Admin";
+            return (userId, role);
+        }
+
+        private bool TryReserveVisionQuota(
+            int userId,
+            string? role,
+            out AiDailyQuotaReservationHandle? handle,
+            out IActionResult? errorResult)
+        {
+            handle = null;
+            errorResult = null;
+            if (_dailyQuota == null)
+            {
+                return true;
+            }
+
+            var reserve = _dailyQuota.TryReserve(
+                userId,
+                role,
+                TimeSpan.FromSeconds(_aiOptions.VisionReservationTtlSeconds));
+            if (reserve.Allowed)
+            {
+                handle = reserve.Handle;
+                return true;
+            }
+
+            if (Response != null)
+            {
+                Response.Headers["Retry-After"] = reserve.RetryAfterSeconds.ToString();
+            }
+
+            if (reserve.CapacitySaturated)
+            {
+                errorResult = StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                {
+                    code = "AI_PROVIDER_BUSY",
+                    message = "Hệ thống Vision AI đang tạm quá tải. Vui lòng thử lại sau ít giây.",
+                    retryAfterSeconds = reserve.RetryAfterSeconds
+                });
+                return false;
+            }
+
+            errorResult = StatusCode(StatusCodes.Status429TooManyRequests, new
+            {
+                code = "AI_DAILY_QUOTA_EXCEEDED",
+                message = $"Bạn đã sử dụng hết {reserve.DailyLimit} lượt AI trong ngày hôm nay.",
+                retryAfterSeconds = reserve.RetryAfterSeconds,
+                dailyLimit = reserve.DailyLimit,
+                usedToday = reserve.UsedToday
+            });
+            return false;
+        }
+
+        private bool ValidateVisionWorkItemsBytes(
+            List<(string Prompt, List<string> Images, bool PreferChatClient)> workItems,
+            out string? errorMessage)
+        {
+            errorMessage = null;
+            long totalBytes = 0;
+
+            foreach (var item in workItems)
+            {
+                long chunkBytes = 0;
+                foreach (var raw in item.Images)
+                {
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+                    var b64 = raw.Trim();
+                    var commaIdx = b64.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ? b64.IndexOf(',') : -1;
+                    if (commaIdx >= 0) b64 = b64.Substring(commaIdx + 1).Trim();
+
+                    int padding = b64.EndsWith("==", StringComparison.Ordinal) ? 2 : (b64.EndsWith("=", StringComparison.Ordinal) ? 1 : 0);
+                    long decodedLen = Math.Max(0, ((long)b64.Length * 3) / 4 - padding);
+                    chunkBytes += decodedLen;
+                    totalBytes += decodedLen;
+                }
+
+                if (chunkBytes > _aiOptions.MaxChunkBytes)
+                {
+                    errorMessage = $"Kích thước chunk ảnh Vision ({chunkBytes} bytes) vượt quá giới hạn tối đa ({_aiOptions.MaxChunkBytes} bytes).";
+                    return false;
+                }
+
+                if (totalBytes > _aiOptions.MaxTotalVisionBytes)
+                {
+                    errorMessage = $"Tổng kích thước ảnh Vision ({totalBytes} bytes) vượt quá giới hạn tối đa ({_aiOptions.MaxTotalVisionBytes} bytes).";
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private bool ShouldUseConservativeVisionBatching()
+        {
+            if (_groqService is IVisionBatchingPolicy policy)
+            {
+                return policy.RequiresConservativeVisionBatching;
+            }
+
+            return _groqService is GroqService realGroq
+                && GroqQuotaTracker.IsOtpmTrackedVisionModel(realGroq.ActiveVisionModel);
+        }
+
+        private async Task<List<VisionExtractionBatchResult>> ExecuteVisionChunksOrderedAsync(
+            List<(string Prompt, List<string> Images, bool PreferChatClient)> workItems,
+            bool conservativeOtpm,
+            AiExecutionContext execContext,
+            List<string> chunkErrors,
+            CancellationToken totalCancellationToken)
+        {
+            int count = Math.Min(workItems.Count, _aiOptions.MaxVisionChunks);
+            var indexedResults = new VisionExtractionBatchResult?[count];
+            var errorLock = new object();
+            int maxConcurrency = conservativeOtpm ? 1 : Math.Max(1, _aiOptions.MaxConcurrentVisionChunks);
+
+            using var workerGate = new SemaphoreSlim(maxConcurrency, maxConcurrency);
+            var runningTasks = new List<Task>(count);
+
+            for (int idx = 0; idx < count; idx++)
+            {
+                if (totalCancellationToken.IsCancellationRequested || execContext.GetRemainingBudget() <= TimeSpan.Zero)
+                {
+                    break;
+                }
+
+                try
+                {
+                    await workerGate.WaitAsync(totalCancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                if (totalCancellationToken.IsCancellationRequested || execContext.GetRemainingBudget() <= TimeSpan.Zero)
+                {
+                    workerGate.Release();
+                    break;
+                }
+
+                int chunkIndex = idx;
+                var item = workItems[chunkIndex];
+                execContext.IncrementChunkCount();
+
+                runningTasks.Add(Task.Run(async () =>
+                {
+                    try
+                    {
+                        var remaining = execContext.GetRemainingBudget();
+                        if (remaining <= TimeSpan.Zero || totalCancellationToken.IsCancellationRequested)
+                        {
+                            return;
+                        }
+
+                        var maxChunkDuration = TimeSpan.FromSeconds(_aiOptions.MaxChunkTimeoutSeconds);
+                        var chunkTimeout = remaining < maxChunkDuration ? remaining : maxChunkDuration;
+                        using var chunkCts = CancellationTokenSource.CreateLinkedTokenSource(totalCancellationToken);
+                        chunkCts.CancelAfter(chunkTimeout);
+
+                        var localErrors = new List<string>();
+                        var res = await InvokeVisionOrChatWithRetryAsync(
+                            item.Prompt,
+                            item.Images,
+                            item.PreferChatClient,
+                            localErrors,
+                            chunkCts.Token);
+
+                        indexedResults[chunkIndex] = res;
+                        if (localErrors.Count > 0)
+                        {
+                            lock (errorLock)
+                            {
+                                chunkErrors.AddRange(localErrors);
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // T_chunk or visionTotalCts expired -> preserve completed chunks cleanly
+                    }
+                    finally
+                    {
+                        workerGate.Release();
+                    }
+                }, CancellationToken.None));
+            }
+
+            if (runningTasks.Count > 0)
+            {
+                await Task.WhenAll(runningTasks);
+            }
+
+            return indexedResults.Where(r => r != null).Cast<VisionExtractionBatchResult>().ToList();
+        }
+
+        private void LogVisionAiUsage(int userId, AiExecutionContext ctx, string outcome, string? failureReason)
+        {
+            if (_usageLogger == null) return;
+            var completedAt = DateTimeOffset.UtcNow;
+            var usage = ctx.LastUsage;
+            _usageLogger.Log(new AiUsageLogEntry(
+                CorrelationId: ctx.CorrelationId,
+                LogicalRequestId: ctx.LogicalRequestId,
+                ReservationId: ctx.ReservationId,
+                UserIdHash: _usageLogger.ComputeUserIdHash(userId),
+                Feature: ctx.Feature,
+                Provider: ctx.LastProvider,
+                Model: ctx.LastModel,
+                ProviderAttemptCount: ctx.ProviderAttemptCount,
+                ChunkCount: ctx.ChunkCount,
+                UsageStatus: ctx.UsageStatus,
+                PromptTokens: usage?.PromptTokens,
+                CompletionTokens: usage?.CompletionTokens,
+                StartedAtUtc: ctx.StartedAtUtc,
+                CompletedAtUtc: completedAt,
+                DurationMs: (long)Math.Max(0, (completedAt - ctx.StartedAtUtc).TotalMilliseconds),
+                FallbackCount: ctx.FallbackCount,
+                CacheStatus: "None",
+                Outcome: outcome,
+                FailureReason: failureReason));
+        }
+
         [HttpPost("parse-vision-smart")]
         [Authorize(Roles = "Admin")]
         public async Task<IActionResult> ParseDocumentWithVisionSmart(
@@ -2890,6 +3273,31 @@ Quy tắc bắt buộc:
             var extension = Path.GetExtension(file.FileName).ToLowerInvariant();
             if (extension != ".pdf" && extension != ".docx")
                 return BadRequest(new { message = "Chỉ hỗ trợ file .pdf hoặc .docx." });
+
+            var (userId, userRole) = ResolveVisionCallerIdentity();
+            AiDailyQuotaReservationHandle? reservation = null;
+            if (!TryReserveVisionQuota(userId, userRole, out reservation, out var quotaError))
+            {
+                return quotaError!;
+            }
+
+            var startedAtUtc = DateTimeOffset.UtcNow;
+            var totalTimeout = TimeSpan.FromSeconds(_aiOptions.VisionTotalTimeoutSeconds);
+            using var visionTotalCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext?.RequestAborted ?? CancellationToken.None);
+            visionTotalCts.CancelAfter(totalTimeout);
+
+            var correlationId = _usageLogger?.NormalizeCorrelationId(Request?.Headers["X-Correlation-Id"].FirstOrDefault())
+                ?? Guid.NewGuid().ToString("N");
+            var execContext = new AiExecutionContext(
+                correlationId,
+                Guid.NewGuid().ToString("N"),
+                reservation?.ReservationId,
+                "ExamsParseVisionSmart",
+                startedAtUtc.Add(totalTimeout),
+                startedAtUtc);
+
+            string outcomeLabel = "Completed";
+            string? failureReason = null;
 
             var uploadsDir = Path.Combine(
                 env.WebRootPath ?? Path.Combine(Directory.GetCurrentDirectory(), "wwwroot"),
@@ -2908,9 +3316,6 @@ Quy tắc bắt buộc:
                 }
 
                 // ── BƯỚC 2: Phân loại 3 chế độ xử lý tối ưu ────────────────────
-                //   - embedded-image: có ảnh nhúng -> gửi text + từng ảnh nhúng (4 ảnh/chunk)
-                //   - text-direct:    0 ảnh nhúng nhưng có >= 120 ký tự text -> đọc trực tiếp text (không render Spire.Doc/PDF)
-                //   - page-render:    0 ảnh nhúng & ít/không có text (PDF scan) -> render ảnh từng trang (2 trang/chunk + fallback 1 trang)
                 var plainText = Regex.Replace(parsed.Text ?? string.Empty, @"\[IMG_\d+\]", string.Empty).Trim();
                 bool hasReadableText = plainText.Length >= 120;
                 bool isTextOnlyMode = parsed.Images.Count == 0 && hasReadableText;
@@ -2919,25 +3324,16 @@ Quy tắc bắt buộc:
 
                 if (isPageMode)
                 {
-                    // Render toàn bộ trang thành ảnh
                     ParsedDocument pageDoc;
                     using var stream2 = file.OpenReadStream();
                     pageDoc = extension == ".pdf"
-                        ? await _fileParser.ExtractFromPdfAsync(stream2)
-                        : await _fileParser.ExtractFromDocxAsync(stream2);
+                        ? await _fileParser.ExtractFromPdfAsync(stream2, _aiOptions.MaxPdfPages)
+                        : await _fileParser.ExtractFromDocxAsync(stream2, _aiOptions.MaxPdfPages);
 
                     if (pageDoc.PageImages.Count == 0)
                         return BadRequest(new { message = "Không thể đọc nội dung từ file. File có thể bị hỏng, rỗng hoặc định dạng không được hỗ trợ." });
 
-                    pageBase64List = pageDoc.PageImages;
-
-                    // Giới hạn tối đa 20 trang để tránh quá tải Groq Vision API
-                    const int MaxPages = 20;
-                    if (pageBase64List.Count > MaxPages)
-                    {
-                        Console.WriteLine($"[Vision] PDF có {pageBase64List.Count} trang, chỉ xử lý {MaxPages} trang đầu.");
-                        pageBase64List = pageBase64List.Take(MaxPages).ToList();
-                    }
+                    pageBase64List = pageDoc.PageImages.Take(_aiOptions.MaxPdfPages).ToList();
                 }
 
                 // ── BƯỚC 3: Lưu ảnh nhúng vào disk (chỉ khi ở chế độ embedded-image) ──
@@ -2950,7 +3346,6 @@ Quy tắc bắt buộc:
                     {
                         try
                         {
-                            // Upload lên Cloudinary — trả về URL CDN https://
                             var publicId = $"quiz_q_{DateTime.UtcNow.Ticks}_{key.ToLower()}";
                             var cdnUrl   = await _cloudinary.UploadBase64Async(base64, "question-images", publicId);
                             imageKeyToUrl[key]    = cdnUrl;
@@ -2958,7 +3353,6 @@ Quy tắc bắt buộc:
                         }
                         catch (Exception ex)
                         {
-                            // Fallback: lưu local nếu Cloudinary lỗi
                             var fileName = $"q_img_{DateTime.Now.Ticks}_{key.ToLower()}.jpg";
                             var filePath = Path.Combine(uploadsDir, fileName);
                             await System.IO.File.WriteAllBytesAsync(filePath, Convert.FromBase64String(base64));
@@ -2972,11 +3366,15 @@ Quy tắc bắt buộc:
                 // ── BƯỚC 4 & 5: Xây dựng prompt + chia chunk + gọi AI có retry/fallback ──
                 var allRawResponses = new List<string>();
                 var chunkErrors = new List<string>();
+                bool anyChunkTruncated = false;
+                int? maxRetryAfterSeconds = null;
+                bool conservativeOtpm = ShouldUseConservativeVisionBatching();
+                var workItems = new List<(string Prompt, List<string> Images, bool PreferChatClient)>();
 
                 if (isTextOnlyMode)
                 {
                     var textChunks = SplitDocumentTextIntoChunks(parsed.Text ?? string.Empty, 10000);
-                    for (int i = 0; i < textChunks.Count; i++)
+                    for (int i = 0; i < textChunks.Count && workItems.Count < _aiOptions.MaxVisionChunks; i++)
                     {
                         var partNote = textChunks.Count > 1
                             ? $"\n[Đây là phần {i + 1}/{textChunks.Count} của tài liệu. Hãy trích xuất đầy đủ các câu hỏi trong phần này.]"
@@ -3005,12 +3403,7 @@ Quy tắc QUAN TRỌNG:
 VĂN BẢN ĐỀ THI:
 {textChunks[i]}";
 
-                        var chunkResponses = await InvokeVisionOrChatWithRetryAsync(
-                            textPrompt,
-                            new List<string>(),
-                            preferChatClient: true,
-                            chunkErrors);
-                        allRawResponses.AddRange(chunkResponses);
+                        workItems.Add((textPrompt, new List<string>(), true));
                     }
                 }
                 else if (isPageMode)
@@ -3040,28 +3433,21 @@ Quy tắc QUAN TRỌNG:
 - Không bỏ sót câu hỏi nào dù câu có hình vẽ hay bảng phức tạp.
 {QuestionFormattingRules.VietnameseExtractionRules}
 ";
-                    // Giảm xuống 2 trang/request để tránh vượt payload & TPM của Groq Vision; nếu lỗi tự động fallback 1 trang
-                    const int pageChunkSize = 2;
-                    for (int i = 0; i < pageBase64List.Count; i += pageChunkSize)
+                    int pageChunkSize = conservativeOtpm ? 1 : 2;
+                    for (int i = 0; i < pageBase64List.Count && workItems.Count < _aiOptions.MaxVisionChunks; i += pageChunkSize)
                     {
                         var chunk = pageBase64List.Skip(i).Take(pageChunkSize).ToList();
                         var chunkPrompt = pageSystemPrompt +
                             $"\n\n[Bạn đang nhận trang {i + 1} đến {Math.Min(i + pageChunkSize, pageBase64List.Count)} / {pageBase64List.Count} trang]";
-                        var chunkResponses = await InvokeVisionOrChatWithRetryAsync(
-                            chunkPrompt,
-                            chunk,
-                            preferChatClient: false,
-                            chunkErrors);
-                        allRawResponses.AddRange(chunkResponses);
+                        workItems.Add((chunkPrompt, chunk, false));
                     }
                 }
                 else
                 {
-                    // Chế độ ảnh nhúng: tối đa 3 ảnh/request (theo giới hạn Groq Qwen Vision), cắt text ngữ cảnh khi tài liệu rất dài
-                    const int embeddedChunkSize = 3;
+                    int embeddedChunkSize = conservativeOtpm ? 1 : 3;
                     var imageEntries = imageKeyToBase64.ToList();
 
-                    for (int i = 0; i < imageEntries.Count; i += embeddedChunkSize)
+                    for (int i = 0; i < imageEntries.Count && workItems.Count < _aiOptions.MaxVisionChunks; i += embeddedChunkSize)
                     {
                         var chunkEntries = imageEntries.Skip(i).Take(embeddedChunkSize).ToList();
                         var chunkKeys = chunkEntries.Select(e => e.Key).ToList();
@@ -3096,13 +3482,34 @@ Quy tắc:
 VĂN BẢN ĐỀ THI:
 {textSlice}
 ";
-                        var chunkResponses = await InvokeVisionOrChatWithRetryAsync(
-                            embeddedPrompt,
-                            chunkImages,
-                            preferChatClient: false,
-                            chunkErrors);
-                        allRawResponses.AddRange(chunkResponses);
+                        workItems.Add((embeddedPrompt, chunkImages, false));
                     }
+                }
+
+                if (!ValidateVisionWorkItemsBytes(workItems, out var smartByteLimitError))
+                {
+                    outcomeLabel = "ValidationError";
+                    failureReason = "VISION_BYTES_EXCEEDED";
+                    return BadRequest(new { message = smartByteLimitError, code = "AI_BAD_REQUEST" });
+                }
+
+                List<VisionExtractionBatchResult> orderedResults;
+                using (AiExecutionScope.Begin(execContext))
+                {
+                    orderedResults = await ExecuteVisionChunksOrderedAsync(
+                        workItems,
+                        conservativeOtpm: !isTextOnlyMode && conservativeOtpm,
+                        execContext,
+                        chunkErrors,
+                        visionTotalCts.Token);
+                }
+
+                foreach (var batchRes in orderedResults)
+                {
+                    allRawResponses.AddRange(batchRes.RawResponses);
+                    if (batchRes.AnyTruncated) anyChunkTruncated = true;
+                    if (batchRes.MaxRetryAfterSeconds.HasValue)
+                        maxRetryAfterSeconds = Math.Max(maxRetryAfterSeconds ?? 0, batchRes.MaxRetryAfterSeconds.Value);
                 }
 
                 // ── BƯỚC 6: Merge JSON từ tất cả chunk (lọc trùng + phục hồi JSON cắt ngang) ──
@@ -3150,9 +3557,16 @@ VĂN BẢN ĐỀ THI:
                                     ? $"Vision AI gặp lỗi khi đọc tệp: {chunkErrors[0]}"
                                     : "AI không trả về câu hỏi trắc nghiệm hợp lệ nào. Vui lòng kiểm tra lại định dạng tệp hoặc thử lại.";
 
-                    return StatusCode(hasRateLimit ? 503 : 500, new
+                    if (hasRateLimit && maxRetryAfterSeconds.HasValue)
+                    {
+                        Response.Headers["Retry-After"] = maxRetryAfterSeconds.Value.ToString();
+                    }
+
+                    return StatusCode(hasRateLimit ? 429 : 500, new
                     {
                         message = userMessage,
+                        code = hasRateLimit ? "RATE_LIMITED" : (hasPayloadTooLarge ? "CONTEXT_TOO_LONG" : "AI_SERVICE_UNAVAILABLE"),
+                        retryAfterSeconds = hasRateLimit ? maxRetryAfterSeconds : null,
                         debug = allRawResponses.Count == 0
                             ? (chunkErrors.Count > 0 ? joinedErrors : "Groq không phản hồi (timeout/rate-limit)")
                             : $"AI trả về {allRawResponses.Count} response nhưng không parse được câu hỏi nào",
@@ -3163,19 +3577,33 @@ VĂN BẢN ĐỀ THI:
                 var mode = isTextOnlyMode
                     ? "text-direct"
                     : isPageMode ? "page-render (PDF scan)" : "embedded-image";
+                string? truncationWarning = anyChunkTruncated
+                    ? "Một hoặc nhiều phần của tài liệu đã chạm giới hạn độ dài đầu ra của AI; danh sách câu hỏi có thể bị thiếu câu ở cuối phần."
+                    : (chunkErrors.Count > 0
+                        ? $"Một số phần trong tài liệu gặp lỗi khi trích xuất ({chunkErrors.Count} lỗi); vui lòng kiểm tra lại số lượng câu."
+                        : null);
                 return Ok(new
                 {
                     message        = $"Đã trích xuất {allQuestions.Count} câu hỏi ({mode}).",
                     totalQuestions = allQuestions.Count,
                     totalImages    = isTextOnlyMode ? 0 : isPageMode ? pageBase64List.Count : parsed.Images.Count,
                     imageUrls      = imageKeyToUrl,
-                    questions      = allQuestions
+                    questions      = allQuestions,
+                    isTruncated    = anyChunkTruncated,
+                    warning        = truncationWarning
                 });
             }
             catch (Exception ex)
             {
+                outcomeLabel = "Error";
+                failureReason = ex.GetType().Name;
                 Console.WriteLine($"[Vision Smart Error] {ex.Message}. Inner: {ex.InnerException?.Message}");
                 return StatusCode(500, new { message = "Lỗi khi xử lý file.", error = ex.Message, inner = ex.InnerException?.Message });
+            }
+            finally
+            {
+                _dailyQuota?.SettleByOutcome(reservation, execContext.ToOutcome());
+                LogVisionAiUsage(userId, execContext, outcomeLabel, failureReason);
             }
         }
         [HttpGet("{id}/export")]

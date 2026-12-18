@@ -366,5 +366,124 @@ namespace QuizApi.Tests
 
             Assert.IsType<NotFoundResult>(response);
         }
+
+        [Fact]
+        public async Task GetAdminCreatedExams_ReturnsManualAndAiLinkedExamsForAdmin()
+        {
+            await using var connection = CreateForeignKeyEnforcedConnection();
+            await using (var cmd = connection.CreateCommand())
+            {
+                cmd.CommandText = @"
+                    CREATE TABLE IF NOT EXISTS ExamQuestions (
+                        ExamId INTEGER NOT NULL,
+                        QuestionId INTEGER NOT NULL,
+                        OrderIndex INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (ExamId, QuestionId)
+                    );";
+                await cmd.ExecuteNonQueryAsync();
+            }
+            await using var db = CreateContext(connection);
+
+            var now = DateTime.UtcNow;
+            var admin1 = new User
+            {
+                Username = "admin_one",
+                PasswordHash = "hash",
+                FullName = "Admin One",
+                Role = "Admin",
+                IsActive = true,
+                CreatedAt = now
+            };
+            var admin2 = new User
+            {
+                Username = "admin_two",
+                PasswordHash = "hash",
+                FullName = "Admin Two",
+                Role = "Admin",
+                IsActive = true,
+                CreatedAt = now
+            };
+            db.Users.AddRange(admin1, admin2);
+            await db.SaveChangesAsync();
+
+            var manualExam = new Exam
+            {
+                Title = "Đề thủ công Admin 1",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                TotalScore = 10,
+                Status = "Published",
+                AccessMode = "Public",
+                CreatedBy = admin1.Username,
+                CreatedAt = now.AddMinutes(-30),
+                ApprovedBy = admin1.UserId,
+                ApprovedAt = now.AddMinutes(-25)
+            };
+            var aiLinkedExam = new Exam
+            {
+                Title = "Đề AI nháp Admin 1",
+                Category = "SQL",
+                Level = "Sơ cấp",
+                TimeLimit = 20,
+                TotalScore = 10,
+                Status = "Draft",
+                AccessMode = "Assigned",
+                CreatedBy = "AI",
+                CreatedAt = now.AddMinutes(-10)
+            };
+            var otherAdminExam = new Exam
+            {
+                Title = "Đề của Admin 2",
+                Category = "Java",
+                Level = "Cao cấp",
+                TimeLimit = 45,
+                TotalScore = 10,
+                Status = "Published",
+                AccessMode = "Public",
+                CreatedBy = admin2.Username,
+                CreatedAt = now.AddMinutes(-5),
+                ApprovedBy = admin2.UserId,
+                ApprovedAt = now
+            };
+            db.Exams.AddRange(manualExam, aiLinkedExam, otherAdminExam);
+            await db.SaveChangesAsync();
+
+            db.ChatMessages.Add(new ChatMessage
+            {
+                Username = admin1.Username!,
+                UserMessage = "Tạo đề SQL",
+                AiResponse = "Đã tạo bản thảo",
+                SentAt = now.AddMinutes(-10),
+                Metadata = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    schemaVersion = 2,
+                    draftId = "draft-admin1",
+                    revision = 1,
+                    linkedExamId = aiLinkedExam.ExamId,
+                    intent = "create_exam",
+                    title = aiLinkedExam.Title,
+                    questions = Array.Empty<object>()
+                })
+            });
+            await db.SaveChangesAsync();
+
+            var controller = new UsersController(db);
+            var actionRes = await controller.GetAdminCreatedExams(admin1.UserId);
+            var ok = Assert.IsType<OkObjectResult>(actionRes.Result);
+
+            using var doc = System.Text.Json.JsonDocument.Parse(
+                System.Text.Json.JsonSerializer.Serialize(
+                    ok.Value,
+                    new System.Text.Json.JsonSerializerOptions
+                    {
+                        PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase
+                    }));
+            var items = doc.RootElement.EnumerateArray().ToList();
+            Assert.Equal(2, items.Count);
+            Assert.Contains(items, i => i.GetProperty("examId").GetInt32() == aiLinkedExam.ExamId && i.GetProperty("createdByAI").GetBoolean());
+            Assert.Contains(items, i => i.GetProperty("examId").GetInt32() == manualExam.ExamId && !i.GetProperty("createdByAI").GetBoolean());
+            Assert.DoesNotContain(items, i => i.GetProperty("examId").GetInt32() == otherAdminExam.ExamId);
+        }
     }
 }

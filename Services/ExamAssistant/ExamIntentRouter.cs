@@ -161,7 +161,13 @@ namespace QuizApi.Services.ExamAssistant
 
             try
             {
-                var aiRaw = await _groqService.ChatAsync(systemPrompt, compactHistory, text, cancellationToken: cancellationToken);
+                var completion = await _groqService.ChatDetailedAsync(
+                    systemPrompt,
+                    compactHistory,
+                    text,
+                    new GroqRequestOptions(MaxTokens: 800, ReasoningEffort: "low"),
+                    cancellationToken);
+                var aiRaw = completion.Content;
                 var parsed = ExamPlanValidator.ParseAndValidateGroqJson(aiRaw, allowedCategories);
 
                 if (parsed.Success)
@@ -254,11 +260,58 @@ namespace QuizApi.Services.ExamAssistant
                 // Fallback an toàn sau khi Groq trả JSON lỗi / lệch Tầng 3
                 return TryRunSafeLocalFallback(text, allowedCategories, signals, isInventoryInquiry, isModCue, isExplicitCreateNew, groqFailedWithNetworkError: false);
             }
+            catch (GroqApiException groqEx)
+            {
+                if (groqEx.FailureKind == GroqFailureKind.RateLimited)
+                {
+                    return new RoutedIntentResult
+                    {
+                        Intent = AssistantIntent.OutOfScope,
+                        UsedGroq = true,
+                        RateLimited = true,
+                        RetryAfterSeconds = groqEx.RetryAfterSeconds,
+                        RefusalMessage = groqEx.RetryAfterSeconds.HasValue
+                            ? $"Dịch vụ AI đang chạm giới hạn tần suất. Vui lòng thử lại sau khoảng {groqEx.RetryAfterSeconds.Value} giây."
+                            : "Dịch vụ AI đang chạm giới hạn tần suất. Vui lòng đợi ít giây rồi thử lại."
+                    };
+                }
+
+                if (groqEx.FailureKind == GroqFailureKind.ContextTooLong)
+                {
+                    return new RoutedIntentResult
+                    {
+                        Intent = AssistantIntent.OutOfScope,
+                        UsedGroq = true,
+                        PayloadTooLarge = true,
+                        RefusalMessage = "Tin nhắn hoặc ngữ cảnh trò chuyện quá dài để gửi tới AI. Hãy rút gọn yêu cầu hoặc bắt đầu một cuộc trò chuyện mới."
+                    };
+                }
+
+                Console.Error.WriteLine($"[ExamIntentRouter Groq Error] {groqEx.FailureKind}: {groqEx.Message}");
+                return TryRunSafeLocalFallback(text, allowedCategories, signals, isInventoryInquiry, isModCue, isExplicitCreateNew, groqFailedWithNetworkError: true);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 var errMsg = ex.Message ?? string.Empty;
+                if (errMsg.Contains("429", StringComparison.OrdinalIgnoreCase) ||
+                    errMsg.Contains("rate_limit", StringComparison.OrdinalIgnoreCase) ||
+                    errMsg.Contains("tokens per minute", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new RoutedIntentResult
+                    {
+                        Intent = AssistantIntent.OutOfScope,
+                        UsedGroq = true,
+                        RateLimited = true,
+                        RefusalMessage = "Dịch vụ AI đang chạm giới hạn tần suất. Vui lòng đợi ít giây rồi thử lại."
+                    };
+                }
+
                 if (errMsg.Contains("RequestEntityTooLarge", StringComparison.OrdinalIgnoreCase) ||
-                    errMsg.Contains("tokens per minute", StringComparison.OrdinalIgnoreCase) ||
+                    errMsg.Contains("context_length_exceeded", StringComparison.OrdinalIgnoreCase) ||
                     errMsg.Contains("413", StringComparison.OrdinalIgnoreCase))
                 {
                     return new RoutedIntentResult

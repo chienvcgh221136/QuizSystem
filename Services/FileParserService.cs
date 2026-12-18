@@ -106,7 +106,7 @@ namespace QuizApi.Services
         //  NHÓM 2: VISION / RENDER TOÀN TRANG (cho parse-vision endpoint)
         // ═══════════════════════════════════════════════════════════════════════
 
-        public async Task<ParsedDocument> ExtractFromPdfAsync(Stream stream)
+        public virtual async Task<ParsedDocument> ExtractFromPdfAsync(Stream stream, int? maxPages = null)
         {
             var result = new ParsedDocument();
             try
@@ -115,7 +115,10 @@ namespace QuizApi.Services
                 await stream.CopyToAsync(ms);
                 var pdfBytes = ms.ToArray();
                 int pageCount = Conversion.GetPageCount(pdfBytes, password: string.Empty);
-                for (int i = 0; i < pageCount; i++)
+                int pagesToRender = maxPages.HasValue && maxPages.Value > 0
+                    ? Math.Min(pageCount, maxPages.Value)
+                    : pageCount;
+                for (int i = 0; i < pagesToRender; i++)
                 {
                     var options = new RenderOptions(Dpi: RenderDpi);
                     using var bitmap = Conversion.ToImage(pdfBytes, string.Empty, i, options);
@@ -129,7 +132,7 @@ namespace QuizApi.Services
             return result;
         }
 
-        public async Task<ParsedDocument> ExtractFromDocxAsync(Stream stream)
+        public virtual async Task<ParsedDocument> ExtractFromDocxAsync(Stream stream, int? maxPages = null)
         {
             var result = new ParsedDocument();
             try
@@ -145,14 +148,23 @@ namespace QuizApi.Services
                     if (OperatingSystem.IsWindows())
                     {
                         var images = doc.SaveToImages(Spire.Doc.Documents.ImageType.Bitmap);
-                        foreach (var img in images)
+                        int limit = maxPages.HasValue && maxPages.Value > 0 ? maxPages.Value : int.MaxValue;
+                        for (int i = 0; i < images.Length; i++)
                         {
-                            using var imgStream = new MemoryStream();
-                            img.Save(imgStream, System.Drawing.Imaging.ImageFormat.Png);
-                            imgStream.Position = 0;
-                            using var skBitmap = SKBitmap.Decode(imgStream);
-                            if (skBitmap != null) result.PageImages.Add(BitmapToJpegBase64(skBitmap));
-                            img.Dispose();
+                            var img = images[i];
+                            try
+                            {
+                                if (i >= limit) continue;
+                                using var imgStream = new MemoryStream();
+                                img.Save(imgStream, System.Drawing.Imaging.ImageFormat.Png);
+                                imgStream.Position = 0;
+                                using var skBitmap = SKBitmap.Decode(imgStream);
+                                if (skBitmap != null) result.PageImages.Add(BitmapToJpegBase64(skBitmap));
+                            }
+                            finally
+                            {
+                                img.Dispose();
+                            }
                         }
                     }
                     else
@@ -160,7 +172,7 @@ namespace QuizApi.Services
                         using var pdfStream = new MemoryStream();
                         doc.SaveToStream(pdfStream, FileFormat.PDF);
                         pdfStream.Position = 0;
-                        return await ExtractFromPdfAsync(pdfStream);
+                        return await ExtractFromPdfAsync(pdfStream, maxPages);
                     }
                 }
                 finally
