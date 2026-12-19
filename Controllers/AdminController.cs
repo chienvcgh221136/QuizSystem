@@ -2,7 +2,9 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using QuizApi.Models;
+using QuizApi.Services;
 using System;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 
@@ -88,25 +90,112 @@ namespace QuizApi.Controllers
         }
 
         [HttpGet("recent-activity")]
-        public async Task<IActionResult> GetRecentActivity()
+        public async Task<IActionResult> GetRecentActivity(
+            [FromQuery] string? range = null,
+            [FromQuery] string? fromDate = null,
+            [FromQuery] string? toDate = null,
+            [FromQuery] int? limit = null)
         {
-            var rawActivity = await (from r in _context.ExamResults.AsNoTracking()
-                                     join u in _context.Users.AsNoTracking() on r.UserId equals u.UserId
-                                     join e in _context.Exams.AsNoTracking() on r.ExamId equals e.ExamId
-                                     orderby r.StartTime descending
-                                     select new
-                                     {
-                                         UserName = u.FullName ?? u.Username ?? "Unknown",
-                                         ExamTitle = e.Title,
-                                         r.Status,
-                                         Time = r.SubmitTime ?? r.StartTime,
-                                         r.Score,
-                                         r.Percentage,
-                                         r.ScoringVersion,
-                                         ExamTotalScore = e.TotalScore
-                                     })
-                                     .Take(10)
-                                     .ToListAsync();
+            if (!TryParseDateFilter(fromDate, out var parsedFrom) ||
+                !TryParseDateFilter(toDate, out var parsedTo))
+            {
+                return BadRequest(new { message = "Định dạng ngày không hợp lệ. Vui lòng sử dụng định dạng yyyy-MM-dd." });
+            }
+
+            if (parsedFrom.HasValue && parsedTo.HasValue && parsedFrom.Value > parsedTo.Value)
+            {
+                return BadRequest(new { message = "Ngày bắt đầu không được lớn hơn ngày kết thúc." });
+            }
+
+            var normalizedRange = string.IsNullOrWhiteSpace(range)
+                ? null
+                : range.Trim().ToLowerInvariant();
+
+            var today = AppTimeHelper.NowVietnam().Date;
+            DateTime? startBound = null;
+            DateTime? endExclusiveBound = null;
+            bool hasTimeFilter = false;
+
+            switch (normalizedRange)
+            {
+                case null:
+                case "all":
+                    if (parsedFrom.HasValue || parsedTo.HasValue)
+                    {
+                        startBound = parsedFrom;
+                        endExclusiveBound = parsedTo?.AddDays(1);
+                        hasTimeFilter = true;
+                    }
+                    break;
+                case "today":
+                    startBound = today;
+                    endExclusiveBound = today.AddDays(1);
+                    hasTimeFilter = true;
+                    break;
+                case "7d":
+                    startBound = today.AddDays(-6);
+                    endExclusiveBound = today.AddDays(1);
+                    hasTimeFilter = true;
+                    break;
+                case "30d":
+                    startBound = today.AddDays(-29);
+                    endExclusiveBound = today.AddDays(1);
+                    hasTimeFilter = true;
+                    break;
+                case "this_month":
+                    startBound = new DateTime(today.Year, today.Month, 1);
+                    endExclusiveBound = today.AddDays(1);
+                    hasTimeFilter = true;
+                    break;
+                case "custom":
+                    if (!parsedFrom.HasValue && !parsedTo.HasValue)
+                    {
+                        return BadRequest(new { message = "Vui lòng chọn ít nhất ngày bắt đầu hoặc ngày kết thúc." });
+                    }
+                    startBound = parsedFrom;
+                    endExclusiveBound = parsedTo?.AddDays(1);
+                    hasTimeFilter = true;
+                    break;
+                default:
+                    return BadRequest(new { message = "Bộ lọc thời gian không hợp lệ." });
+            }
+
+            int defaultLimit = hasTimeFilter ? 50 : 10;
+            int effectiveLimit = Math.Clamp(limit ?? defaultLimit, 1, 200);
+
+            var baseQuery = from r in _context.ExamResults.AsNoTracking()
+                            join u in _context.Users.AsNoTracking() on r.UserId equals u.UserId
+                            join e in _context.Exams.AsNoTracking() on r.ExamId equals e.ExamId
+                            select new
+                            {
+                                r.ResultId,
+                                UserName = u.FullName ?? u.Username ?? "Unknown",
+                                ExamTitle = e.Title,
+                                r.Status,
+                                Time = r.SubmitTime ?? r.StartTime,
+                                r.Score,
+                                r.Percentage,
+                                r.ScoringVersion,
+                                ExamTotalScore = e.TotalScore
+                            };
+
+            if (startBound.HasValue)
+            {
+                var start = startBound.Value;
+                baseQuery = baseQuery.Where(x => x.Time != null && x.Time >= start);
+            }
+
+            if (endExclusiveBound.HasValue)
+            {
+                var endExclusive = endExclusiveBound.Value;
+                baseQuery = baseQuery.Where(x => x.Time != null && x.Time < endExclusive);
+            }
+
+            var rawActivity = await baseQuery
+                .OrderByDescending(x => x.Time)
+                .ThenByDescending(x => x.ResultId)
+                .Take(effectiveLimit)
+                .ToListAsync();
 
             var activity = rawActivity.Select(r =>
             {
@@ -124,7 +213,7 @@ namespace QuizApi.Controllers
                     Initials = r.UserName.Length > 0 ? r.UserName.Substring(0, 1).ToUpper() : "U",
                     r.ExamTitle,
                     r.Status,
-                    r.Time,
+                    Time = AppTimeHelper.ToVietnamOffset(r.Time),
                     r.Score,
                     MaxScore = metrics.MaxScore,
                     Percentage = metrics.Percentage,
@@ -133,6 +222,39 @@ namespace QuizApi.Controllers
             }).ToList();
 
             return Ok(activity);
+        }
+
+        private static bool TryParseDateFilter(string? raw, out DateTime? parsedDate)
+        {
+            parsedDate = null;
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return true;
+            }
+
+            var trimmed = raw.Trim();
+            if (DateTime.TryParseExact(
+                trimmed,
+                "yyyy-MM-dd",
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.None,
+                out var exactDate))
+            {
+                parsedDate = exactDate.Date;
+                return true;
+            }
+
+            if (DateTimeOffset.TryParse(
+                trimmed,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind,
+                out var dto))
+            {
+                parsedDate = AppTimeHelper.ToVietnamLocal(dto).Date;
+                return true;
+            }
+
+            return false;
         }
     }
 }
