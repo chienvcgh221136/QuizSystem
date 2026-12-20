@@ -5840,13 +5840,30 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
             {
                 var plan = routed.CreationPlan;
 
+                // 3.0 Kiểm tra giới hạn số câu hỏi (10–100) trước tiên (bao gồm số âm/0 như "tạo đề thi -20 câu")
+                if (plan.TotalCount < MinExamQuestionCount || plan.TotalCount > MaxExamQuestionCount)
+                {
+                    return Ok(new
+                    {
+                        message = $"Số câu hỏi phải nằm trong khoảng {MinExamQuestionCount}-{MaxExamQuestionCount} câu (bạn đang yêu cầu {plan.TotalCount} câu). Vui lòng điều chỉnh lại số lượng câu hỏi trong khoảng {MinExamQuestionCount}-{MaxExamQuestionCount} câu.",
+                        hasDraft = false,
+                        operationSucceeded = false,
+                        draftUnchanged = true,
+                        inventory = (BankInventoryDto?)null,
+                        suggestedActions = new List<SuggestedActionDto>()
+                    });
+                }
+
                 // 3a. Không nêu chủ đề và không phải đề tổng hợp
                 if (plan.MissingCategory)
                 {
                     var actions = SuggestedActionBuilder.BuildForCreationShortfall(plan, new SlotAllocationResult(), fullInventory);
+                    var missingCatMsg = fullInventory.Categories.Count == 0
+                        ? "Bạn chưa chỉ định môn học hoặc chủ đề cần tạo đề (Ngân hàng câu hỏi hiện cũng chưa có câu hỏi hợp lệ nào)."
+                        : "Bạn chưa chỉ định môn học hoặc chủ đề cần tạo đề. Vui lòng nêu rõ môn học/chủ đề trong yêu cầu hoặc chọn một chủ đề có sẵn trong Ngân hàng câu hỏi bên dưới.";
                     return Ok(new
                     {
-                        message = "Bạn chưa chỉ định chủ đề cần tạo đề. Vui lòng chọn một hoặc nhiều chủ đề có sẵn trong Ngân hàng câu hỏi bên dưới.",
+                        message = missingCatMsg,
                         hasDraft = false,
                         operationSucceeded = false,
                         draftUnchanged = true,
@@ -5897,7 +5914,7 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
                         : string.Empty;
                     return Ok(new
                     {
-                        message = $"Không thể tạo đề cho chủ đề \"{plan.UnknownRequestedCategory}\" vì Ngân hàng câu hỏi hiện có 0 câu hợp lệ cho chủ đề này (thiếu {plan.TotalCount} câu; quy định 100% câu hỏi phải nằm trong Ngân hàng câu hỏi).{availSummary}",
+                        message = $"Hiện tại chủ đề \"{plan.UnknownRequestedCategory}\" chưa có trong Ngân hàng câu hỏi (quy định 100% câu hỏi phải lấy từ Ngân hàng câu hỏi).{availSummary}",
                         hasDraft = false,
                         operationSucceeded = false,
                         draftUnchanged = true,

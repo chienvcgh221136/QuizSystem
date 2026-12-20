@@ -400,23 +400,27 @@ namespace QuizApi.Services.ExamAssistant
 
         private static int? TryExtractCountAdjacentToCategory(string text, int catPos, int catLen)
         {
-            // Pattern trước category: "10 câu C#", "10 C#"
+            // Pattern trước category: "10 câu C#", "10 C#" (không cắt dấu '-' của số âm như "-10 câu C#")
             string before = text.Substring(Math.Max(0, catPos - 25), Math.Min(25, catPos));
             var beforeMatch = Regex.Match(
                 before,
-                @"(?<![\p{L}\d])(\d+)\s*(?:câu(?:\s+hỏi)?\s+|questions?\s+)?$",
+                @"(?<![\p{L}\d\-−])(\d+)\s*(?:câu(?:\s+hỏi)?\s+|questions?\s+)?$",
                 RegexOptions.IgnoreCase);
             if (beforeMatch.Success && int.TryParse(beforeMatch.Groups[1].Value, out int cBefore) && cBefore > 0)
             {
                 return cBefore;
             }
 
-            // Pattern sau category: "C# 10 câu", "C#: 10 câu", "C# (10 câu)"
+            // Pattern sau category: "C# 10 câu", "C#: 10 câu", "C# - 10 câu", "C# (10 câu)" (không nhầm "C# -20 câu")
             int afterStart = Math.Min(text.Length, catPos + catLen);
             string after = text.Substring(afterStart, Math.Min(25, text.Length - afterStart));
+            if (Regex.IsMatch(after, @"^\s*[-−]\d"))
+            {
+                return null;
+            }
             var afterMatch = Regex.Match(
                 after,
-                @"^\s*(?::|-|\(|gồm)?\s*(\d+)\s*(?:câu|cau|questions?)\b",
+                @"^\s*(?::|-\s+|\(|gồm)?\s*(?<![\-−])(\d+)\s*(?:câu|cau|questions?)\b",
                 RegexOptions.IgnoreCase);
             if (afterMatch.Success && int.TryParse(afterMatch.Groups[1].Value, out int cAfter) && cAfter > 0)
             {
@@ -448,23 +452,32 @@ namespace QuizApi.Services.ExamAssistant
 
             string remaining = message;
             var matchedSpans = new List<(int Start, int Length)>();
+            int? invalidCountFromLevel = null;
 
             var numBeforeLevel = new Regex(
-                $@"(?<![\p{{L}}\d])(\d+)\s*(?:(?:câu|cau)(?:\s+hỏi)?\s+|questions?\s+)?({levelPattern})(?![\p{{L}}\d])",
+                $@"(?<![\p{{L}}\d])([-−]?\d+)\s*(?:(?:câu|cau)(?:\s+hỏi)?\s+|questions?\s+)?({levelPattern})(?![\p{{L}}\d])",
                 RegexOptions.IgnoreCase);
 
             foreach (Match m in numBeforeLevel.Matches(message))
             {
-                if (int.TryParse(m.Groups[1].Value, out int count) && count > 0 &&
+                var rawNum = m.Groups[1].Value.Replace('−', '-');
+                if (int.TryParse(rawNum, out int count) &&
                     aliasToCanonical.TryGetValue(m.Groups[2].Value.Trim(), out var canonical))
                 {
-                    distribution[canonical] = distribution.GetValueOrDefault(canonical) + count;
-                    matchedSpans.Add((m.Index, m.Length));
+                    if (count > 0)
+                    {
+                        distribution[canonical] = distribution.GetValueOrDefault(canonical) + count;
+                        matchedSpans.Add((m.Index, m.Length));
+                    }
+                    else
+                    {
+                        invalidCountFromLevel ??= count;
+                    }
                 }
             }
 
             var levelBeforeNum = new Regex(
-                $@"(?<![\p{{L}}\d])({levelPattern})\s*(?::|-|=|\blà\b|\bgồm\b)?\s*(\d+)(?!\d)(?!\s*(?:phút|phut|p(?![\p{{L}}\d])|mins?|minutes?|giờ|gio|tiếng|tieng|h(?![\p{{L}}\d])|điểm|diem))\s*(?:câu|cau|câu hỏi|questions?)?(?![\p{{L}}\d])",
+                $@"(?<![\p{{L}}\d])({levelPattern})\s*(?::|-\s+|=|\blà\b|\bgồm\b)?\s*([-−]?\d+)(?!\d)(?!\s*(?:phút|phut|p(?![\p{{L}}\d])|mins?|minutes?|giờ|gio|tiếng|tieng|h(?![\p{{L}}\d])|điểm|diem))\s*(?:câu|cau|câu hỏi|questions?)?(?![\p{{L}}\d])",
                 RegexOptions.IgnoreCase);
 
             foreach (Match m in levelBeforeNum.Matches(message))
@@ -472,11 +485,19 @@ namespace QuizApi.Services.ExamAssistant
                 bool overlaps = matchedSpans.Any(s => m.Index < s.Start + s.Length && s.Start < m.Index + m.Length);
                 if (overlaps) continue;
 
-                if (int.TryParse(m.Groups[2].Value, out int count) && count > 0 &&
+                var rawNum = m.Groups[2].Value.Replace('−', '-');
+                if (int.TryParse(rawNum, out int count) &&
                     aliasToCanonical.TryGetValue(m.Groups[1].Value.Trim(), out var canonical))
                 {
-                    distribution[canonical] = distribution.GetValueOrDefault(canonical) + count;
-                    matchedSpans.Add((m.Index, m.Length));
+                    if (count > 0)
+                    {
+                        distribution[canonical] = distribution.GetValueOrDefault(canonical) + count;
+                        matchedSpans.Add((m.Index, m.Length));
+                    }
+                    else
+                    {
+                        invalidCountFromLevel ??= count;
+                    }
                 }
             }
 
@@ -490,18 +511,35 @@ namespace QuizApi.Services.ExamAssistant
                 remaining = sb.ToString();
             }
 
-            int? explicitTotal = ParseRequestedQuestionCount(remaining);
+            int? explicitTotal = ParseRequestedQuestionCount(remaining) ?? invalidCountFromLevel;
             return (distribution, explicitTotal);
         }
 
         public static int? ParseRequestedQuestionCount(string? message)
         {
             if (string.IsNullOrWhiteSpace(message)) return null;
+
+            // Nhận diện số câu âm (VD: "-20 câu", "−20 câu", "âm 20 câu") mà không nhầm với "C# - 20 câu" hay "10-20 câu"
+            var negativeMatch = Regex.Match(
+                message,
+                @"(?<![\p{L}\d])(?:[-−](\d+)|âm\s+(\d+))\s*(?:câu(?:\s+hỏi)?|cau(?:\s+hoi)?|questions?)(?![\p{L}\d])",
+                RegexOptions.IgnoreCase);
+            if (negativeMatch.Success)
+            {
+                var digits = !string.IsNullOrEmpty(negativeMatch.Groups[1].Value)
+                    ? negativeMatch.Groups[1].Value
+                    : negativeMatch.Groups[2].Value;
+                if (int.TryParse(digits, out int negMag))
+                {
+                    return -Math.Abs(negMag);
+                }
+            }
+
             var match = Regex.Match(
                 message,
-                @"(?<![\p{L}\d])(\d+)\s*(?:câu|cau|câu\s+hỏi|questions?)(?![\p{L}\d])",
+                @"(?<![\p{L}\d])(\d+)\s*(?:câu(?:\s+hỏi)?|cau(?:\s+hoi)?|questions?)(?![\p{L}\d])",
                 RegexOptions.IgnoreCase);
-            if (match.Success && int.TryParse(match.Groups[1].Value, out int count) && count > 0)
+            if (match.Success && int.TryParse(match.Groups[1].Value, out int count))
             {
                 return count;
             }
@@ -1284,7 +1322,7 @@ namespace QuizApi.Services.ExamAssistant
 
             if (plan.TotalCount < MinExamQuestionCount || plan.TotalCount > MaxExamQuestionCount)
             {
-                errors.Add($"Theo quy định tạo đề của hệ thống, mỗi đề thi phải có từ {MinExamQuestionCount} đến {MaxExamQuestionCount} câu hỏi (bạn đang yêu cầu {plan.TotalCount} câu). Vui lòng điều chỉnh lại số lượng trong khoảng {MinExamQuestionCount}–{MaxExamQuestionCount} câu.");
+                errors.Add($"Số câu hỏi phải nằm trong khoảng {MinExamQuestionCount}-{MaxExamQuestionCount} câu (bạn đang yêu cầu {plan.TotalCount} câu). Vui lòng điều chỉnh lại số lượng câu hỏi trong khoảng {MinExamQuestionCount}-{MaxExamQuestionCount} câu.");
             }
 
             if (plan.TimeLimitMinutes.HasValue &&
@@ -1514,6 +1552,19 @@ namespace QuizApi.Services.ExamAssistant
                     {
                         mismatches.Add($"Lệch số câu môn '{sigCat}': nguồn yêu cầu {sigCount.Value}, kế hoạch trả {matchedSlice.TargetCount}.");
                     }
+                }
+            }
+            else if (!signals.IsAllCategoriesComposite)
+            {
+                if (plan.IsAllCategoriesComposite)
+                {
+                    mismatches.Add("Lệch chủ đề: yêu cầu nguồn không phải đề tổng hợp nhưng AI tự gán isAllCategoriesComposite.");
+                }
+                else if (plan.CategorySlices.Count > 0 &&
+                         string.IsNullOrWhiteSpace(plan.UnknownRequestedCategory) &&
+                         signals.Keywords.Count == 0)
+                {
+                    mismatches.Add("Lệch chủ đề: yêu cầu nguồn chưa nêu rõ môn học hoặc chủ đề nhưng AI tự gán chủ đề từ kho.");
                 }
             }
 

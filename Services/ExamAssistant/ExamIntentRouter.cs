@@ -41,7 +41,19 @@ namespace QuizApi.Services.ExamAssistant
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex ExplicitCreateNewExamRegex = new(
-            @"(?:tạo\s+đề|soạn\s+đề|generate\s+exam|create\s+exam)",
+            @"(?:(?:tạo|soạn|lập)\s+(?:\d+\s+|một\s+)?(?:đề(?:\s+thi|\s+kiểm\s+tra)?|bài\s+(?:thi|kiểm\s+tra)|quiz)|(?:generate|create)\s+(?:an?\s+)?(?:exam|quiz))",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex StripCreateCountUnitRegex = new(
+            @"(?<![\p{L}\d])(?:[-−]?\d+(?:[.,]\d+)?|âm\s+\d+)\s*(?:câu(?:\s+hỏi)?|cau(?:\s+hoi)?|questions?|phút|phut|mins?|minutes?|giờ|gio|tiếng|tieng|điểm|diem)(?![\p{L}\d])",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex StripCreateMultiWordFillerRegex = new(
+            @"(?<![\p{L}\d])(?:sơ\s+cấp|so\s+cap|trung\s+cấp|trung\s+cap|cao\s+cấp|cao\s+cap|cơ\s+bản|co\s+ban|trung\s+bình|trung\s+binh|nâng\s+cao|nang\s+cao|thời\s+gian(?:\s+làm\s+bài)?|thời\s+lượng|không\s+(?:có\s+)?(?:hình\s+)?ảnh|(?:có|kèm)\s+(?:hình\s+)?ảnh|ưu\s+tiên|chỉ\s+lấy|trong\s+đó|ít\s+nhất|tối\s+thiểu|tối\s+đa|nhiều\s+nhất(?:\s+có\s+thể)?|mức\s+độ|độ\s+khó|trình\s+độ|ngẫu\s+nhiên|bất\s+kỳ|kiểm\s+tra|chủ\s+đề|môn\s+học|bao\s+gồm|giúp\s+(?:tôi|mình)|cho\s+(?:tôi|mình)|làm\s+bài|đề\s+thi|bài\s+thi)(?![\p{L}\d])",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex StripCreateSingleWordFillerRegex = new(
+            @"(?<![\p{L}\d])(?:tạo|soạn|lập|đề|thi|quiz|exam|test|generate|create|môn|về|giúp|hộ|cho|tôi|mình|bạn|với|gồm|có|là|và|hoặc|khoảng|chung|nào|đó|này|mới|nhé|nha|ạ|đi|được|không|dễ|khó|câu|hỏi|một|[-−]?\d+)(?![\p{L}\d])",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public ExamIntentRouter(IGroqChatClient groqService)
@@ -140,8 +152,31 @@ namespace QuizApi.Services.ExamAssistant
             }
 
             // 2. FAST-PATH: Tạo đề đơn giản (đơn chủ đề khớp DB hoặc CategoryAliases, không có tín hiệu phức tạp)
-            if (!isModCue && !isInventoryInquiry && !hasComplexSignals &&
-                (isExplicitCreateNew || text.Contains("đề thi", StringComparison.OrdinalIgnoreCase) || text.Contains("quiz", StringComparison.OrdinalIgnoreCase)))
+            bool isCreateCue = isExplicitCreateNew ||
+                text.Contains("đề thi", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("quiz", StringComparison.OrdinalIgnoreCase);
+
+            // 2a. FAST-PATH: Số câu ngoài khoảng 10–100 (bao gồm số câu âm hoặc 0, VD: "tạo đề thi -20 câu")
+            if (!isModCue && !isInventoryInquiry && isCreateCue &&
+                signals.TotalCount.HasValue &&
+                (signals.TotalCount.Value < ExamPlanValidator.MinExamQuestionCount ||
+                 signals.TotalCount.Value > ExamPlanValidator.MaxExamQuestionCount))
+            {
+                return new RoutedIntentResult
+                {
+                    Intent = AssistantIntent.CreateExam,
+                    UsedFastPath = true,
+                    CreationPlan = new ExamCreationPlan
+                    {
+                        TotalCount = signals.TotalCount.Value,
+                        TimeLimitMinutes = signals.TimeLimitMinutes,
+                        MissingCategory = signals.CategorySlices.Count == 0 && !signals.IsAllCategoriesComposite
+                    },
+                    ExtractedSignals = signals
+                };
+            }
+
+            if (!isModCue && !isInventoryInquiry && !hasComplexSignals && isCreateCue)
             {
                 var fastPlan = TryBuildSimpleCreationFastPath(text, allowedCategories, signals);
                 if (fastPlan != null)
@@ -154,6 +189,28 @@ namespace QuizApi.Services.ExamAssistant
                         ExtractedSignals = signals
                     };
                 }
+            }
+
+            // 2b. FAST-PATH: Yêu cầu tạo đề nhưng chưa nêu môn học hoặc chủ đề nào (0 lời gọi Groq)
+            if (!isModCue && !isInventoryInquiry && isCreateCue &&
+                !signals.HasUnsupportedComplexConstraint &&
+                signals.CategorySlices.Count == 0 &&
+                !signals.IsAllCategoriesComposite &&
+                signals.Keywords.Count == 0 &&
+                string.IsNullOrWhiteSpace(ExtractRemainingTopicText(text)))
+            {
+                return new RoutedIntentResult
+                {
+                    Intent = AssistantIntent.CreateExam,
+                    UsedFastPath = true,
+                    CreationPlan = new ExamCreationPlan
+                    {
+                        TotalCount = signals.TotalCount ?? 10,
+                        TimeLimitMinutes = signals.TimeLimitMinutes,
+                        MissingCategory = true
+                    },
+                    ExtractedSignals = signals
+                };
             }
 
             // 3. GROQ STRUCTURED PLANNER (Lệnh tự nhiên/phức tạp, hỏi kho, đa chủ đề, chưa nhận diện chủ đề, ngoài phạm vi)
@@ -210,6 +267,23 @@ namespace QuizApi.Services.ExamAssistant
                     {
                         // Mở rộng đề tổng hợp nếu Groq đặt isAllCategoriesComposite = true và categorySlices rỗng
                         ExpandCompositePlanIfNeeded(parsed.CreatePlan, allowedCategories);
+
+                        // Nếu Groq trả categorySlices rỗng (MissingCategory) nhưng user thực sự có nêu chủ đề ngoài kho (VD "Văn học")
+                        if (parsed.CreatePlan.MissingCategory && !parsed.CreatePlan.IsAllCategoriesComposite)
+                        {
+                            var remainingTopic = ExtractRemainingTopicText(text);
+                            if (!string.IsNullOrWhiteSpace(remainingTopic))
+                            {
+                                parsed.CreatePlan.MissingCategory = false;
+                                parsed.CreatePlan.UnknownRequestedCategory = remainingTopic;
+                                parsed.CreatePlan.CategorySlices.Add(new CategorySlicePlan
+                                {
+                                    Category = remainingTopic,
+                                    TargetCount = parsed.CreatePlan.TotalCount,
+                                    FillPolicy = signals.ExpectedFillPolicy ?? FillPolicy.Strict
+                                });
+                            }
+                        }
 
                         // Nếu Legacy Adapter được dùng cho unknown category (VD "Quantum Computing"), bỏ qua Layer 3 category match
                         bool isUnknownTopicLegacy = parsed.UsedLegacyAdapter &&
@@ -377,7 +451,12 @@ namespace QuizApi.Services.ExamAssistant
                 }
             }
 
-            if (isExplicitCreateNew || signals.CategorySlices.Count > 0 || signals.IsAllCategoriesComposite)
+            bool isCreateFallbackCue = isExplicitCreateNew ||
+                (!isModCue && !isInventoryInquiry &&
+                 (text.Contains("đề thi", StringComparison.OrdinalIgnoreCase) ||
+                  text.Contains("quiz", StringComparison.OrdinalIgnoreCase)));
+
+            if (isCreateFallbackCue || signals.CategorySlices.Count > 0 || signals.IsAllCategoriesComposite)
             {
                 var fallbackPlan = TryParseCreationLocally(text, allowedCategories, signals);
                 if (fallbackPlan != null)
@@ -406,6 +485,19 @@ namespace QuizApi.Services.ExamAssistant
                     ? "Dịch vụ AI đang tạm thời gián đoạn nên chưa thể phân tích chính xác yêu cầu phức tạp này. Vui lòng thử lại sau giây lát hoặc diễn đạt ngắn gọn hơn (VD: \"Tạo đề C# 20 câu nhiều cao cấp nhất có thể\")."
                     : "Tôi chưa thể phân tích chắc chắn đầy đủ các điều kiện trong yêu cầu của bạn để đảm bảo không tạo sai đề. Vui lòng diễn đạt rõ hơn về chủ đề, số câu, độ khó hoặc tiêu chí lọc."
             };
+        }
+
+        private static string ExtractRemainingTopicText(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+            var stripped = text.Normalize(NormalizationForm.FormC);
+            stripped = ExplicitCreateNewExamRegex.Replace(stripped, " ");
+            stripped = StripCreateCountUnitRegex.Replace(stripped, " ");
+            stripped = StripCreateMultiWordFillerRegex.Replace(stripped, " ");
+            stripped = StripCreateSingleWordFillerRegex.Replace(stripped, " ");
+            stripped = Regex.Replace(stripped, @"[^\p{L}\d#\+/\.\-]+", " ");
+            stripped = Regex.Replace(stripped, @"\s+", " ").Trim(' ', '-', '.', '/', '+', ',', ';', ':');
+            return stripped;
         }
 
         private static ExamCreationPlan? TryBuildSimpleCreationFastPath(
@@ -477,15 +569,26 @@ namespace QuizApi.Services.ExamAssistant
                 return compositePlan;
             }
 
-            // Trường hợp không nêu tên môn nào cả
+            // Trường hợp không khớp chủ đề nào trong DB/CategoryAliases:
+            // - Nếu người dùng có nêu tên chủ đề/môn học ngoài kho (VD "Văn học", "Tiếng Anh") -> đánh dấu UnknownRequestedCategory
+            // - Nếu hoàn toàn không nêu chủ đề/môn học nào (VD "tạo đề thi 10 câu") -> đánh dấu MissingCategory
+            string? inferredUnknownTopic = null;
             if (signals.CategorySlices.Count == 0)
             {
-                return new ExamCreationPlan
+                var remainingTopic = ExtractRemainingTopicText(text);
+                if (!string.IsNullOrWhiteSpace(remainingTopic))
                 {
-                    TotalCount = total,
-                    TimeLimitMinutes = signals.TimeLimitMinutes,
-                    MissingCategory = true
-                };
+                    inferredUnknownTopic = remainingTopic;
+                }
+                else
+                {
+                    return new ExamCreationPlan
+                    {
+                        TotalCount = total,
+                        TimeLimitMinutes = signals.TimeLimitMinutes,
+                        MissingCategory = true
+                    };
+                }
             }
 
             var plan = new ExamCreationPlan
@@ -495,10 +598,10 @@ namespace QuizApi.Services.ExamAssistant
                 CrossCategoryFillPolicy = signals.CrossCategoryFillPolicy ?? (signals.CategorySlices.Count > 1 ? FillPolicy.Flexible : FillPolicy.Strict)
             };
 
-            if (signals.CategorySlices.Count == 1)
+            if (signals.CategorySlices.Count <= 1)
             {
-                var rawCat = signals.CategorySlices[0].Category;
-                var mappedCat = ExamPlanValidator.MapCategoryToAllowed(rawCat, allowedCategories);
+                var rawCat = inferredUnknownTopic ?? signals.CategorySlices[0].Category;
+                var mappedCat = inferredUnknownTopic != null ? null : ExamPlanValidator.MapCategoryToAllowed(rawCat, allowedCategories);
                 var slice = new CategorySlicePlan
                 {
                     Category = mappedCat ?? rawCat,
@@ -963,6 +1066,8 @@ STRICT RULES:
    - keywordOperator: ""Or"" | ""And""
    - reorderMode: ""None"" | ""EasyToHard"" | ""HardToEasy"" | ""Random""
 7. NUANCE RULES:
+   - REQUIRED SUBJECT/CATEGORY RULE: The user MUST explicitly specify a subject/category (or explicitly ask for a composite/all-subjects exam such as ""đề tổng hợp"", ""tổng hợp các môn"", ""trộn tất cả""). If the user does NOT name any subject or topic (for example: ""tạo đề thi 10 câu"", ""soạn đề 15 câu trung cấp 30 phút""), you MUST return ""categorySlices"": [] and ""isAllCategoriesComposite"": false. NEVER guess, infer, or default to any category from KNOWN CATEGORIES IN QUESTION BANK (such as ""C#"").
+   - UNKNOWN SUBJECT/CATEGORY RULE: If the user explicitly names a subject or topic that is NOT in KNOWN CATEGORIES IN QUESTION BANK (for example: ""tạo đề thi Văn học 10 câu"", ""tạo đề về Lịch sử 15 câu"", ""tạo đề Rust 10 câu""), you MUST return intent=""CreateExam"" with categorySlices=[{{""category"":""<that_exact_subject_or_topic>"",""targetCount"":...}}]. NEVER map an unrelated subject/topic to a category in KNOWN CATEGORIES IN QUESTION BANK (such as ""C#""), NEVER return ""OutOfScope"", and NEVER return empty categorySlices when a subject/topic was named.
    - ""nhiều [mức] nhất có thể"" / ""ưu tiên [mức]"" -> maximizeLevel=""[mức]"", fillPolicy=""Flexible"".
    - If the user does NOT specify any difficulty level (Sơ cấp/Trung cấp/Cao cấp), keep exactDistribution={{}} and maximizeLevel=null (NEVER guess or default to ""Trung cấp"" or any other level).
    - ""10 câu trong đó có 9 câu cao cấp"" -> totalCount=10, exactDistribution={{""Cao cấp"":9}}, fillPolicy=""Strict"" (the remaining 1 slot auto-fills).
@@ -984,7 +1089,7 @@ For CreateExam:
   ""isAllCategoriesComposite"": false,
   ""categorySlices"": [
     {{
-      ""category"": ""C#"",
+      ""category"": ""<explicitly_requested_category>"",
       ""targetCount"": 20,
       ""isExplicitCategoryCount"": false,
       ""exactDistribution"": {{}},

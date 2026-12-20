@@ -1337,5 +1337,194 @@ namespace QuizApi.Tests
             Assert.Single(remaining);
             Assert.Equal("Tạo đề C# 10 câu trung cấp", remaining[0].UserMessage);
         }
+
+        [Fact]
+        public async Task Ask_CreateExamWithoutSubjectOrTopic_RefusesCreationAndPromptsUserToSpecifySubject()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "C#", "Trung cấp", 15);
+            await SeedQuestionsAsync(db, "SQL", "Trung cấp", 12);
+
+            // Ngay cả khi Groq cố tình trả về C# nếu được gọi, hệ thống phải yêu cầu nêu rõ môn học/chủ đề
+            var hallucinatingGroq = new ScriptedGroqClient(
+                JsonSerializer.Serialize(new
+                {
+                    intent = "CreateExam",
+                    totalCount = 10,
+                    categorySlices = new[]
+                    {
+                        new { category = "C#", targetCount = 10 }
+                    }
+                }));
+
+            var controller = CreateChatbotController(db, hallucinatingGroq);
+
+            var res = ToJson(Assert.IsType<OkObjectResult>(await controller.Ask(new ChatRequest
+            {
+                Message = "tạo đề thi 10 câu"
+            })).Value);
+
+            Assert.False(res.GetProperty("hasDraft").GetBoolean());
+            Assert.False(res.GetProperty("operationSucceeded").GetBoolean());
+            Assert.Contains("chưa chỉ định môn học hoặc chủ đề", res.GetProperty("message").GetString()!, StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(hallucinatingGroq.Calls);
+            Assert.True(res.GetProperty("suggestedActions").GetArrayLength() > 0);
+            Assert.Equal(2, res.GetProperty("inventory").GetProperty("categories").GetArrayLength());
+
+            // Prompt dài hơn có số phút/độ khó nhưng vẫn không nói rõ môn học/chủ đề cũng phải yêu cầu chọn môn
+            var res2 = ToJson(Assert.IsType<OkObjectResult>(await controller.Ask(new ChatRequest
+            {
+                Message = "soạn đề 15 câu trung cấp 30 phút giúp mình nhé"
+            })).Value);
+
+            Assert.False(res2.GetProperty("hasDraft").GetBoolean());
+            Assert.False(res2.GetProperty("operationSucceeded").GetBoolean());
+            Assert.Contains("chưa chỉ định môn học hoặc chủ đề", res2.GetProperty("message").GetString()!, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void ExamPlanValidator_Layer3_BlocksHallucinatedCategoryWhenSourceOmitsSubject()
+        {
+            var signals = ConstraintSignalExtractor.Extract("tạo đề thi 10 câu", new[] { "C#", "SQL" });
+            var hallucinatedCategoryPlan = new ExamCreationPlan
+            {
+                TotalCount = 10,
+                CategorySlices = new List<CategorySlicePlan>
+                {
+                    new() { Category = "C#", TargetCount = 10 }
+                }
+            };
+
+            var res1 = ExamPlanValidator.ValidateSourceToPlanConsistency(signals, hallucinatedCategoryPlan);
+            Assert.False(res1.IsValid);
+            Assert.Equal(3, res1.FailedLayer);
+
+            var hallucinatedCompositePlan = new ExamCreationPlan
+            {
+                TotalCount = 10,
+                IsAllCategoriesComposite = true
+            };
+
+            var res2 = ExamPlanValidator.ValidateSourceToPlanConsistency(signals, hallucinatedCompositePlan);
+            Assert.False(res2.IsValid);
+            Assert.Equal(3, res2.FailedLayer);
+        }
+
+        [Theory]
+        [InlineData("tạo đề thi -20 câu", -20)]
+        [InlineData("tạo đề thi C# -20 câu", -20)]
+        [InlineData("tạo đề thi C# -15 câu trung cấp", -15)]
+        [InlineData("tạo đề thi C# 0 câu", 0)]
+        [InlineData("tạo đề thi âm 20 câu", -20)]
+        public async Task Ask_NegativeOrZeroQuestionCount_ReturnsRange10To100ErrorWithoutDraft(string prompt, int expectedCount)
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "C#", "Trung cấp", 15);
+
+            var fakeGroq = new ScriptedGroqClient();
+            var controller = CreateChatbotController(db, fakeGroq);
+
+            var res = ToJson(Assert.IsType<OkObjectResult>(await controller.Ask(new ChatRequest
+            {
+                Message = prompt
+            })).Value);
+
+            Assert.False(res.GetProperty("hasDraft").GetBoolean());
+            Assert.False(res.GetProperty("operationSucceeded").GetBoolean());
+            var msg = res.GetProperty("message").GetString()!;
+            Assert.Contains("10-100 câu", msg);
+            Assert.Contains(expectedCount.ToString(), msg);
+            Assert.Empty(fakeGroq.Calls);
+        }
+
+        [Fact]
+        public async Task Ask_SeparatorDashBeforePositiveCount_StillCreatesExamNormally()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "C#", "Trung cấp", 15);
+
+            var fakeGroq = new ScriptedGroqClient();
+            var controller = CreateChatbotController(db, fakeGroq);
+
+            var res = ToJson(Assert.IsType<OkObjectResult>(await controller.Ask(new ChatRequest
+            {
+                Message = "Tạo đề thi C# - 10 câu"
+            })).Value);
+
+            Assert.True(res.GetProperty("hasDraft").GetBoolean());
+            Assert.Equal(10, res.GetProperty("questions").GetArrayLength());
+            Assert.Empty(fakeGroq.Calls);
+        }
+
+        [Fact]
+        public async Task Ask_TopicNotInQuestionBank_RespondsTopicNotYetInQuestionBankEvenIfGroqMisbehaves()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "C#", "Trung cấp", 15);
+
+            // Case 1: Chủ đề khớp alias nhưng chưa có trong kho (Toán) -> báo ngay 0 gọi Groq
+            var groq1 = new ScriptedGroqClient();
+            var ctrl1 = CreateChatbotController(db, groq1, "admin1");
+            var res1 = ToJson(Assert.IsType<OkObjectResult>(await ctrl1.Ask(new ChatRequest
+            {
+                Message = "tạo đề thi Toán 10 câu"
+            })).Value);
+            Assert.False(res1.GetProperty("hasDraft").GetBoolean());
+            Assert.Contains("Hiện tại chủ đề \"Toán\" chưa có trong Ngân hàng câu hỏi", res1.GetProperty("message").GetString()!);
+            Assert.Empty(groq1.Calls);
+
+            // Case 2: Chủ đề ngoài CategoryAliases (Văn học) và Groq trả đúng tên chủ đề
+            var groq2 = new ScriptedGroqClient(JsonSerializer.Serialize(new
+            {
+                intent = "CreateExam",
+                totalCount = 10,
+                categorySlices = new[] { new { category = "Văn học", targetCount = 10 } }
+            }));
+            var ctrl2 = CreateChatbotController(db, groq2, "admin2");
+            var res2 = ToJson(Assert.IsType<OkObjectResult>(await ctrl2.Ask(new ChatRequest
+            {
+                Message = "tạo đề thi Văn học 10 câu"
+            })).Value);
+            Assert.False(res2.GetProperty("hasDraft").GetBoolean());
+            Assert.Contains("Hiện tại chủ đề \"Văn học\" chưa có trong Ngân hàng câu hỏi", res2.GetProperty("message").GetString()!);
+
+            // Case 3: Chủ đề ngoài kho (Tiếng Anh) nhưng Groq lại trả categorySlices rỗng
+            var groq3 = new ScriptedGroqClient(JsonSerializer.Serialize(new
+            {
+                intent = "CreateExam",
+                totalCount = 10,
+                categorySlices = Array.Empty<object>()
+            }));
+            var ctrl3 = CreateChatbotController(db, groq3, "admin3");
+            var res3 = ToJson(Assert.IsType<OkObjectResult>(await ctrl3.Ask(new ChatRequest
+            {
+                Message = "tạo đề thi môn Tiếng Anh 10 câu"
+            })).Value);
+            Assert.False(res3.GetProperty("hasDraft").GetBoolean());
+            Assert.Contains("Hiện tại chủ đề \"Tiếng Anh\" chưa có trong Ngân hàng câu hỏi", res3.GetProperty("message").GetString()!);
+
+            // Case 4: Chủ đề ngoài kho (Triết học) nhưng Groq tự bịa C# -> Layer 3 chặn và fallback vẫn báo chủ đề chưa có trong kho
+            var groq4 = new ScriptedGroqClient(JsonSerializer.Serialize(new
+            {
+                intent = "CreateExam",
+                totalCount = 10,
+                categorySlices = new[] { new { category = "C#", targetCount = 10 } }
+            }));
+            var ctrl4 = CreateChatbotController(db, groq4, "admin4");
+            var res4 = ToJson(Assert.IsType<OkObjectResult>(await ctrl4.Ask(new ChatRequest
+            {
+                Message = "tạo đề thi Triết học 10 câu"
+            })).Value);
+            Assert.False(res4.GetProperty("hasDraft").GetBoolean());
+            Assert.Contains("Hiện tại chủ đề \"Triết học\" chưa có trong Ngân hàng câu hỏi", res4.GetProperty("message").GetString()!);
+        }
     }
 }
