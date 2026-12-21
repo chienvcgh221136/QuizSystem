@@ -1016,5 +1016,101 @@ namespace QuizApi.Tests
                 Assert.Equal("Expired", persisted.Status);
             }
         }
+
+        [Fact]
+        [Trait("Category", "Unit")]
+        public async Task Notifications_SkipsCompletedBeforeStudents_WhileKeepingRecipientHistoryAndStats()
+        {
+            var now = new DateTime(2026, 12, 20, 10, 0, 0);
+            using var _ = AppTimeHelper.OverrideNow(now);
+
+            await using var conn = TestSqliteSchemaHelper.CreateFullConnection();
+            await using var db = CreateContext(conn);
+
+            var admin = await SeedUserAsync(db, "admin_noti_skip", "Admin");
+            var sSubmitted = await SeedUserAsync(db, "s_submitted");
+            var sExpired = await SeedUserAsync(db, "s_expired");
+            var sInProgress = await SeedUserAsync(db, "s_inprogress");
+            var sFresh = await SeedUserAsync(db, "s_fresh");
+
+            var exam = await SeedExamWith10QuestionsAsync(db, "Đề Giao Lại Không Spam", accessMode: "Public", approvedBy: admin.UserId);
+
+            // Seed prior results before the new assignment
+            db.ExamResults.AddRange(
+                new ExamResult
+                {
+                    ExamId = exam.ExamId,
+                    UserId = sSubmitted.UserId,
+                    StartTime = now.AddHours(-3),
+                    SubmitTime = now.AddHours(-2),
+                    Score = 8.0,
+                    Status = "Submitted",
+                    SnapshotVersion = 1,
+                    ScoringVersion = "SCALE10_V1"
+                },
+                new ExamResult
+                {
+                    ExamId = exam.ExamId,
+                    UserId = sExpired.UserId,
+                    StartTime = now.AddHours(-3),
+                    SubmitTime = now.AddHours(-2),
+                    Score = 5.0,
+                    Status = "Expired",
+                    SnapshotVersion = 1,
+                    ScoringVersion = "SCALE10_V1"
+                },
+                new ExamResult
+                {
+                    ExamId = exam.ExamId,
+                    UserId = sInProgress.UserId,
+                    StartTime = now.AddMinutes(-5),
+                    Status = "In_Progress",
+                    SnapshotVersion = 1,
+                    ScoringVersion = "SCALE10_V1",
+                    EffectiveDeadline = now.AddMinutes(25)
+                });
+            await db.SaveChangesAsync();
+
+            var assignCtrl = CreateAssignmentsController(db, admin);
+            var createRes = Assert.IsType<CreatedAtActionResult>(await assignCtrl.CreateAssignment(exam.ExamId, new UpsertExamAssignmentRequest
+            {
+                Title = "Đợt giao lại",
+                OpenAt = AppTimeHelper.ToVietnamOffset(now),
+                DueAt = AppTimeHelper.ToVietnamOffset(now.AddHours(2)),
+                UserIds = new List<int> { sSubmitted.UserId, sExpired.UserId, sInProgress.UserId, sFresh.UserId }
+            }));
+            int assignmentId = ToJson(createRes.Value).GetProperty("assignmentId").GetInt32();
+
+            // All 4 keep active recipients & Granted history
+            Assert.Equal(4, await db.ExamAssignmentRecipients.CountAsync(r => r.AssignmentId == assignmentId && r.IsActive));
+            Assert.Equal(4, await db.ExamAssignmentRecipientHistory.CountAsync(h => h.Action == "Granted"));
+
+            // Admin detail stats accurately classify all 4
+            var detailRes = Assert.IsType<OkObjectResult>(await assignCtrl.GetAssignmentDetail(assignmentId));
+            var stats = ToJson(detailRes.Value).GetProperty("stats");
+            Assert.Equal(2, stats.GetProperty("completedBeforeCount").GetInt32());
+            Assert.Equal(1, stats.GetProperty("attemptedBeforeCount").GetInt32());
+            Assert.Equal(1, stats.GetProperty("notStartedCount").GetInt32());
+
+            // Finalized students receive 0 notifications; InProgress and Fresh receive 1 each
+            Assert.Equal(0, await db.Notifications.CountAsync(n => n.AssignmentId == assignmentId && n.UserId == sSubmitted.UserId));
+            Assert.Equal(0, await db.Notifications.CountAsync(n => n.AssignmentId == assignmentId && n.UserId == sExpired.UserId));
+            Assert.Equal(1, await db.Notifications.CountAsync(n => n.AssignmentId == assignmentId && n.UserId == sInProgress.UserId));
+            Assert.Equal(1, await db.Notifications.CountAsync(n => n.AssignmentId == assignmentId && n.UserId == sFresh.UserId));
+
+            // Schedule update also skips finalized students while notifying InProgress and Fresh
+            Assert.IsType<OkObjectResult>(await assignCtrl.UpdateAssignment(assignmentId, new UpsertExamAssignmentRequest
+            {
+                Title = "Đợt giao lại (gia hạn)",
+                OpenAt = AppTimeHelper.ToVietnamOffset(now),
+                DueAt = AppTimeHelper.ToVietnamOffset(now.AddHours(5)),
+                UserIds = new List<int> { sSubmitted.UserId, sExpired.UserId, sInProgress.UserId, sFresh.UserId }
+            }));
+
+            Assert.Equal(0, await db.Notifications.CountAsync(n => n.AssignmentId == assignmentId && n.UserId == sSubmitted.UserId));
+            Assert.Equal(0, await db.Notifications.CountAsync(n => n.AssignmentId == assignmentId && n.UserId == sExpired.UserId));
+            Assert.Equal(2, await db.Notifications.CountAsync(n => n.AssignmentId == assignmentId && n.UserId == sInProgress.UserId));
+            Assert.Equal(2, await db.Notifications.CountAsync(n => n.AssignmentId == assignmentId && n.UserId == sFresh.UserId));
+        }
     }
 }

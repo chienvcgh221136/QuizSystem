@@ -234,6 +234,34 @@ namespace QuizApi.Controllers
                 return StatusCode(500, new { message = "Lỗi hệ thống khi thêm mới câu hỏi.", error = ex.Message, innerError = innerMsg });
             }
         }
+        private static bool HasSubstantiveQuestionChanges(
+            QuestionBank existing,
+            QuestionFieldValidationResult validated,
+            bool nextIsActive)
+        {
+            static string NormText(string? s) => QuestionExcelHelper.NormalizeText(s);
+            static string NormOpt(string? s) => (s ?? string.Empty).Trim().ToUpperInvariant();
+
+            if (!string.Equals(NormText(existing.Content), NormText(validated.Content), StringComparison.Ordinal))
+                return true;
+            if (!string.Equals(NormText(existing.OptionA), NormText(validated.OptionA), StringComparison.Ordinal))
+                return true;
+            if (!string.Equals(NormText(existing.OptionB), NormText(validated.OptionB), StringComparison.Ordinal))
+                return true;
+            if (!string.Equals(NormText(existing.OptionC), NormText(validated.OptionC), StringComparison.Ordinal))
+                return true;
+            if (!string.Equals(NormText(existing.OptionD), NormText(validated.OptionD), StringComparison.Ordinal))
+                return true;
+            if (!string.Equals(NormOpt(existing.CorrectOption), NormOpt(validated.CorrectOption), StringComparison.Ordinal))
+                return true;
+            if (!string.Equals(NormText(existing.ImageUrl), NormText(validated.ImageUrl), StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (existing.IsActive && !nextIsActive)
+                return true;
+
+            return false;
+        }
+
         [HttpPut("{id}")]
         [Authorize(Roles = "Admin")]
         public async Task<IActionResult> UpdateQuestion(int id, [FromBody] QuestionBank updatedQuestion)
@@ -250,85 +278,425 @@ namespace QuizApi.Controllers
                     return BadRequest(new { message = "ID trên URL và ID trong body không khớp." });
                 }
 
-                var existingQuestion = await _context.QuestionBank.FindAsync(id);
-                if (existingQuestion == null)
+                for (int attempt = 1; attempt <= ExamLockHelper.MaxConcurrencyAttempts; attempt++)
                 {
-                    return NotFound(new { message = "Không tìm thấy câu hỏi để cập nhật." });
-                }
+                    var candidateExamIds = (await _context.ExamQuestions
+                        .AsNoTracking()
+                        .Where(eq => eq.QuestionId == id)
+                        .Select(eq => eq.ExamId)
+                        .Distinct()
+                        .ToListAsync())
+                        .ToHashSet();
 
-                var oldImageUrl = existingQuestion.ImageUrl;
-
-                // Chỉ cập nhật ImageUrl nếu được truyền lên (null = giữ nguyên, "" = xóa ảnh)
-                var effectiveImageUrl = updatedQuestion.ImageUrl != null
-                    ? (string.IsNullOrWhiteSpace(updatedQuestion.ImageUrl) ? null : updatedQuestion.ImageUrl)
-                    : existingQuestion.ImageUrl;
-
-                var validated = QuestionExcelHelper.ValidateAndNormalize(
-                    updatedQuestion.Content,
-                    updatedQuestion.OptionA,
-                    updatedQuestion.OptionB,
-                    updatedQuestion.OptionC,
-                    updatedQuestion.OptionD,
-                    updatedQuestion.CorrectOption,
-                    updatedQuestion.Category,
-                    updatedQuestion.Level,
-                    updatedQuestion.Explanation,
-                    effectiveImageUrl);
-
-                if (!validated.IsValid)
-                {
-                    return BadRequest(new { message = string.Join(" ", validated.Errors) });
-                }
-
-                if (updatedQuestion.IsActive)
-                {
-                    var signature = QuestionExcelHelper.BuildDuplicateSignature(
-                        validated.Content,
-                        validated.OptionA,
-                        validated.OptionB,
-                        validated.OptionC,
-                        validated.OptionD,
-                        validated.ImageUrl);
-
-                    var duplicateId = await FindDuplicateQuestionIdAsync(signature, excludeQuestionId: id);
-                    if (duplicateId.HasValue)
+                    await using var transaction = await _context.Database.BeginTransactionAsync();
+                    try
                     {
+                        // Thứ tự khóa chuẩn: Exams (tăng dần) -> QuestionBank
+                        await ExamLockHelper.LockExamsOrderedAsync(_context, candidateExamIds);
+                        var existingQuestion = await ExamLockHelper.LockQuestionAsync(_context, id);
+                        if (existingQuestion == null)
+                        {
+                            await transaction.RollbackAsync();
+                            return NotFound(new { message = "Không tìm thấy câu hỏi để cập nhật." });
+                        }
+
+                        // Truy vấn lại ExamQuestions bên trong transaction sau khi đã giữ khóa QuestionBank
+                        var actualExamIds = await _context.ExamQuestions
+                            .AsNoTracking()
+                            .Where(eq => eq.QuestionId == id)
+                            .Select(eq => eq.ExamId)
+                            .Distinct()
+                            .ToListAsync();
+
+                        if (actualExamIds.Any(eid => !candidateExamIds.Contains(eid)))
+                        {
+                            await transaction.RollbackAsync();
+                            await transaction.DisposeAsync();
+                            _context.ChangeTracker.Clear();
+
+                            if (attempt < ExamLockHelper.MaxConcurrencyAttempts)
+                            {
+                                await Task.Delay(Random.Shared.Next(20, 51));
+                                continue;
+                            }
+
+                            return Conflict(new
+                            {
+                                message = "Dữ liệu câu hỏi hoặc đề thi đang được cập nhật đồng thời. Vui lòng thử lại.",
+                                code = ExamLockHelper.ConcurrentModificationCode
+                            });
+                        }
+
+                        var oldImageUrl = existingQuestion.ImageUrl;
+
+                        // Chỉ cập nhật ImageUrl nếu được truyền lên (null = giữ nguyên, "" = xóa ảnh)
+                        var effectiveImageUrl = updatedQuestion.ImageUrl != null
+                            ? (string.IsNullOrWhiteSpace(updatedQuestion.ImageUrl) ? null : updatedQuestion.ImageUrl)
+                            : existingQuestion.ImageUrl;
+
+                        var validated = QuestionExcelHelper.ValidateAndNormalize(
+                            updatedQuestion.Content,
+                            updatedQuestion.OptionA,
+                            updatedQuestion.OptionB,
+                            updatedQuestion.OptionC,
+                            updatedQuestion.OptionD,
+                            updatedQuestion.CorrectOption,
+                            updatedQuestion.Category,
+                            updatedQuestion.Level,
+                            updatedQuestion.Explanation,
+                            effectiveImageUrl);
+
+                        if (!validated.IsValid)
+                        {
+                            await transaction.RollbackAsync();
+                            return BadRequest(new { message = string.Join(" ", validated.Errors) });
+                        }
+
+                        if (HasSubstantiveQuestionChanges(existingQuestion, validated, updatedQuestion.IsActive)
+                            && await ExamLockHelper.IsQuestionUsedInAttemptedExamAsync(_context, id))
+                        {
+                            await transaction.RollbackAsync();
+                            return Conflict(new
+                            {
+                                message = "Câu hỏi đang thuộc đề thi đã có lượt làm bài, không thể sửa nội dung hoặc đáp án trực tiếp. Hãy tạo câu hỏi mới từ bản sửa để bảo toàn kết quả cũ.",
+                                code = ExamLockHelper.QuestionLockedByAttemptsCode
+                            });
+                        }
+
+                        if (updatedQuestion.IsActive)
+                        {
+                            var signature = QuestionExcelHelper.BuildDuplicateSignature(
+                                validated.Content,
+                                validated.OptionA,
+                                validated.OptionB,
+                                validated.OptionC,
+                                validated.OptionD,
+                                validated.ImageUrl);
+
+                            var duplicateId = await FindDuplicateQuestionIdAsync(signature, excludeQuestionId: id);
+                            if (duplicateId.HasValue)
+                            {
+                                await transaction.RollbackAsync();
+                                return Conflict(new
+                                {
+                                    message = $"Câu hỏi bị trùng với câu hỏi đã có trong ngân hàng (ID: {duplicateId.Value}).",
+                                    duplicateQuestionId = duplicateId.Value
+                                });
+                            }
+                        }
+
+                        existingQuestion.Category = validated.Category;
+                        existingQuestion.Level = validated.Level;
+                        existingQuestion.Content = validated.Content;
+                        existingQuestion.OptionA = validated.OptionA;
+                        existingQuestion.OptionB = validated.OptionB;
+                        existingQuestion.OptionC = validated.OptionC;
+                        existingQuestion.OptionD = validated.OptionD;
+                        existingQuestion.CorrectOption = validated.CorrectOption;
+                        existingQuestion.Explanation = validated.Explanation;
+                        existingQuestion.ScorePerQuestion = updatedQuestion.ScorePerQuestion;
+                        existingQuestion.IsActive = updatedQuestion.IsActive;
+                        existingQuestion.ImageUrl = validated.ImageUrl;
+
+                        _context.QuestionBank.Update(existingQuestion);
+                        await _context.SaveChangesAsync();
+                        await transaction.CommitAsync();
+
+                        if (!string.Equals(oldImageUrl, existingQuestion.ImageUrl, StringComparison.OrdinalIgnoreCase))
+                        {
+                            await TryDeleteOrphanLocalImageAsync(oldImageUrl);
+                        }
+
+                        return Ok(new { message = "Cập nhật câu hỏi thành công.", data = existingQuestion });
+                    }
+                    catch (Exception ex) when (ExamLockHelper.IsRetryableLockException(ex))
+                    {
+                        await ExamLockHelper.SafeRollbackAndDisposeAsync(transaction);
+                        _context.ChangeTracker.Clear();
+
+                        if (attempt < ExamLockHelper.MaxConcurrencyAttempts)
+                        {
+                            await Task.Delay(Random.Shared.Next(20, 51));
+                            continue;
+                        }
+
                         return Conflict(new
                         {
-                            message = $"Câu hỏi bị trùng với câu hỏi đã có trong ngân hàng (ID: {duplicateId.Value}).",
-                            duplicateQuestionId = duplicateId.Value
+                            message = "Dữ liệu câu hỏi hoặc đề thi đang được cập nhật đồng thời. Vui lòng thử lại.",
+                            code = ExamLockHelper.ConcurrentModificationCode
                         });
                     }
                 }
 
-                existingQuestion.Category = validated.Category;
-                existingQuestion.Level = validated.Level;
-                existingQuestion.Content = validated.Content;
-                existingQuestion.OptionA = validated.OptionA;
-                existingQuestion.OptionB = validated.OptionB;
-                existingQuestion.OptionC = validated.OptionC;
-                existingQuestion.OptionD = validated.OptionD;
-                existingQuestion.CorrectOption = validated.CorrectOption;
-                existingQuestion.Explanation = validated.Explanation;
-                existingQuestion.ScorePerQuestion = updatedQuestion.ScorePerQuestion;
-                existingQuestion.IsActive = updatedQuestion.IsActive;
-                existingQuestion.ImageUrl = validated.ImageUrl;
-
-                _context.QuestionBank.Update(existingQuestion);
-                await _context.SaveChangesAsync();
-
-                if (!string.Equals(oldImageUrl, existingQuestion.ImageUrl, StringComparison.OrdinalIgnoreCase))
+                return Conflict(new
                 {
-                    await TryDeleteOrphanLocalImageAsync(oldImageUrl);
-                }
-
-                return Ok(new { message = "Cập nhật câu hỏi thành công.", data = existingQuestion });
+                    message = "Dữ liệu câu hỏi hoặc đề thi đang được cập nhật đồng thời. Vui lòng thử lại.",
+                    code = ExamLockHelper.ConcurrentModificationCode
+                });
             }
             catch (Exception ex)
             {
                 Console.WriteLine("ERROR UPDATE QUESTION: " + ex.ToString());
                 var innerMsg = ex.InnerException != null ? ex.InnerException.Message : "";
                 return StatusCode(500, new { message = "Lỗi hệ thống khi cập nhật câu hỏi.", error = ex.Message, innerError = innerMsg });
+            }
+        }
+
+        [HttpPost("{id}/fork")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> ForkQuestion(int id, [FromBody] ForkQuestionRequest? request)
+        {
+            try
+            {
+                if (request == null)
+                {
+                    return BadRequest(new { message = "Dữ liệu tách câu hỏi không hợp lệ." });
+                }
+
+                for (int attempt = 1; attempt <= ExamLockHelper.MaxConcurrencyAttempts; attempt++)
+                {
+                    var candidateExamIds = (await _context.ExamQuestions
+                        .AsNoTracking()
+                        .Where(eq => eq.QuestionId == id)
+                        .Select(eq => eq.ExamId)
+                        .Distinct()
+                        .ToListAsync())
+                        .ToHashSet();
+
+                    if (request.TargetExamId.HasValue && request.TargetExamId.Value > 0)
+                    {
+                        candidateExamIds.Add(request.TargetExamId.Value);
+                    }
+
+                    await using var transaction = await _context.Database.BeginTransactionAsync();
+                    try
+                    {
+                        // Thứ tự khóa chuẩn: Exams (tăng dần) -> QuestionBank
+                        var lockedExams = await ExamLockHelper.LockExamsOrderedAsync(_context, candidateExamIds);
+                        var lockedExamsById = lockedExams.ToDictionary(e => e.ExamId);
+
+                        var sourceQuestion = await ExamLockHelper.LockQuestionAsync(_context, id);
+                        if (sourceQuestion == null)
+                        {
+                            await transaction.RollbackAsync();
+                            return NotFound(new { message = "Không tìm thấy câu hỏi gốc." });
+                        }
+
+                        // Truy vấn lại toàn bộ ExamQuestions sau khi giữ khóa QuestionBank(id)
+                        var actualLinks = await _context.ExamQuestions
+                            .Where(eq => eq.QuestionId == id)
+                            .ToListAsync();
+
+                        if (actualLinks.Any(eq => !candidateExamIds.Contains(eq.ExamId)))
+                        {
+                            await transaction.RollbackAsync();
+                            await transaction.DisposeAsync();
+                            _context.ChangeTracker.Clear();
+
+                            if (attempt < ExamLockHelper.MaxConcurrencyAttempts)
+                            {
+                                await Task.Delay(Random.Shared.Next(20, 51));
+                                continue;
+                            }
+
+                            return Conflict(new
+                            {
+                                message = "Dữ liệu câu hỏi hoặc đề thi đang được cập nhật đồng thời. Vui lòng thử lại.",
+                                code = ExamLockHelper.ConcurrentModificationCode
+                            });
+                        }
+
+                        var effectiveImageUrl = request.ImageUrl != null
+                            ? (string.IsNullOrWhiteSpace(request.ImageUrl) ? null : request.ImageUrl)
+                            : sourceQuestion.ImageUrl;
+
+                        var validated = QuestionExcelHelper.ValidateAndNormalize(
+                            request.Content,
+                            request.OptionA,
+                            request.OptionB,
+                            request.OptionC,
+                            request.OptionD,
+                            request.CorrectOption,
+                            string.IsNullOrWhiteSpace(request.Category) ? sourceQuestion.Category : request.Category,
+                            string.IsNullOrWhiteSpace(request.Level) ? sourceQuestion.Level : request.Level,
+                            request.Explanation,
+                            effectiveImageUrl);
+
+                        if (!validated.IsValid)
+                        {
+                            await transaction.RollbackAsync();
+                            return BadRequest(new { message = string.Join(" ", validated.Errors) });
+                        }
+
+                        ExamQuestion? targetLink = null;
+                        if (request.TargetExamId.HasValue)
+                        {
+                            if (!lockedExamsById.TryGetValue(request.TargetExamId.Value, out var targetExam))
+                            {
+                                await transaction.RollbackAsync();
+                                return NotFound(new { message = "Không tìm thấy đề thi đích." });
+                            }
+
+                            if (!string.Equals(targetExam.Status, "Draft", StringComparison.Ordinal))
+                            {
+                                await transaction.RollbackAsync();
+                                return Conflict(new
+                                {
+                                    message = "Chỉ có thể tách và thay thế câu hỏi cho đề thi đang ở trạng thái Bản nháp.",
+                                    code = ExamLockHelper.TargetExamNotDraftCode
+                                });
+                            }
+
+                            if (await ExamLockHelper.HasAttemptsOrSnapshotsAsync(_context, targetExam.ExamId))
+                            {
+                                await transaction.RollbackAsync();
+                                return Conflict(new
+                                {
+                                    message = "Đề thi đích đã có lượt làm bài, không thể thay đổi câu hỏi.",
+                                    code = ExamLockHelper.ExamAttemptLockedCode
+                                });
+                            }
+
+                            targetLink = actualLinks.FirstOrDefault(eq => eq.ExamId == targetExam.ExamId);
+                            if (targetLink == null)
+                            {
+                                await transaction.RollbackAsync();
+                                return BadRequest(new { message = "Câu hỏi gốc không thuộc đề thi đích." });
+                            }
+                        }
+
+                        var newSignature = QuestionExcelHelper.BuildDuplicateSignature(
+                            validated.Content,
+                            validated.OptionA,
+                            validated.OptionB,
+                            validated.OptionC,
+                            validated.OptionD,
+                            validated.ImageUrl);
+
+                        bool retiredOriginal = false;
+                        var duplicateId = await FindDuplicateQuestionIdAsync(newSignature);
+                        if (duplicateId.HasValue && duplicateId.Value != id)
+                        {
+                            await transaction.RollbackAsync();
+                            return Conflict(new
+                            {
+                                message = $"Câu hỏi mới bị trùng với câu hỏi đã có trong ngân hàng (ID: {duplicateId.Value}).",
+                                code = "DUPLICATE_QUESTION",
+                                duplicateQuestionId = duplicateId.Value
+                            });
+                        }
+
+                        if (duplicateId.HasValue && duplicateId.Value == id)
+                        {
+                            if (!request.RetireOriginal)
+                            {
+                                await transaction.RollbackAsync();
+                                return Conflict(new
+                                {
+                                    message = "Nội dung và các phương án A–D trùng với câu hỏi gốc. Vui lòng xác nhận ngừng sử dụng câu hỏi gốc (RetireOriginal) để tạo câu mới với đáp án đúng mới.",
+                                    code = "RETIRE_ORIGINAL_REQUIRED"
+                                });
+                            }
+
+                            var blockingExams = actualLinks
+                                .Where(eq => !request.TargetExamId.HasValue || eq.ExamId != request.TargetExamId.Value)
+                                .Select(eq => lockedExamsById.TryGetValue(eq.ExamId, out var e) ? e : null)
+                                .Where(e => e != null
+                                    && (string.Equals(e.Status, "Draft", StringComparison.Ordinal)
+                                        || string.Equals(e.Status, "Published", StringComparison.Ordinal)))
+                                .ToList();
+
+                            if (blockingExams.Count > 0)
+                            {
+                                await transaction.RollbackAsync();
+                                return Conflict(new
+                                {
+                                    message = $"Không thể ngừng dùng câu hỏi gốc vì vẫn còn {blockingExams.Count} đề thi ở trạng thái Bản nháp hoặc Đã đăng đang sử dụng câu hỏi này (VD: \"{blockingExams[0]!.Title}\"). Hãy lưu trữ các đề đang dùng hoặc chỉnh sửa nội dung/phương án để tạo câu hỏi mới độc lập.",
+                                    code = "RETIRE_ORIGINAL_BLOCKED_BY_ACTIVE_EXAMS"
+                                });
+                            }
+
+                            // Chỉ chuyển IsActive = false, giữ nguyên tuyệt đối nội dung và đáp án của câu gốc
+                            sourceQuestion.IsActive = false;
+                            _context.QuestionBank.Update(sourceQuestion);
+                            retiredOriginal = true;
+                        }
+
+                        var newQuestion = new QuestionBank
+                        {
+                            Category = validated.Category,
+                            Level = validated.Level,
+                            Content = validated.Content,
+                            OptionA = validated.OptionA,
+                            OptionB = validated.OptionB,
+                            OptionC = validated.OptionC,
+                            OptionD = validated.OptionD,
+                            CorrectOption = validated.CorrectOption,
+                            Explanation = validated.Explanation,
+                            ScorePerQuestion = request.ScorePerQuestion ?? sourceQuestion.ScorePerQuestion,
+                            ImageUrl = validated.ImageUrl,
+                            IsActive = true,
+                            CreatedAt = DateTime.Now
+                        };
+
+                        await _context.QuestionBank.AddAsync(newQuestion);
+                        await _context.SaveChangesAsync();
+
+                        if (targetLink != null)
+                        {
+                            int? savedOrder = targetLink.OrderIndex;
+                            _context.ExamQuestions.Remove(targetLink);
+                            await _context.ExamQuestions.AddAsync(new ExamQuestion
+                            {
+                                ExamId = targetLink.ExamId,
+                                QuestionId = newQuestion.QuestionId,
+                                OrderIndex = savedOrder
+                            });
+                            await _context.SaveChangesAsync();
+                        }
+
+                        await transaction.CommitAsync();
+
+                        return StatusCode(StatusCodes.Status201Created, new
+                        {
+                            message = "Đã tạo câu hỏi mới từ bản sửa thành công.",
+                            questionId = newQuestion.QuestionId,
+                            sourceQuestionId = id,
+                            targetExamId = request.TargetExamId,
+                            retiredOriginal,
+                            data = newQuestion
+                        });
+                    }
+                    catch (Exception ex) when (ExamLockHelper.IsRetryableLockException(ex))
+                    {
+                        await ExamLockHelper.SafeRollbackAndDisposeAsync(transaction);
+                        _context.ChangeTracker.Clear();
+
+                        if (attempt < ExamLockHelper.MaxConcurrencyAttempts)
+                        {
+                            await Task.Delay(Random.Shared.Next(20, 51));
+                            continue;
+                        }
+
+                        return Conflict(new
+                        {
+                            message = "Dữ liệu câu hỏi hoặc đề thi đang được cập nhật đồng thời. Vui lòng thử lại.",
+                            code = ExamLockHelper.ConcurrentModificationCode
+                        });
+                    }
+                }
+
+                return Conflict(new
+                {
+                    message = "Dữ liệu câu hỏi hoặc đề thi đang được cập nhật đồng thời. Vui lòng thử lại.",
+                    code = ExamLockHelper.ConcurrentModificationCode
+                });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("ERROR FORK QUESTION: " + ex.ToString());
+                var innerMsg = ex.InnerException != null ? ex.InnerException.Message : "";
+                return StatusCode(500, new { message = "Lỗi hệ thống khi tách câu hỏi mới.", error = ex.Message, innerError = innerMsg });
             }
         }
 
@@ -557,6 +925,14 @@ namespace QuizApi.Controllers
                 if (exam.Status == "Archived")
                 {
                     return Conflict(new { message = "Đề thi đang ở trạng thái Lưu trữ. Vui lòng khôi phục về Bản nháp trước khi import câu hỏi." });
+                }
+                if (await ExamLockHelper.HasAttemptsOrSnapshotsAsync(_context, examId.Value))
+                {
+                    return Conflict(new
+                    {
+                        message = "Đề thi đã có lượt làm bài, không thể import thêm câu hỏi. Vui lòng nhân bản đề thi để tạo phiên bản mới.",
+                        code = ExamLockHelper.ExamAttemptLockedCode
+                    });
                 }
 
                 var currentCount = await _context.ExamQuestions.AsNoTracking().CountAsync(eq => eq.ExamId == examId.Value);
@@ -899,14 +1275,25 @@ namespace QuizApi.Controllers
 
                 if (request.ExamId.HasValue)
                 {
-                    targetExam = await _context.Exams.FirstOrDefaultAsync(e => e.ExamId == request.ExamId.Value);
+                    targetExam = await ExamLockHelper.LockExamAsync(_context, request.ExamId.Value);
                     if (targetExam == null)
                     {
+                        await transaction.RollbackAsync();
                         return NotFound(new { message = "Không tìm thấy đề thi đích." });
                     }
                     if (targetExam.Status == "Archived")
                     {
+                        await transaction.RollbackAsync();
                         return Conflict(new { message = "Đề thi đang ở trạng thái Lưu trữ. Vui lòng khôi phục về Bản nháp trước khi thêm câu hỏi." });
+                    }
+                    if (await ExamLockHelper.HasAttemptsOrSnapshotsAsync(_context, request.ExamId.Value))
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            message = "Đề thi đã có lượt làm bài, không thể thêm câu hỏi từ Excel. Vui lòng nhân bản đề thi để tạo phiên bản mới.",
+                            code = ExamLockHelper.ExamAttemptLockedCode
+                        });
                     }
 
                     existingExamLinks = await _context.ExamQuestions
@@ -916,6 +1303,7 @@ namespace QuizApi.Controllers
                     int remainingSlots = QuestionExcelHelper.MaxExamQuestionCount - existingExamLinks.Count;
                     if (pendingItems.Count > remainingSlots)
                     {
+                        await transaction.RollbackAsync();
                         return BadRequest(new
                         {
                             message = $"Đề thi hiện có {existingExamLinks.Count}/{QuestionExcelHelper.MaxExamQuestionCount} câu, chỉ có thể thêm tối đa {Math.Max(0, remainingSlots)} câu nữa. Vui lòng bỏ chọn bớt câu hỏi."
@@ -1096,5 +1484,22 @@ namespace QuizApi.Controllers
     {
         public List<ExcelImportCommitItem> Items { get; set; } = new();
         public int? ExamId { get; set; }
+    }
+
+    public class ForkQuestionRequest
+    {
+        public string Content { get; set; } = string.Empty;
+        public string OptionA { get; set; } = string.Empty;
+        public string OptionB { get; set; } = string.Empty;
+        public string? OptionC { get; set; }
+        public string? OptionD { get; set; }
+        public string CorrectOption { get; set; } = string.Empty;
+        public string? Category { get; set; }
+        public string? Level { get; set; }
+        public string? Explanation { get; set; }
+        public string? ImageUrl { get; set; }
+        public double? ScorePerQuestion { get; set; }
+        public int? TargetExamId { get; set; }
+        public bool RetireOriginal { get; set; }
     }
 }
