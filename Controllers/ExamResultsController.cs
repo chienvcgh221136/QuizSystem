@@ -611,87 +611,117 @@ namespace QuizApi.Controllers
                     }
                 }
 
-                // Kiểm tra toàn bộ câu hỏi nguồn trước khi mở transaction ghi dữ liệu
-                var examQuestionCount = await _context.ExamQuestions
-                    .AsNoTracking()
-                    .CountAsync(eq => eq.ExamId == request.ExamId);
-
-                if (examQuestionCount == 0)
-                    return BadRequest(new { message = "Đề thi này chưa có câu hỏi nào." });
-
-                var rawQuestions = await (from eq in _context.ExamQuestions.AsNoTracking()
-                                          join q in _context.QuestionBank.AsNoTracking()
-                                              on eq.QuestionId equals q.QuestionId
-                                          where eq.ExamId == request.ExamId
-                                          select new
-                                          {
-                                              eq.OrderIndex,
-                                              q.QuestionId,
-                                              q.Content,
-                                              q.OptionA,
-                                              q.OptionB,
-                                              q.OptionC,
-                                              q.OptionD,
-                                              q.CorrectOption,
-                                              q.ImageUrl,
-                                              q.Explanation
-                                          })
-                                         .ToListAsync();
-
-                if (rawQuestions.Count == 0 || rawQuestions.Count != examQuestionCount)
-                    return BadRequest(new { message = "Đề thi chứa câu hỏi không tồn tại trong ngân hàng câu hỏi." });
-
-                var orderedQuestions = rawQuestions
-                    .OrderBy(x => x.OrderIndex ?? int.MaxValue)
-                    .ThenBy(x => x.QuestionId)
-                    .ToList();
-
-                var invalidDetails = new List<string>();
-                var normalizedCorrectOptions = new Dictionary<int, string>(orderedQuestions.Count);
-
-                foreach (var q in orderedQuestions)
-                {
-                    if (string.IsNullOrWhiteSpace(q.Content))
-                        invalidDetails.Add($"Câu {q.QuestionId}: Content rỗng");
-
-                    if (string.IsNullOrWhiteSpace(q.OptionA))
-                        invalidDetails.Add($"Câu {q.QuestionId}: OptionA rỗng");
-                    else if (q.OptionA.Length > 500)
-                        invalidDetails.Add($"Câu {q.QuestionId}: OptionA vượt quá 500 ký tự");
-
-                    if (string.IsNullOrWhiteSpace(q.OptionB))
-                        invalidDetails.Add($"Câu {q.QuestionId}: OptionB rỗng");
-                    else if (q.OptionB.Length > 500)
-                        invalidDetails.Add($"Câu {q.QuestionId}: OptionB vượt quá 500 ký tự");
-
-                    if (q.OptionC != null && q.OptionC.Length > 500)
-                        invalidDetails.Add($"Câu {q.QuestionId}: OptionC vượt quá 500 ký tự");
-
-                    if (q.OptionD != null && q.OptionD.Length > 500)
-                        invalidDetails.Add($"Câu {q.QuestionId}: OptionD vượt quá 500 ký tự");
-
-                    if (q.ImageUrl != null && q.ImageUrl.Length > 500)
-                        invalidDetails.Add($"Câu {q.QuestionId}: ImageUrl vượt quá 500 ký tự");
-
-                    var correctOpt = (q.CorrectOption ?? string.Empty).Trim().ToUpperInvariant();
-                    if (correctOpt is not ("A" or "B" or "C" or "D"))
-                        invalidDetails.Add($"Câu {q.QuestionId}: CorrectOption '{q.CorrectOption}' không hợp lệ");
-                    else
-                        normalizedCorrectOptions[q.QuestionId] = correctOpt;
-                }
-
-                if (invalidDetails.Count > 0)
-                {
-                    return BadRequest(new
-                    {
-                        message = "Đề thi chứa câu hỏi không hợp lệ, không thể bắt đầu.",
-                        errors = invalidDetails
-                    });
-                }
-
                 using var transaction = await _context.Database.BeginTransactionAsync();
                 try
                 {
+                    // Khóa dòng Exam bằng UPDLOCK, HOLDLOCK (thứ tự khóa Exams -> QuestionBank) trước khi đọc câu hỏi & tạo snapshot
+                    var lockedExam = await ExamLockHelper.LockExamAsync(_context, request.ExamId);
+                    if (lockedExam == null)
+                    {
+                        await transaction.RollbackAsync();
+                        return NotFound(new { message = "Không tìm thấy đề thi." });
+                    }
+
+                    if (lockedExam.Status != "Published")
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { message = "Đề thi này chưa được công bố." });
+                    }
+
+                    if (!lockedExam.TimeLimit.HasValue || lockedExam.TimeLimit.Value <= 0)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { message = "Thời gian làm bài của đề thi không hợp lệ." });
+                    }
+
+                    exam = lockedExam;
+                    isAssignedMode = string.Equals(exam.AccessMode, "Assigned", StringComparison.OrdinalIgnoreCase);
+
+                    // Kiểm tra và nạp toàn bộ câu hỏi nguồn BÊN TRONG transaction đã khóa Exam
+                    var examQuestionCount = await _context.ExamQuestions
+                        .AsNoTracking()
+                        .CountAsync(eq => eq.ExamId == request.ExamId);
+
+                    if (examQuestionCount == 0)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { message = "Đề thi này chưa có câu hỏi nào." });
+                    }
+
+                    var rawQuestions = await (from eq in _context.ExamQuestions.AsNoTracking()
+                                              join q in _context.QuestionBank.AsNoTracking()
+                                                  on eq.QuestionId equals q.QuestionId
+                                              where eq.ExamId == request.ExamId
+                                              select new
+                                              {
+                                                  eq.OrderIndex,
+                                                  q.QuestionId,
+                                                  q.Content,
+                                                  q.OptionA,
+                                                  q.OptionB,
+                                                  q.OptionC,
+                                                  q.OptionD,
+                                                  q.CorrectOption,
+                                                  q.ImageUrl,
+                                                  q.Explanation
+                                              })
+                                             .ToListAsync();
+
+                    if (rawQuestions.Count == 0 || rawQuestions.Count != examQuestionCount)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { message = "Đề thi chứa câu hỏi không tồn tại trong ngân hàng câu hỏi." });
+                    }
+
+                    var orderedQuestions = rawQuestions
+                        .OrderBy(x => x.OrderIndex ?? int.MaxValue)
+                        .ThenBy(x => x.QuestionId)
+                        .ToList();
+
+                    var invalidDetails = new List<string>();
+                    var normalizedCorrectOptions = new Dictionary<int, string>(orderedQuestions.Count);
+
+                    foreach (var q in orderedQuestions)
+                    {
+                        if (string.IsNullOrWhiteSpace(q.Content))
+                            invalidDetails.Add($"Câu {q.QuestionId}: Content rỗng");
+
+                        if (string.IsNullOrWhiteSpace(q.OptionA))
+                            invalidDetails.Add($"Câu {q.QuestionId}: OptionA rỗng");
+                        else if (q.OptionA.Length > 500)
+                            invalidDetails.Add($"Câu {q.QuestionId}: OptionA vượt quá 500 ký tự");
+
+                        if (string.IsNullOrWhiteSpace(q.OptionB))
+                            invalidDetails.Add($"Câu {q.QuestionId}: OptionB rỗng");
+                        else if (q.OptionB.Length > 500)
+                            invalidDetails.Add($"Câu {q.QuestionId}: OptionB vượt quá 500 ký tự");
+
+                        if (q.OptionC != null && q.OptionC.Length > 500)
+                            invalidDetails.Add($"Câu {q.QuestionId}: OptionC vượt quá 500 ký tự");
+
+                        if (q.OptionD != null && q.OptionD.Length > 500)
+                            invalidDetails.Add($"Câu {q.QuestionId}: OptionD vượt quá 500 ký tự");
+
+                        if (q.ImageUrl != null && q.ImageUrl.Length > 500)
+                            invalidDetails.Add($"Câu {q.QuestionId}: ImageUrl vượt quá 500 ký tự");
+
+                        var correctOpt = (q.CorrectOption ?? string.Empty).Trim().ToUpperInvariant();
+                        if (correctOpt is not ("A" or "B" or "C" or "D"))
+                            invalidDetails.Add($"Câu {q.QuestionId}: CorrectOption '{q.CorrectOption}' không hợp lệ");
+                        else
+                            normalizedCorrectOptions[q.QuestionId] = correctOpt;
+                    }
+
+                    if (invalidDetails.Count > 0)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new
+                        {
+                            message = "Đề thi chứa câu hỏi không hợp lệ, không thể bắt đầu.",
+                            errors = invalidDetails
+                        });
+                    }
+
                     var startedAt = AppTimeHelper.NowVietnam();
                     var durationEnd = startedAt.AddMinutes(exam.TimeLimit.Value);
                     DateTime effectiveDeadline = durationEnd;

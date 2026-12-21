@@ -482,13 +482,32 @@ namespace QuizApi.Services
             }
 
             // 3. Tạo thông báo cá nhân trong cùng transaction (Section 4.4.C)
+            // Loại trừ học viên đã hoàn thành (Submitted/Expired) khỏi thông báo thi lại nhưng vẫn giữ nguyên recipient & lịch sử
             var scheduleSummary = BuildScheduleSummary(assignment.OpenAt, assignment.DueAt);
             var assignmentTitlePart = string.IsNullOrWhiteSpace(assignment.Title)
                 ? string.Empty
                 : $" ({assignment.Title})";
 
+            HashSet<int> finalizedUserIds = new();
+            if (grantedOrRestoredUserIds.Count > 0 || scheduleChanged)
+            {
+                finalizedUserIds = (await _context.ExamResults
+                    .AsNoTracking()
+                    .Where(r => r.ExamId == assignment.ExamId
+                        && (r.Status == "Submitted" || r.Status == "Expired"))
+                    .Select(r => r.UserId)
+                    .Distinct()
+                    .ToListAsync(cancellationToken))
+                    .ToHashSet();
+            }
+
             foreach (var uid in grantedOrRestoredUserIds.OrderBy(x => x))
             {
+                if (finalizedUserIds.Contains(uid))
+                {
+                    continue;
+                }
+
                 _context.Notifications.Add(new Notification
                 {
                     UserId = uid,
@@ -504,9 +523,11 @@ namespace QuizApi.Services
 
             if (scheduleChanged)
             {
-                // Chỉ gửi cho các recipient đang active mà CHƯA nhận thông báo cấp mới/khôi phục ở bước trên
+                // Chỉ gửi cho các recipient đang active mà CHƯA nhận thông báo cấp mới/khôi phục và CHƯA hoàn thành đề
                 var scheduleNotifyUserIds = existingRecipients
-                    .Where(r => r.IsActive && !grantedOrRestoredUserIds.Contains(r.UserId))
+                    .Where(r => r.IsActive
+                        && !grantedOrRestoredUserIds.Contains(r.UserId)
+                        && !finalizedUserIds.Contains(r.UserId))
                     .Select(r => r.UserId)
                     .Distinct()
                     .OrderBy(x => x)
