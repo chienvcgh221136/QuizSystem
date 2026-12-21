@@ -1,11 +1,15 @@
 using System;
 using System.Linq;
+using System.Security.Claims;
+using System.Text.Json;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using QuizApi.Controllers;
 using QuizApi.Models;
+using QuizApi.Services;
 using Xunit;
 
 namespace QuizApi.Tests
@@ -324,6 +328,17 @@ namespace QuizApi.Tests
             db.ChangeTracker.Clear();
 
             var controller = new UsersController(db);
+
+            // Đang hoạt động -> chặn xóa (bắt buộc vô hiệu hóa trước)
+            var activeBlock = await controller.DeleteUser(targetUser.UserId);
+            Assert.IsType<ConflictObjectResult>(activeBlock);
+
+            // Vô hiệu hóa -> cho phép xóa cứng sạch dữ liệu phụ thuộc
+            var persistedTarget = await db.Users.FindAsync(targetUser.UserId);
+            persistedTarget!.IsActive = false;
+            await db.SaveChangesAsync();
+            db.ChangeTracker.Clear();
+
             var response = await controller.DeleteUser(targetUser.UserId);
 
             Assert.IsType<NoContentResult>(response);
@@ -484,6 +499,245 @@ namespace QuizApi.Tests
             Assert.Contains(items, i => i.GetProperty("examId").GetInt32() == aiLinkedExam.ExamId && i.GetProperty("createdByAI").GetBoolean());
             Assert.Contains(items, i => i.GetProperty("examId").GetInt32() == manualExam.ExamId && !i.GetProperty("createdByAI").GetBoolean());
             Assert.DoesNotContain(items, i => i.GetProperty("examId").GetInt32() == otherAdminExam.ExamId);
+        }
+
+        [Fact]
+        public async Task UpdateUser_BlocksAdminFromEditingOwnAccount_WhileAllowingEditingOtherUsers()
+        {
+            await using var connection = CreateForeignKeyEnforcedConnection();
+            await using var db = CreateContext(connection);
+
+            var admin = new User
+            {
+                Username = "admin_self",
+                PasswordHash = "hash",
+                FullName = "Admin Gốc",
+                Email = "admin@example.com",
+                Role = "Admin",
+                IsActive = true,
+                CreatedAt = DateTime.Now
+            };
+            var student = new User
+            {
+                Username = "student_other",
+                PasswordHash = "hash",
+                FullName = "Học Viên",
+                Email = "student@example.com",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.Now
+            };
+            db.Users.AddRange(admin, student);
+            await db.SaveChangesAsync();
+
+            var controller = new UsersController(db)
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext
+                    {
+                        User = new ClaimsPrincipal(new ClaimsIdentity(new[]
+                        {
+                            new Claim(ClaimTypes.NameIdentifier, admin.UserId.ToString()),
+                            new Claim(ClaimTypes.Name, admin.Username!),
+                            new Claim(ClaimTypes.Role, "Admin")
+                        }, "TestAuth"))
+                    }
+                }
+            };
+
+            // Admin tự sửa chính mình -> 409 Conflict (CANNOT_EDIT_SELF) và DB không đổi
+            var selfEditRes = await controller.UpdateUser(admin.UserId, new User
+            {
+                UserId = admin.UserId,
+                Username = admin.Username,
+                FullName = "Tên Mới",
+                Email = "new@example.com",
+                Role = "User",
+                IsActive = false
+            });
+            var conflict = Assert.IsType<ConflictObjectResult>(selfEditRes);
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(conflict.Value));
+            Assert.Equal("CANNOT_EDIT_SELF", doc.RootElement.GetProperty("code").GetString());
+
+            var persistedAdmin = await db.Users.AsNoTracking().SingleAsync(u => u.UserId == admin.UserId);
+            Assert.Equal("Admin Gốc", persistedAdmin.FullName);
+            Assert.Equal("Admin", persistedAdmin.Role);
+            Assert.True(persistedAdmin.IsActive);
+
+            // Admin sửa tài khoản khác -> 204 NoContent
+            var otherEditRes = await controller.UpdateUser(student.UserId, new User
+            {
+                UserId = student.UserId,
+                Username = student.Username,
+                FullName = "Học Viên Đã Sửa",
+                Email = "updated@example.com",
+                Role = "User",
+                IsActive = true
+            });
+            Assert.IsType<NoContentResult>(otherEditRes);
+
+            var persistedStudent = await db.Users.AsNoTracking().SingleAsync(u => u.UserId == student.UserId);
+            Assert.Equal("Học Viên Đã Sửa", persistedStudent.FullName);
+        }
+
+        [Fact]
+        public async Task DeactivateAndDeleteUser_EnforcesInProgress_GroupMin2_AssignmentStatus_AndTransfersCreatedBy()
+        {
+            var now = new DateTime(2026, 12, 22, 1, 0, 0);
+            using var _ = AppTimeHelper.OverrideNow(now);
+
+            await using var conn = CreateForeignKeyEnforcedConnection();
+            await using var db = CreateContext(connection: conn);
+
+            var currentAdmin = new User { Username = "admin_exec", PasswordHash = "hash", FullName = "Admin Exec", Role = "Admin", IsActive = true, CreatedAt = now };
+            var oldAdmin = new User { Username = "admin_old", PasswordHash = "hash", FullName = "Old Admin", Role = "Admin", IsActive = false, CreatedAt = now };
+            var sTarget = new User { Username = "s_target", PasswordHash = "hash", FullName = "Target Student", Role = "User", IsActive = true, CreatedAt = now };
+            var s2 = new User { Username = "s_two", PasswordHash = "hash", FullName = "Student Two", Role = "User", IsActive = true, CreatedAt = now };
+            var s3 = new User { Username = "s_three", PasswordHash = "hash", FullName = "Student Three", Role = "User", IsActive = true, CreatedAt = now };
+            db.Users.AddRange(currentAdmin, oldAdmin, sTarget, s2, s3);
+            await db.SaveChangesAsync();
+
+            var exam = new Exam
+            {
+                Title = "Đề Test Delete User",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 20,
+                TotalScore = 10,
+                Status = "Published",
+                AccessMode = "Assigned",
+                CreatedBy = oldAdmin.Username,
+                CreatedAt = now
+            };
+            db.Exams.Add(exam);
+            await db.SaveChangesAsync();
+
+            var usersCtrl = new UsersController(db)
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext
+                    {
+                        User = new ClaimsPrincipal(new ClaimsIdentity(new[]
+                        {
+                            new Claim(ClaimTypes.NameIdentifier, currentAdmin.UserId.ToString()),
+                            new Claim(ClaimTypes.Name, currentAdmin.Username!),
+                            new Claim(ClaimTypes.Role, "Admin")
+                        }, "TestAuth"))
+                    }
+                }
+            };
+            var groupsCtrl = new StudentGroupsController(db, new ExamAssignmentSyncService(db))
+            {
+                ControllerContext = usersCtrl.ControllerContext
+            };
+            var assignCtrl = new ExamAssignmentsController(db, new ExamAssignmentSyncService(db))
+            {
+                ControllerContext = usersCtrl.ControllerContext
+            };
+
+            // 1. Tạo nhóm < 2 thành viên -> 400 BadRequest; gỡ xuống < 2 -> 409 Conflict
+            Assert.IsType<BadRequestObjectResult>(await groupsCtrl.CreateGroup(new CreateStudentGroupRequest
+            {
+                Name = "Nhóm Thiếu Người",
+                UserIds = new System.Collections.Generic.List<int> { sTarget.UserId }
+            }));
+
+            var gRes = Assert.IsType<CreatedAtActionResult>(await groupsCtrl.CreateGroup(new CreateStudentGroupRequest
+            {
+                Name = "Nhóm Đủ 2 Người",
+                UserIds = new System.Collections.Generic.List<int> { sTarget.UserId, s2.UserId }
+            }));
+            int groupId = JsonDocument.Parse(JsonSerializer.Serialize(gRes.Value, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }))
+                .RootElement.GetProperty("groupId").GetInt32();
+
+            var removeMinBlock = Assert.IsType<ConflictObjectResult>(await groupsCtrl.RemoveMember(groupId, sTarget.UserId));
+            Assert.Equal("GROUP_MIN_MEMBERS_REQUIRED", JsonDocument.Parse(JsonSerializer.Serialize(removeMinBlock.Value)).RootElement.GetProperty("code").GetString());
+
+            // 2. Tạo đợt giao đề đang mở cho nhóm
+            var aRes = Assert.IsType<CreatedAtActionResult>(await assignCtrl.CreateAssignment(exam.ExamId, new UpsertExamAssignmentRequest
+            {
+                Title = "Đợt Đang Mở",
+                OpenAt = AppTimeHelper.ToVietnamOffset(now.AddMinutes(-10)),
+                DueAt = AppTimeHelper.ToVietnamOffset(now.AddMinutes(30)),
+                GroupIds = new System.Collections.Generic.List<int> { groupId }
+            }));
+            int assignmentId = JsonDocument.Parse(JsonSerializer.Serialize(aRes.Value, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }))
+                .RootElement.GetProperty("assignmentId").GetInt32();
+
+            // 3. Seed bài thi In_Progress cho sTarget -> không thể vô hiệu hóa
+            var inProgressResult = new ExamResult
+            {
+                ExamId = exam.ExamId,
+                UserId = sTarget.UserId,
+                StartTime = now.AddMinutes(-5),
+                Status = "In_Progress",
+                SnapshotVersion = 1,
+                AssignmentId = assignmentId
+            };
+            db.ExamResults.Add(inProgressResult);
+            await db.SaveChangesAsync();
+
+            var deactBlocked = Assert.IsType<ConflictObjectResult>(await usersCtrl.UpdateUser(sTarget.UserId, new User
+            {
+                UserId = sTarget.UserId,
+                Username = sTarget.Username,
+                FullName = sTarget.FullName,
+                Role = "User",
+                IsActive = false
+            }));
+            Assert.Equal("USER_HAS_IN_PROGRESS_ATTEMPTS", JsonDocument.Parse(JsonSerializer.Serialize(deactBlocked.Value)).RootElement.GetProperty("code").GetString());
+
+            // 4. Hoàn thành bài thi -> Vô hiệu hóa thành công
+            inProgressResult.Status = "Submitted";
+            inProgressResult.SubmitTime = now;
+            await db.SaveChangesAsync();
+
+            Assert.IsType<NoContentResult>(await usersCtrl.UpdateUser(sTarget.UserId, new User
+            {
+                UserId = sTarget.UserId,
+                Username = sTarget.Username,
+                FullName = sTarget.FullName,
+                Role = "User",
+                IsActive = false
+            }));
+
+            // 5. Đang nằm trong nhóm chỉ có 2 người (sTarget, s2) -> bị chặn USER_GROUP_MIN_MEMBERS_VIOLATION
+            var groupMinBlocked = Assert.IsType<ConflictObjectResult>(await usersCtrl.DeleteUser(sTarget.UserId));
+            Assert.Equal("USER_GROUP_MIN_MEMBERS_VIOLATION", JsonDocument.Parse(JsonSerializer.Serialize(groupMinBlocked.Value)).RootElement.GetProperty("code").GetString());
+
+            // 6. Thêm s3 vào nhóm (3 người -> xóa sTarget còn 2 người) nhưng vẫn trong đợt giao đang hoạt động -> bị chặn USER_IN_ACTIVE_ASSIGNMENTS
+            Assert.IsType<OkObjectResult>(await groupsCtrl.AddMembers(groupId, new AddGroupMembersRequest
+            {
+                UserIds = new System.Collections.Generic.List<int> { s3.UserId }
+            }));
+
+            var activeAssignBlocked = Assert.IsType<ConflictObjectResult>(await usersCtrl.DeleteUser(sTarget.UserId));
+            Assert.Equal("USER_IN_ACTIVE_ASSIGNMENTS", JsonDocument.Parse(JsonSerializer.Serialize(activeAssignBlocked.Value)).RootElement.GetProperty("code").GetString());
+
+            // 7. Hủy đợt giao đề -> sTarget đủ điều kiện xóa vĩnh viễn!
+            Assert.IsType<OkObjectResult>(await assignCtrl.CancelAssignment(assignmentId));
+            Assert.IsType<NoContentResult>(await usersCtrl.DeleteUser(sTarget.UserId));
+            Assert.Null(await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.UserId == sTarget.UserId));
+            Assert.Equal(2, await db.StudentGroupMembers.AsNoTracking().CountAsync(m => m.GroupId == groupId && m.IsActive));
+
+            // 8. Admin cũ (oldAdmin đã vô hiệu hóa) từng tạo nhóm khác -> khi xóa, quyền CreatedBy được chuyển sang currentAdmin
+            var ownedGroup = new StudentGroup
+            {
+                Name = "Nhóm Do OldAdmin Tạo",
+                NormalizedName = "NHÓM DO OLDADMIN TẠO",
+                IsActive = true,
+                CreatedBy = oldAdmin.UserId,
+                CreatedAt = now
+            };
+            db.StudentGroups.Add(ownedGroup);
+            await db.SaveChangesAsync();
+
+            Assert.IsType<NoContentResult>(await usersCtrl.DeleteUser(oldAdmin.UserId));
+            Assert.Null(await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.UserId == oldAdmin.UserId));
+            var transferredGroup = await db.StudentGroups.AsNoTracking().SingleAsync(g => g.GroupId == ownedGroup.GroupId);
+            Assert.Equal(currentAdmin.UserId, transferredGroup.CreatedBy);
         }
     }
 }

@@ -78,8 +78,10 @@ namespace QuizApi.Controllers
         [HttpGet]
         public async Task<ActionResult<IEnumerable<object>>> GetUsers()
         {
-            return await _context.Users
-                .Select(u => new {
+            var users = await _context.Users
+                .AsNoTracking()
+                .Select(u => new
+                {
                     u.UserId,
                     u.Username,
                     u.FullName,
@@ -89,6 +91,141 @@ namespace QuizApi.Controllers
                     u.CreatedAt
                 })
                 .ToListAsync();
+
+            if (users.Count == 0)
+            {
+                return Ok(users);
+            }
+
+            var now = AppTimeHelper.NowVietnam();
+
+            var attemptStats = await _context.ExamResults
+                .AsNoTracking()
+                .GroupBy(r => r.UserId)
+                .Select(g => new
+                {
+                    UserId = g.Key,
+                    TotalCount = g.Count(),
+                    InProgressCount = g.Count(r => r.Status == "In_Progress")
+                })
+                .ToDictionaryAsync(x => x.UserId);
+
+            var activeGroupMemberships = await (
+                from m in _context.StudentGroupMembers.AsNoTracking()
+                join g in _context.StudentGroups.AsNoTracking() on m.GroupId equals g.GroupId
+                where m.IsActive && g.IsActive
+                select new { m.UserId, g.GroupId })
+                .Distinct()
+                .ToListAsync();
+
+            var activeGroupMemberCounts = activeGroupMemberships
+                .GroupBy(x => x.GroupId)
+                .ToDictionary(g => g.Key, g => g.Count());
+
+            var userGroupIdsMap = activeGroupMemberships
+                .GroupBy(x => x.UserId)
+                .ToDictionary(g => g.Key, g => g.Select(x => x.GroupId).ToHashSet());
+
+            var allAssignmentRows = await _context.ExamAssignments
+                .AsNoTracking()
+                .Select(a => new { a.AssignmentId, a.IsActive, a.DueAt, a.CreatedBy })
+                .ToListAsync();
+
+            var activeEffectiveAssignmentIds = allAssignmentRows
+                .Where(a => a.IsActive && (!a.DueAt.HasValue || now < a.DueAt.Value))
+                .Select(a => a.AssignmentId)
+                .ToHashSet();
+
+            var assignmentTargets = await _context.ExamAssignmentTargets
+                .AsNoTracking()
+                .Select(t => new { t.AssignmentId, t.TargetType, t.UserId, t.GroupId })
+                .ToListAsync();
+
+            var assignmentRecipients = await _context.ExamAssignmentRecipients
+                .AsNoTracking()
+                .Select(r => new { r.AssignmentId, r.UserId })
+                .ToListAsync();
+
+            var groupTargetAssignmentsByGroup = assignmentTargets
+                .Where(t => t.TargetType == "Group" && t.GroupId.HasValue)
+                .GroupBy(t => t.GroupId!.Value)
+                .ToDictionary(g => g.Key, g => g.Select(t => t.AssignmentId).ToList());
+
+            var directTargetAssignmentsByUser = assignmentTargets
+                .Where(t => t.TargetType == "User" && t.UserId.HasValue)
+                .GroupBy(t => t.UserId!.Value)
+                .ToDictionary(g => g.Key, g => g.Select(t => t.AssignmentId).ToList());
+
+            var recipientAssignmentsByUser = assignmentRecipients
+                .GroupBy(r => r.UserId)
+                .ToDictionary(g => g.Key, g => g.Select(r => r.AssignmentId).ToList());
+
+            var ownedGroupCounts = await _context.StudentGroups
+                .AsNoTracking()
+                .GroupBy(g => g.CreatedBy)
+                .Select(g => new { UserId = g.Key, Count = g.Count() })
+                .ToDictionaryAsync(x => x.UserId, x => x.Count);
+
+            var ownedAssignmentCounts = allAssignmentRows
+                .GroupBy(a => a.CreatedBy)
+                .ToDictionary(g => g.Key, g => g.Count());
+
+            var result = users.Select(u =>
+            {
+                attemptStats.TryGetValue(u.UserId, out var aStat);
+                userGroupIdsMap.TryGetValue(u.UserId, out var memberGroups);
+
+                int activeGroupCount = memberGroups?.Count ?? 0;
+                int blockingGroupCount = memberGroups == null
+                    ? 0
+                    : memberGroups.Count(gid =>
+                        activeGroupMemberCounts.TryGetValue(gid, out var cnt)
+                        && (cnt - 1) < StudentGroupsController.MinimumGroupMembers);
+
+                var involvedAssignmentIds = new HashSet<int>();
+                if (directTargetAssignmentsByUser.TryGetValue(u.UserId, out var directIds))
+                {
+                    foreach (var aid in directIds) involvedAssignmentIds.Add(aid);
+                }
+                if (recipientAssignmentsByUser.TryGetValue(u.UserId, out var recIds))
+                {
+                    foreach (var aid in recIds) involvedAssignmentIds.Add(aid);
+                }
+                if (memberGroups != null)
+                {
+                    foreach (var gid in memberGroups)
+                    {
+                        if (groupTargetAssignmentsByGroup.TryGetValue(gid, out var gAssignIds))
+                        {
+                            foreach (var aid in gAssignIds) involvedAssignmentIds.Add(aid);
+                        }
+                    }
+                }
+
+                int blockingAssignmentCount = involvedAssignmentIds.Count(aid => activeEffectiveAssignmentIds.Contains(aid));
+                int pastAssignmentCount = involvedAssignmentIds.Count - blockingAssignmentCount;
+
+                return new
+                {
+                    u.UserId,
+                    u.Username,
+                    u.FullName,
+                    u.Email,
+                    u.Role,
+                    u.IsActive,
+                    u.CreatedAt,
+                    AttemptCount = aStat?.TotalCount ?? 0,
+                    InProgressAttemptCount = aStat?.InProgressCount ?? 0,
+                    ActiveGroupCount = activeGroupCount,
+                    BlockingGroupCount = blockingGroupCount,
+                    BlockingAssignmentCount = blockingAssignmentCount,
+                    PastAssignmentCount = pastAssignmentCount,
+                    OwnedGroupCount = ownedGroupCounts.TryGetValue(u.UserId, out var og) ? og : 0,
+                    OwnedAssignmentCount = ownedAssignmentCounts.TryGetValue(u.UserId, out var oa) ? oa : 0
+                };
+            }).ToList();
+
+            return Ok(result);
         }
 
         [HttpGet("{id}")]
@@ -147,6 +284,14 @@ namespace QuizApi.Controllers
             if (id != user.UserId) return BadRequest();
 
             var adminId = await ResolveCurrentAdminUserIdAsync();
+            if (adminId.HasValue && adminId.Value == id)
+            {
+                return Conflict(new
+                {
+                    message = "Không thể chỉnh sửa chính tài khoản đang đăng nhập.",
+                    code = "CANNOT_EDIT_SELF"
+                });
+            }
 
             for (int attempt = 1; attempt <= ExamAssignmentSyncService.MaxConcurrencyAttempts; attempt++)
             {
@@ -163,6 +308,25 @@ namespace QuizApi.Controllers
 
                     bool wasActive = existing.IsActive == true;
                     bool nextActive = user.IsActive ?? wasActive;
+
+                    // Không cho phép vô hiệu hóa tài khoản khi học viên đang làm bài thi (In_Progress)
+                    if (wasActive && !nextActive)
+                    {
+                        int inProgressCount = await _context.ExamResults
+                            .AsNoTracking()
+                            .CountAsync(r => r.UserId == id && r.Status == "In_Progress");
+
+                        if (inProgressCount > 0)
+                        {
+                            await transaction.RollbackAsync();
+                            return Conflict(new
+                            {
+                                message = $"Tài khoản đang có {inProgressCount} bài thi đang làm dở, không thể vô hiệu hóa.",
+                                code = "USER_HAS_IN_PROGRESS_ATTEMPTS",
+                                inProgressCount
+                            });
+                        }
+                    }
 
                     user.FullName = user.FullName?.Trim();
                     user.Email = user.Email?.Trim();
@@ -220,33 +384,201 @@ namespace QuizApi.Controllers
         [HttpDelete("{id}")]
         public async Task<IActionResult> DeleteUser(int id)
         {
-            var user = await _context.Users.FindAsync(id);
-            if (user == null) return NotFound();
-
-            // Quy tắc 4.4.B mục 7: chặn 409 Conflict nếu user có bất kỳ lịch sử/tham chiếu NO ACTION mới nào
-            bool hasNoActionReferences =
-                await _context.StudentGroups.AsNoTracking().AnyAsync(g => g.CreatedBy == id || g.DeletedBy == id)
-                || await _context.StudentGroupMembers.AsNoTracking().AnyAsync(m => m.UserId == id || m.AddedBy == id || m.RemovedBy == id)
-                || await _context.ExamAssignments.AsNoTracking().AnyAsync(a => a.CreatedBy == id || a.CancelledBy == id)
-                || await _context.ExamAssignmentTargets.AsNoTracking().AnyAsync(t => t.UserId == id)
-                || await _context.ExamAssignmentRecipients.AsNoTracking().AnyAsync(r => r.UserId == id)
-                || await _context.ExamAssignmentRecipientHistory.AsNoTracking().AnyAsync(h => h.ChangedBy == id)
-                || await _context.ExamResultAssignmentLinks.AsNoTracking()
-                    .AnyAsync(l => _context.ExamResults.Any(r => r.ResultId == l.ResultId && r.UserId == id));
-
-            if (hasNoActionReferences)
+            var adminId = await ResolveCurrentAdminUserIdAsync();
+            if (adminId.HasValue && adminId.Value == id)
             {
                 return Conflict(new
                 {
-                    message = "Không thể xóa vĩnh viễn tài khoản vì đã phát sinh lịch sử nhóm học viên hoặc giao đề thi. Vui lòng vô hiệu hóa tài khoản (IsActive = false) thay vì xóa.",
-                    code = "USER_HAS_ASSIGNMENT_HISTORY"
+                    message = "Không thể xóa chính tài khoản đang đăng nhập.",
+                    code = "CANNOT_DELETE_SELF"
                 });
             }
 
             await using var transaction = await _context.Database.BeginTransactionAsync();
             try
             {
-                // Xóa dữ liệu phụ thuộc có FK ON DELETE NO ACTION trước khi xóa User
+                var user = await _context.Users.FindAsync(id);
+                if (user == null)
+                {
+                    await transaction.RollbackAsync();
+                    return NotFound();
+                }
+
+                // 1. Bắt buộc tài khoản phải ở trạng thái đã vô hiệu hóa trước khi xóa cứng
+                if (user.IsActive != false)
+                {
+                    await transaction.RollbackAsync();
+                    return Conflict(new
+                    {
+                        message = "Chỉ có thể xóa vĩnh viễn tài khoản đã bị vô hiệu hóa. Vui lòng vô hiệu hóa tài khoản trước.",
+                        code = "USER_MUST_BE_DEACTIVATED_BEFORE_DELETE"
+                    });
+                }
+
+                // 2. Không cho xóa nếu đang có bài thi làm dở (In_Progress)
+                int inProgressCount = await _context.ExamResults
+                    .AsNoTracking()
+                    .CountAsync(r => r.UserId == id && r.Status == "In_Progress");
+
+                if (inProgressCount > 0)
+                {
+                    await transaction.RollbackAsync();
+                    return Conflict(new
+                    {
+                        message = $"Tài khoản đang có {inProgressCount} bài thi đang làm dở, không thể xóa vĩnh viễn.",
+                        code = "USER_HAS_IN_PROGRESS_ATTEMPTS",
+                        inProgressCount
+                    });
+                }
+
+                // 3. Nếu user đang nằm trong nhóm hoạt động, sau khi xóa nhóm đó vẫn phải còn >= 2 thành viên
+                var userActiveGroupRows = await (
+                    from m in _context.StudentGroupMembers.AsNoTracking()
+                    join g in _context.StudentGroups.AsNoTracking() on m.GroupId equals g.GroupId
+                    where m.UserId == id && m.IsActive && g.IsActive
+                    select new { g.GroupId, g.Name })
+                    .Distinct()
+                    .ToListAsync();
+
+                var userActiveGroupIds = userActiveGroupRows.Select(x => x.GroupId).ToList();
+                if (userActiveGroupIds.Count > 0)
+                {
+                    var blockingGroupNames = new List<string>();
+                    foreach (var grp in userActiveGroupRows)
+                    {
+                        int remainingCount = await _context.StudentGroupMembers
+                            .AsNoTracking()
+                            .CountAsync(m => m.GroupId == grp.GroupId && m.IsActive && m.UserId != id);
+
+                        if (remainingCount < StudentGroupsController.MinimumGroupMembers)
+                        {
+                            blockingGroupNames.Add(grp.Name);
+                        }
+                    }
+
+                    if (blockingGroupNames.Count > 0)
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            message = $"Không thể xóa vì sau khi xóa, nhóm ({string.Join(", ", blockingGroupNames)}) sẽ còn dưới {StudentGroupsController.MinimumGroupMembers} thành viên. Hãy thêm thành viên mới hoặc xóa nhóm trước.",
+                            code = "USER_GROUP_MIN_MEMBERS_VIOLATION",
+                            blockingGroups = blockingGroupNames
+                        });
+                    }
+                }
+
+                // 4. Không nằm trong đợt giao đề nào đang hoạt động (chưa hủy và chưa hết hạn)
+                var now = AppTimeHelper.NowVietnam();
+                int activeAssignmentCount = await _context.ExamAssignments
+                    .AsNoTracking()
+                    .Where(a => a.IsActive && (!a.DueAt.HasValue || now < a.DueAt.Value))
+                    .Where(a =>
+                        _context.ExamAssignmentTargets.Any(t =>
+                            t.AssignmentId == a.AssignmentId
+                            && ((t.TargetType == "User" && t.UserId == id)
+                                || (t.TargetType == "Group" && t.GroupId.HasValue && userActiveGroupIds.Contains(t.GroupId.Value))))
+                        || _context.ExamAssignmentRecipients.Any(r => r.AssignmentId == a.AssignmentId && r.UserId == id))
+                    .Select(a => a.AssignmentId)
+                    .Distinct()
+                    .CountAsync();
+
+                if (activeAssignmentCount > 0)
+                {
+                    await transaction.RollbackAsync();
+                    return Conflict(new
+                    {
+                        message = $"Không thể xóa vì tài khoản vẫn nằm trong {activeAssignmentCount} đợt giao đề đang hoạt động (chưa hủy và chưa hết hạn).",
+                        code = "USER_IN_ACTIVE_ASSIGNMENTS",
+                        blockingAssignmentCount = activeAssignmentCount
+                    });
+                }
+
+                // 5. Chuyển quyền CreatedBy của StudentGroups / ExamAssignments (cột NOT NULL) sang Admin đang thao tác
+                bool ownsGroups = await _context.StudentGroups.AsNoTracking().AnyAsync(g => g.CreatedBy == id);
+                bool ownsAssignments = await _context.ExamAssignments.AsNoTracking().AnyAsync(a => a.CreatedBy == id);
+                if (ownsGroups || ownsAssignments)
+                {
+                    int? transferToAdminId = adminId.HasValue && adminId.Value != id
+                        ? adminId.Value
+                        : await _context.Users
+                            .AsNoTracking()
+                            .Where(u => u.UserId != id && u.Role == "Admin" && u.IsActive == true)
+                            .OrderBy(u => u.UserId)
+                            .Select(u => (int?)u.UserId)
+                            .FirstOrDefaultAsync();
+
+                    if (!transferToAdminId.HasValue)
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            message = "Không tìm thấy quản trị viên đang hoạt động để chuyển quyền sở hữu nhóm học viên hoặc đợt giao đề.",
+                            code = "NO_ADMIN_FOR_OWNERSHIP_TRANSFER"
+                        });
+                    }
+
+                    if (ownsGroups)
+                    {
+                        await _context.StudentGroups
+                            .Where(g => g.CreatedBy == id)
+                            .ExecuteUpdateAsync(s => s.SetProperty(g => g.CreatedBy, transferToAdminId.Value));
+                    }
+
+                    if (ownsAssignments)
+                    {
+                        await _context.ExamAssignments
+                            .Where(a => a.CreatedBy == id)
+                            .ExecuteUpdateAsync(s => s.SetProperty(a => a.CreatedBy, transferToAdminId.Value));
+                    }
+                }
+
+                // 6. Gỡ các tham chiếu audit nullable (SetNull)
+                await _context.StudentGroups
+                    .Where(g => g.DeletedBy == id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(g => g.DeletedBy, (int?)null));
+
+                await _context.StudentGroupMembers
+                    .Where(m => m.AddedBy == id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(m => m.AddedBy, (int?)null));
+
+                await _context.StudentGroupMembers
+                    .Where(m => m.RemovedBy == id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(m => m.RemovedBy, (int?)null));
+
+                await _context.ExamAssignments
+                    .Where(a => a.CancelledBy == id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(a => a.CancelledBy, (int?)null));
+
+                await _context.ExamAssignmentRecipientHistory
+                    .Where(h => h.ChangedBy == id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(h => h.ChangedBy, (int?)null));
+
+                await _context.Exams
+                    .Where(e => e.ApprovedBy == id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(e => e.ApprovedBy, (int?)null));
+
+                // 7. Xóa dữ liệu phụ thuộc theo đúng thứ tự FK lá -> gốc
+                await _context.ExamResultAssignmentLinks
+                    .Where(l => _context.ExamResults.Any(r => r.UserId == id && r.ResultId == l.ResultId))
+                    .ExecuteDeleteAsync();
+
+                await _context.ExamAssignmentRecipientHistory
+                    .Where(h => _context.ExamAssignmentRecipients.Any(r => r.UserId == id && r.RecipientId == h.RecipientId))
+                    .ExecuteDeleteAsync();
+
+                await _context.ExamAssignmentRecipients
+                    .Where(r => r.UserId == id)
+                    .ExecuteDeleteAsync();
+
+                await _context.ExamAssignmentTargets
+                    .Where(t => t.UserId == id)
+                    .ExecuteDeleteAsync();
+
+                await _context.StudentGroupMembers
+                    .Where(m => m.UserId == id)
+                    .ExecuteDeleteAsync();
+
                 await _context.WrongQuestionProgress
                     .Where(p => p.UserId == id)
                     .ExecuteDeleteAsync();
@@ -263,10 +595,6 @@ namespace QuizApi.Controllers
                     .Where(r => r.UserId == id)
                     .ExecuteDeleteAsync();
 
-                await _context.Exams
-                    .Where(e => e.ApprovedBy == id)
-                    .ExecuteUpdateAsync(s => s.SetProperty(e => e.ApprovedBy, (int?)null));
-
                 await _context.Notifications
                     .Where(n => n.UserId == id)
                     .ExecuteDeleteAsync();
@@ -278,8 +606,10 @@ namespace QuizApi.Controllers
                         .ExecuteDeleteAsync();
                 }
 
-                _context.Users.Remove(user);
-                await _context.SaveChangesAsync();
+                _context.Entry(user).State = EntityState.Detached;
+                await _context.Users
+                    .Where(u => u.UserId == id)
+                    .ExecuteDeleteAsync();
 
                 await transaction.CommitAsync();
                 return NoContent();

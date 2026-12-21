@@ -706,5 +706,238 @@ namespace QuizApi.Tests
             var afterActiveRes = Assert.IsType<OkObjectResult>(await resultsCtrl.GetActiveSession());
             Assert.False(ToJson(afterActiveRes.Value).GetProperty("hasActiveSession").GetBoolean());
         }
+
+        [Fact]
+        public async Task ForceDeleteArchivedExam_BlocksWhileInProgressOrNotArchived_AndCascadesCleanlyWhenNoActiveAttempts()
+        {
+            await using var conn = TestSqliteSchemaHelper.CreateFullConnection();
+            await using var db = CreateContext(conn);
+
+            var admin = await SeedUserAsync(db, "admin_force_del", "Admin");
+            var student = await SeedUserAsync(db, "student_force_del", "User");
+
+            var exam = await SeedExamWith10QuestionsAsync(db, "Đề Test Xóa Cứng Sau Lưu Trữ", "C#", "Trung cấp", "Published", timeLimit: 25);
+            exam.AccessMode = "Assigned";
+            exam.ApprovedBy = admin.UserId;
+            exam.ApprovedAt = DateTime.Now;
+            await db.SaveChangesAsync();
+
+            var adminExamsCtrl = CreateExamsController(db, admin.UserId, admin.Username!, "Admin");
+            var studentResultsCtrl = CreateExamResultsController(db, student.UserId, student.Username!);
+            var assignmentsCtrl = new ExamAssignmentsController(db, new ExamAssignmentSyncService(db))
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext
+                    {
+                        User = new ClaimsPrincipal(new ClaimsIdentity(new[]
+                        {
+                            new Claim(ClaimTypes.NameIdentifier, admin.UserId.ToString()),
+                            new Claim(ClaimTypes.Name, admin.Username!),
+                            new Claim(ClaimTypes.Role, "Admin")
+                        }, "TestAuth"))
+                    }
+                }
+            };
+
+            // Tạo đợt giao đề (tạo Assignment, Target, Recipient, RecipientHistory, Notification cá nhân)
+            var assignRes = Assert.IsType<CreatedAtActionResult>(await assignmentsCtrl.CreateAssignment(exam.ExamId, new UpsertExamAssignmentRequest
+            {
+                Title = "Đợt test giao đề",
+                UserIds = new List<int> { student.UserId }
+            }));
+            int assignmentId = ToJson(assignRes.Value).GetProperty("assignmentId").GetInt32();
+
+            // Học viên bắt đầu làm bài (In_Progress)
+            var startRes = Assert.IsType<OkObjectResult>(await studentResultsCtrl.StartExam(new StartExamRequest { ExamId = exam.ExamId }));
+            var startJson = ToJson(startRes.Value);
+            int resultId = startJson.GetProperty("resultId").GetInt32();
+            int firstQId = startJson.GetProperty("questions")[0].GetProperty("questionId").GetInt32();
+
+            // 1. GetAdminExams trả về đúng inProgressAttemptCount = 1 và totalAssignmentCount = 1
+            var listBeforeRes = Assert.IsType<OkObjectResult>(await adminExamsCtrl.GetAdminExams(scope: "active", search: "Xóa Cứng Sau Lưu Trữ"));
+            var firstItemBefore = ToJson(listBeforeRes.Value).GetProperty("items")[0];
+            Assert.Equal(1, firstItemBefore.GetProperty("attemptCount").GetInt32());
+            Assert.Equal(1, firstItemBefore.GetProperty("inProgressAttemptCount").GetInt32());
+            Assert.Equal(1, firstItemBefore.GetProperty("totalAssignmentCount").GetInt32());
+
+            // 2. Archive khi đang có người làm bài -> thành công và báo inProgressAttemptCount = 1
+            var archiveRes = Assert.IsType<OkObjectResult>(await adminExamsCtrl.ArchiveExam(exam.ExamId));
+            Assert.Equal(1, ToJson(archiveRes.Value).GetProperty("inProgressAttemptCount").GetInt32());
+
+            // 3. Đang có In_Progress -> kể cả force=true ở trạng thái Archived vẫn bị chặn (409 EXAM_HAS_IN_PROGRESS_ATTEMPTS)
+            var blockedInProgress = Assert.IsType<ConflictObjectResult>(await adminExamsCtrl.DeleteExam(exam.ExamId, force: true));
+            Assert.Equal("EXAM_HAS_IN_PROGRESS_ATTEMPTS", ToJson(blockedInProgress.Value).GetProperty("code").GetString());
+            Assert.NotNull(await db.Exams.AsNoTracking().FirstOrDefaultAsync(e => e.ExamId == exam.ExamId));
+
+            // 4. Học viên nộp bài (chọn sai 1 câu để tạo WrongQuestionProgress) -> không còn ai In_Progress
+            var submitRes = Assert.IsType<OkObjectResult>(await studentResultsCtrl.SubmitExam(resultId, new SubmitExamRequest
+            {
+                Answers = new List<AnswerItem>
+                {
+                    new() { QuestionId = firstQId, SelectedOption = "B" }
+                }
+            }));
+            Assert.Equal("Submitted", ToJson(submitRes.Value).GetProperty("status").GetString());
+
+            // 5. Khôi phục tạm về Draft (không phải Archived) -> force=true vẫn bị chặn (EXAM_MUST_BE_ARCHIVED_BEFORE_DELETE)
+            Assert.IsType<OkObjectResult>(await adminExamsCtrl.RestoreExam(exam.ExamId));
+            var blockedNotArchived = Assert.IsType<ConflictObjectResult>(await adminExamsCtrl.DeleteExam(exam.ExamId, force: true));
+            Assert.Equal("EXAM_MUST_BE_ARCHIVED_BEFORE_DELETE", ToJson(blockedNotArchived.Value).GetProperty("code").GetString());
+
+            // 6. Chuyển lại vào Kho lưu trữ -> inProgressAttemptCount = 0
+            var archiveAgainRes = Assert.IsType<OkObjectResult>(await adminExamsCtrl.ArchiveExam(exam.ExamId));
+            Assert.Equal(0, ToJson(archiveAgainRes.Value).GetProperty("inProgressAttemptCount").GetInt32());
+
+            // 7. Ở Archived nhưng force=false -> vẫn chặn 409 để giữ nguyên hành vi an toàn mặc định
+            var blockedNoForce = Assert.IsType<ConflictObjectResult>(await adminExamsCtrl.DeleteExam(exam.ExamId, force: false));
+            Assert.Equal("EXAM_HAS_ASSIGNMENTS", ToJson(blockedNoForce.Value).GetProperty("code").GetString());
+
+            int questionBankCountBefore = await db.QuestionBank.CountAsync();
+            int wrongProgressCountBefore = await db.WrongQuestionProgress.CountAsync();
+            Assert.Equal(10, wrongProgressCountBefore);
+
+            // 8. Ở Archived, In_Progress == 0, force=true -> Xóa cứng sạch dây chuyền & dọn WrongQuestionProgress mồ côi, giữ nguyên QuestionBank
+            var forceDeleteOk = Assert.IsType<OkObjectResult>(await adminExamsCtrl.DeleteExam(exam.ExamId, force: true));
+            var forceDeleteJson = ToJson(forceDeleteOk.Value);
+            Assert.Equal(1, forceDeleteJson.GetProperty("deletedAttempts").GetInt32());
+            Assert.Equal(1, forceDeleteJson.GetProperty("deletedAssignments").GetInt32());
+            Assert.Equal(10, forceDeleteJson.GetProperty("deletedWrongQuestionProgress").GetInt32());
+
+            Assert.Null(await db.Exams.AsNoTracking().FirstOrDefaultAsync(e => e.ExamId == exam.ExamId));
+            Assert.Empty(await db.ExamQuestions.AsNoTracking().Where(eq => eq.ExamId == exam.ExamId).ToListAsync());
+            Assert.Empty(await db.ExamResults.AsNoTracking().Where(r => r.ExamId == exam.ExamId).ToListAsync());
+            Assert.Empty(await db.UserAnswers.AsNoTracking().Where(ua => ua.ResultId == resultId).ToListAsync());
+            Assert.Empty(await db.ExamSnapshotQuestions.AsNoTracking().Where(s => s.ExamId == exam.ExamId || s.ResultId == resultId).ToListAsync());
+            Assert.Empty(await db.ExamResultAssignmentLinks.AsNoTracking().Where(l => l.ResultId == resultId || l.AssignmentId == assignmentId).ToListAsync());
+            Assert.Empty(await db.ExamAssignments.AsNoTracking().Where(a => a.ExamId == exam.ExamId).ToListAsync());
+            Assert.Empty(await db.ExamAssignmentTargets.AsNoTracking().Where(t => t.AssignmentId == assignmentId).ToListAsync());
+            Assert.Empty(await db.ExamAssignmentRecipients.AsNoTracking().Where(r => r.AssignmentId == assignmentId).ToListAsync());
+            Assert.Empty(await db.ExamAssignmentRecipientHistory.AsNoTracking().ToListAsync());
+            Assert.Empty(await db.Notifications.AsNoTracking().Where(n => n.TargetId == exam.ExamId || n.AssignmentId == assignmentId).ToListAsync());
+            Assert.Empty(await db.WrongQuestionProgress.AsNoTracking().ToListAsync());
+
+            // QuestionBank vẫn được bảo toàn
+            Assert.Equal(questionBankCountBefore, await db.QuestionBank.CountAsync());
+        }
+
+        [Fact]
+        public async Task ForceDeleteArchivedExam_ReconcilesWrongQuestionProgressAcrossSurvivingExams()
+        {
+            await using var conn = TestSqliteSchemaHelper.CreateFullConnection();
+            await using var db = CreateContext(conn);
+
+            var admin = await SeedUserAsync(db, "admin_reconcile", "Admin");
+            var student = await SeedUserAsync(db, "student_reconcile", "User");
+
+            // Tạo 12 câu hỏi: Q1..Q10 vào Exam B (giữ lại), Q1 + Q2..Q9 + Q11 vào Exam A (sẽ xóa)
+            var questions = new List<QuestionBank>();
+            for (int i = 1; i <= 11; i++)
+            {
+                var q = new QuestionBank
+                {
+                    Category = "C#",
+                    Level = "Trung cấp",
+                    Content = $"Câu hỏi reconcile {i}",
+                    OptionA = "Đúng",
+                    OptionB = "Sai",
+                    CorrectOption = "A",
+                    ScorePerQuestion = 1.0,
+                    IsActive = true,
+                    CreatedAt = DateTime.Now
+                };
+                db.QuestionBank.Add(q);
+                questions.Add(q);
+            }
+            await db.SaveChangesAsync();
+
+            var examB = new Exam
+            {
+                Title = "Đề B Giữ Lại",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 20,
+                TotalScore = 10,
+                Status = "Published",
+                AccessMode = "Public",
+                CreatedBy = admin.Username,
+                CreatedAt = DateTime.Now,
+                ApprovedBy = admin.UserId,
+                ApprovedAt = DateTime.Now
+            };
+            var examA = new Exam
+            {
+                Title = "Đề A Sẽ Xóa",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 20,
+                TotalScore = 10,
+                Status = "Published",
+                AccessMode = "Public",
+                CreatedBy = admin.Username,
+                CreatedAt = DateTime.Now,
+                ApprovedBy = admin.UserId,
+                ApprovedAt = DateTime.Now
+            };
+            db.Exams.AddRange(examB, examA);
+            await db.SaveChangesAsync();
+
+            // Exam B dùng Q1..Q10; Exam A dùng Q1..Q9 và Q11 (chỉ Exam A có Q11)
+            for (int i = 0; i < 10; i++)
+            {
+                db.ExamQuestions.Add(new ExamQuestion { ExamId = examB.ExamId, QuestionId = questions[i].QuestionId, OrderIndex = i + 1 });
+            }
+            for (int i = 0; i < 9; i++)
+            {
+                db.ExamQuestions.Add(new ExamQuestion { ExamId = examA.ExamId, QuestionId = questions[i].QuestionId, OrderIndex = i + 1 });
+            }
+            db.ExamQuestions.Add(new ExamQuestion { ExamId = examA.ExamId, QuestionId = questions[10].QuestionId, OrderIndex = 10 });
+            await db.SaveChangesAsync();
+
+            var adminExamsCtrl = CreateExamsController(db, admin.UserId, admin.Username!, "Admin");
+            var studentResultsCtrl = CreateExamResultsController(db, student.UserId, student.Username!);
+
+            int sharedWrongQId = questions[0].QuestionId;     // Q1: sai ở cả B và A
+            int onlyExamAWrongQId = questions[10].QuestionId; // Q11: chỉ sai ở A
+
+            // 1. Học viên làm Exam B trước: chỉ làm sai Q1, còn Q2..Q10 làm đúng hết
+            var startB = Assert.IsType<OkObjectResult>(await studentResultsCtrl.StartExam(new StartExamRequest { ExamId = examB.ExamId }));
+            int resultIdB = ToJson(startB.Value).GetProperty("resultId").GetInt32();
+            var answersB = questions.Take(10).Select(q => new AnswerItem
+            {
+                QuestionId = q.QuestionId,
+                SelectedOption = q.QuestionId == sharedWrongQId ? "B" : "A"
+            }).ToList();
+            Assert.IsType<OkObjectResult>(await studentResultsCtrl.SubmitExam(resultIdB, new SubmitExamRequest { Answers = answersB }));
+
+            // 2. Học viên làm Exam A sau: làm sai Q1 và Q11, các câu còn lại đúng
+            var startA = Assert.IsType<OkObjectResult>(await studentResultsCtrl.StartExam(new StartExamRequest { ExamId = examA.ExamId }));
+            int resultIdA = ToJson(startA.Value).GetProperty("resultId").GetInt32();
+            var examAQuestionIds = questions.Take(9).Select(q => q.QuestionId).Append(onlyExamAWrongQId);
+            var answersA = examAQuestionIds.Select(qId => new AnswerItem
+            {
+                QuestionId = qId,
+                SelectedOption = (qId == sharedWrongQId || qId == onlyExamAWrongQId) ? "B" : "A"
+            }).ToList();
+            Assert.IsType<OkObjectResult>(await studentResultsCtrl.SubmitExam(resultIdA, new SubmitExamRequest { Answers = answersA }));
+
+            // Trước khi xóa Exam A: cả Q1 và Q11 đều trỏ LastMissedResultId = resultIdA
+            var progressQ1Before = await db.WrongQuestionProgress.AsNoTracking().SingleAsync(p => p.UserId == student.UserId && p.QuestionId == sharedWrongQId);
+            var progressQ11Before = await db.WrongQuestionProgress.AsNoTracking().SingleAsync(p => p.UserId == student.UserId && p.QuestionId == onlyExamAWrongQId);
+            Assert.Equal(resultIdA, progressQ1Before.LastMissedResultId);
+            Assert.Equal(resultIdA, progressQ11Before.LastMissedResultId);
+
+            // 3. Lưu trữ rồi xóa cứng Exam A
+            Assert.IsType<OkObjectResult>(await adminExamsCtrl.ArchiveExam(examA.ExamId));
+            var delRes = Assert.IsType<OkObjectResult>(await adminExamsCtrl.DeleteExam(examA.ExamId, force: true));
+            Assert.Equal(1, ToJson(delRes.Value).GetProperty("deletedWrongQuestionProgress").GetInt32());
+
+            // Q11 (chỉ sai ở Exam A) đã bị xóa khỏi WrongQuestionProgress
+            Assert.Null(await db.WrongQuestionProgress.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == student.UserId && p.QuestionId == onlyExamAWrongQId));
+
+            // Q1 (vẫn sai ở Exam B) được giữ lại và LastMissedResultId trỏ lại về resultIdB
+            var progressQ1After = await db.WrongQuestionProgress.AsNoTracking().SingleAsync(p => p.UserId == student.UserId && p.QuestionId == sharedWrongQId);
+            Assert.Equal(resultIdB, progressQ1After.LastMissedResultId);
+        }
     }
 }

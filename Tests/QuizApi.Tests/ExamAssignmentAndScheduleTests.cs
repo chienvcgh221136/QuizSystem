@@ -192,6 +192,7 @@ namespace QuizApi.Tests
             var admin = await SeedUserAsync(db, "admin", "Admin");
             var sBoth = await SeedUserAsync(db, "student_both");
             var sTwoGroups = await SeedUserAsync(db, "student_2groups");
+            var sGroupBAnchor = await SeedUserAsync(db, "student_b_anchor");
             var exam = await SeedExamWith10QuestionsAsync(db, "Đề Khử Trùng", approvedBy: admin.UserId);
 
             var groupsCtrl = CreateGroupsController(db, admin);
@@ -205,7 +206,7 @@ namespace QuizApi.Tests
             var g2Res = Assert.IsType<CreatedAtActionResult>(await groupsCtrl.CreateGroup(new CreateStudentGroupRequest
             {
                 Name = "Nhóm B",
-                UserIds = new List<int> { sTwoGroups.UserId }
+                UserIds = new List<int> { sTwoGroups.UserId, sGroupBAnchor.UserId }
             }));
             int group2Id = ToJson(g2Res.Value).GetProperty("groupId").GetInt32();
 
@@ -224,7 +225,7 @@ namespace QuizApi.Tests
                 .OrderBy(r => r.UserId)
                 .ToListAsync();
 
-            Assert.Equal(2, recipients.Count);
+            Assert.Equal(3, recipients.Count);
             var recBoth = Assert.Single(recipients, r => r.UserId == sBoth.UserId);
             Assert.Equal("Both", recBoth.SourceType);
             Assert.True(recBoth.IsActive);
@@ -247,13 +248,14 @@ namespace QuizApi.Tests
             var admin = await SeedUserAsync(db, "admin", "Admin");
             var student = await SeedUserAsync(db, "student1");
             var otherStudent = await SeedUserAsync(db, "student2");
+            var anchorStudent = await SeedUserAsync(db, "student3");
             var exam = await SeedExamWith10QuestionsAsync(db, "Đề Audit", approvedBy: admin.UserId);
 
             var groupsCtrl = CreateGroupsController(db, admin);
             var gRes = Assert.IsType<CreatedAtActionResult>(await groupsCtrl.CreateGroup(new CreateStudentGroupRequest
             {
                 Name = "Lớp 12A",
-                UserIds = new List<int> { otherStudent.UserId }
+                UserIds = new List<int> { otherStudent.UserId, anchorStudent.UserId }
             }));
             int groupId = ToJson(gRes.Value).GetProperty("groupId").GetInt32();
 
@@ -322,20 +324,23 @@ namespace QuizApi.Tests
 
             var admin = await SeedUserAsync(db, "admin", "Admin");
             var student = await SeedUserAsync(db, "s1");
+            var anchor1 = await SeedUserAsync(db, "anchor1");
+            var anchor2 = await SeedUserAsync(db, "anchor2");
             var exam = await SeedExamWith10QuestionsAsync(db, "Đề Nhóm", approvedBy: admin.UserId);
 
             var groupsCtrl = CreateGroupsController(db, admin);
             var gRes = Assert.IsType<CreatedAtActionResult>(await groupsCtrl.CreateGroup(new CreateStudentGroupRequest
             {
                 Name = "  Nhóm   Toán  1  ",
-                UserIds = new List<int> { student.UserId }
+                UserIds = new List<int> { student.UserId, anchor1.UserId, anchor2.UserId }
             }));
             int groupId = ToJson(gRes.Value).GetProperty("groupId").GetInt32();
 
             // Normalized duplicate name rejected with 409
             Assert.IsType<ConflictObjectResult>(await groupsCtrl.CreateGroup(new CreateStudentGroupRequest
             {
-                Name = "nhóm toán 1"
+                Name = "nhóm toán 1",
+                UserIds = new List<int> { anchor1.UserId, anchor2.UserId }
             }));
 
             int firstMemberId = (await db.StudentGroupMembers.SingleAsync(m => m.GroupId == groupId && m.UserId == student.UserId)).MemberId;
@@ -395,6 +400,7 @@ namespace QuizApi.Tests
             var admin = await SeedUserAsync(db, "admin", "Admin");
             var s1 = await SeedUserAsync(db, "s1");
             var s2 = await SeedUserAsync(db, "s2");
+            var sAnchor = await SeedUserAsync(db, "s_anchor");
             var sInactive = await SeedUserAsync(db, "s_inactive", isActive: false);
             var exam = await SeedExamWith10QuestionsAsync(db, "Đề Chính Sách", status: "Published", approvedBy: admin.UserId);
 
@@ -410,7 +416,7 @@ namespace QuizApi.Tests
                 var gRes = Assert.IsType<CreatedAtActionResult>(await groupsCtrl.CreateGroup(new CreateStudentGroupRequest
                 {
                     Name = "Nhóm Chính Sách",
-                    UserIds = new List<int> { s1.UserId }
+                    UserIds = new List<int> { s1.UserId, sAnchor.UserId }
                 }));
                 groupId = ToJson(gRes.Value).GetProperty("groupId").GetInt32();
 

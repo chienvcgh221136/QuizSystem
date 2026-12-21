@@ -1,6 +1,7 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using QuizApi.Models;
 using System;
 using System.Collections.Generic;
@@ -185,6 +186,61 @@ namespace QuizApi.Services
                     progress.LastMissedAt = submitTime;
                 }
             }
+        }
+
+        /// <summary>
+        /// Đồng bộ lại bảng WrongQuestionProgress khi một tập ExamResults bị xóa (ví dụ admin xóa cứng đề đã lưu trữ).
+        /// - Nếu câu hỏi vẫn còn xuất hiện ở một bài thi Submitted/Expired khác: giữ tiến độ và trỏ LastMissedResultId/LastMissedAt sang lần sai gần nhất còn lại.
+        /// - Nếu câu hỏi không còn lần sai nào ở các đề còn lại: xóa luôn dòng WrongQuestionProgress để đồng bộ với Chatbot/UI.
+        /// </summary>
+        public static async Task<int> ReconcileProgressAfterExamResultsDeletedAsync(
+            QuizDbContext context,
+            IReadOnlyCollection<int> deletedResultIds,
+            IReadOnlyCollection<int> affectedUserIds,
+            CancellationToken cancellationToken = default)
+        {
+            if (deletedResultIds.Count == 0 || affectedUserIds.Count == 0)
+                return 0;
+
+            var userIds = affectedUserIds.Distinct().ToList();
+            var resultIdSet = deletedResultIds.ToHashSet();
+
+            var candidateRows = await context.WrongQuestionProgress
+                .Where(p => userIds.Contains(p.UserId)
+                    && (p.LastMissedResultId == null || resultIdSet.Contains(p.LastMissedResultId.Value)))
+                .ToListAsync(cancellationToken);
+
+            if (candidateRows.Count == 0)
+                return 0;
+
+            var helperService = new WrongQuestionService(
+                context,
+                NullLogger<WrongQuestionService>.Instance,
+                serviceProvider: null!);
+
+            int removedCount = 0;
+            foreach (var userGroup in candidateRows.GroupBy(p => p.UserId))
+            {
+                var remainingValidByQuestion = (await helperService.ResolveAuthoritativeMissedQuestionsAsync(userGroup.Key))
+                    .ToDictionary(q => q.QuestionId);
+
+                foreach (var progress in userGroup)
+                {
+                    if (remainingValidByQuestion.TryGetValue(progress.QuestionId, out var remaining))
+                    {
+                        progress.LastMissedResultId = remaining.LatestMissedResultId;
+                        progress.LastMissedAt = remaining.LatestMissedAt;
+                    }
+                    else
+                    {
+                        context.WrongQuestionProgress.Remove(progress);
+                        removedCount++;
+                    }
+                }
+            }
+
+            await context.SaveChangesAsync(cancellationToken);
+            return removedCount;
         }
 
         public async Task<WrongQuestionsListResponse> GetWrongQuestionsAsync(
