@@ -426,9 +426,25 @@ namespace QuizApi.Controllers
                         .ToDictionaryAsync(x => x.ExamId, x => x.Count)
                     : new Dictionary<int, int>();
 
+                var inProgressAttemptCounts = pagedIds.Count > 0
+                    ? await _context.ExamResults.AsNoTracking()
+                        .Where(r => pagedIds.Contains(r.ExamId) && r.Status == "In_Progress")
+                        .GroupBy(r => r.ExamId)
+                        .Select(g => new { ExamId = g.Key, Count = g.Count() })
+                        .ToDictionaryAsync(x => x.ExamId, x => x.Count)
+                    : new Dictionary<int, int>();
+
                 var activeAssignmentCounts = pagedIds.Count > 0
                     ? await _context.ExamAssignments.AsNoTracking()
                         .Where(a => pagedIds.Contains(a.ExamId) && a.IsActive)
+                        .GroupBy(a => a.ExamId)
+                        .Select(g => new { ExamId = g.Key, Count = g.Count() })
+                        .ToDictionaryAsync(x => x.ExamId, x => x.Count)
+                    : new Dictionary<int, int>();
+
+                var totalAssignmentCounts = pagedIds.Count > 0
+                    ? await _context.ExamAssignments.AsNoTracking()
+                        .Where(a => pagedIds.Contains(a.ExamId))
                         .GroupBy(a => a.ExamId)
                         .Select(g => new { ExamId = g.Key, Count = g.Count() })
                         .ToDictionaryAsync(x => x.ExamId, x => x.Count)
@@ -474,7 +490,9 @@ namespace QuizApi.Controllers
                         : null,
                     QuestionCount = questionCounts.TryGetValue(e.ExamId, out var qCount) ? qCount : 0,
                     AttemptCount = attemptCounts.TryGetValue(e.ExamId, out var aCount) ? aCount : 0,
-                    ActiveAssignmentCount = activeAssignmentCounts.TryGetValue(e.ExamId, out var asgCount) ? asgCount : 0
+                    InProgressAttemptCount = inProgressAttemptCounts.TryGetValue(e.ExamId, out var ipCount) ? ipCount : 0,
+                    ActiveAssignmentCount = activeAssignmentCounts.TryGetValue(e.ExamId, out var asgCount) ? asgCount : 0,
+                    TotalAssignmentCount = totalAssignmentCounts.TryGetValue(e.ExamId, out var totalAsgCount) ? totalAsgCount : 0
                 }).ToList();
 
                 return Ok(new
@@ -2329,7 +2347,26 @@ namespace QuizApi.Controllers
                 await RemoveBroadcastExamNotificationsAsync(exam.ExamId);
                 await _context.SaveChangesAsync();
 
-                return Ok(new { message = "Đã chuyển đề thi vào Kho lưu trữ.", data = exam });
+                int inProgressAttemptCount = 0;
+                try
+                {
+                    inProgressAttemptCount = await _context.ExamResults
+                        .AsNoTracking()
+                        .CountAsync(r => r.ExamId == id && r.Status == "In_Progress");
+                }
+                catch (System.Data.Common.DbException)
+                {
+                    // Bỏ qua an toàn nếu schema test tối giản không tạo bảng ExamResults
+                }
+
+                return Ok(new
+                {
+                    message = inProgressAttemptCount > 0
+                        ? $"Đã chuyển đề thi vào Kho lưu trữ. Hiện còn {inProgressAttemptCount} học viên đang làm bài; sau khi kết thúc bạn có thể xóa vĩnh viễn trong Kho lưu trữ."
+                        : "Đã chuyển đề thi vào Kho lưu trữ.",
+                    data = exam,
+                    inProgressAttemptCount
+                });
             }
             catch (Exception ex)
             {
@@ -2366,7 +2403,7 @@ namespace QuizApi.Controllers
 
         [HttpDelete("{id}")]
         [Authorize(Roles = "Admin")]
-        public async Task<IActionResult> DeleteExam(int id)
+        public async Task<IActionResult> DeleteExam(int id, [FromQuery] bool force = false)
         {
             try
             {
@@ -2379,7 +2416,22 @@ namespace QuizApi.Controllers
                     return NotFound(new { message = "Không tìm thấy đề thi để xóa." });
                 }
 
-                // Bảo vệ dữ liệu thi & phiên thi đang diễn ra: cấm xóa cứng nếu đã có bất kỳ ExamResult nào
+                // Luôn cấm xóa cứng nếu đang có học viên làm bài (In_Progress), kể cả khi force = true
+                int inProgressCount = await _context.ExamResults
+                    .AsNoTracking()
+                    .CountAsync(r => r.ExamId == id && r.Status == "In_Progress");
+
+                if (inProgressCount > 0)
+                {
+                    await transaction.RollbackAsync();
+                    return Conflict(new
+                    {
+                        message = $"Đề thi đang có {inProgressCount} học viên làm bài, không thể xóa vĩnh viễn. Hãy đưa vào Kho lưu trữ để chặn lượt thi mới và đợi các phiên đang làm kết thúc.",
+                        code = "EXAM_HAS_IN_PROGRESS_ATTEMPTS",
+                        inProgressCount
+                    });
+                }
+
                 bool hasAnyExamResults = await _context.ExamResults
                     .AsNoTracking()
                     .AnyAsync(r => r.ExamId == id);
@@ -2392,15 +2444,170 @@ namespace QuizApi.Controllers
                     .AsNoTracking()
                     .AnyAsync(a => a.ExamId == id);
 
-                if (hasAnyExamResults || hasAnySnapshots || hasAnyAssignments)
+                bool hasHistory = hasAnyExamResults || hasAnySnapshots || hasAnyAssignments;
+
+                if (hasHistory)
                 {
-                    await transaction.RollbackAsync();
-                    return Conflict(new
+                    // Bắt buộc đưa vào Kho lưu trữ (Archived) trước khi xóa vĩnh viễn đề đã có lịch sử
+                    if (!string.Equals(exam.Status, "Archived", StringComparison.OrdinalIgnoreCase))
                     {
-                        message = hasAnyAssignments
-                            ? "Đề thi đã từng có đợt giao đề và lịch sử liên quan, không thể xóa vĩnh viễn. Hãy chuyển đề sang trạng thái Lưu trữ (Archived)."
-                            : "Đề thi đã có lượt làm bài hoặc dữ liệu lịch sử của học viên, không thể xóa vĩnh viễn. Hãy chuyển đề sang trạng thái Lưu trữ (Archived).",
-                        code = hasAnyAssignments ? "EXAM_HAS_ASSIGNMENTS" : "EXAM_HAS_ATTEMPTS"
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            message = hasAnyAssignments
+                                ? "Đề thi đã từng có đợt giao đề và lịch sử liên quan, không thể xóa trực tiếp. Hãy chuyển đề sang trạng thái Lưu trữ (Archived) trước."
+                                : "Đề thi đã có lượt làm bài hoặc dữ liệu lịch sử của học viên, không thể xóa trực tiếp. Hãy chuyển đề sang trạng thái Lưu trữ (Archived) trước.",
+                            code = force
+                                ? "EXAM_MUST_BE_ARCHIVED_BEFORE_DELETE"
+                                : (hasAnyAssignments ? "EXAM_HAS_ASSIGNMENTS" : "EXAM_HAS_ATTEMPTS")
+                        });
+                    }
+
+                    // Ở trạng thái Archived nhưng không có cờ force=true -> vẫn bảo vệ lịch sử mặc định
+                    if (!force)
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            message = hasAnyAssignments
+                                ? "Đề thi đã từng có đợt giao đề và lịch sử liên quan. Để xóa vĩnh viễn kèm toàn bộ lịch sử, hãy xác nhận xóa kèm lịch sử (force=true)."
+                                : "Đề thi đã có lượt làm bài hoặc dữ liệu lịch sử của học viên. Để xóa vĩnh viễn kèm toàn bộ lịch sử, hãy xác nhận xóa kèm lịch sử (force=true).",
+                            code = hasAnyAssignments ? "EXAM_HAS_ASSIGNMENTS" : "EXAM_HAS_ATTEMPTS"
+                        });
+                    }
+
+                    // Xóa dây chuyền an toàn toàn bộ lịch sử liên quan trong cùng transaction (đúng thứ tự FK NoAction)
+                    var deletedResultsMeta = await _context.ExamResults
+                        .Where(r => r.ExamId == id)
+                        .Select(r => new { r.ResultId, r.UserId })
+                        .ToListAsync();
+
+                    var resultIds = deletedResultsMeta
+                        .Select(r => r.ResultId)
+                        .ToList();
+
+                    var affectedUserIds = deletedResultsMeta
+                        .Select(r => r.UserId)
+                        .Distinct()
+                        .ToList();
+
+                    var assignmentIds = await _context.ExamAssignments
+                        .Where(a => a.ExamId == id)
+                        .Select(a => a.AssignmentId)
+                        .ToListAsync();
+
+                    var recipientIds = assignmentIds.Count > 0
+                        ? await _context.ExamAssignmentRecipients
+                            .Where(r => assignmentIds.Contains(r.AssignmentId))
+                            .Select(r => r.RecipientId)
+                            .ToListAsync()
+                        : new List<int>();
+
+                    // Bước 1: Các bảng lá (links, answers, snapshots, notifications, recipient history)
+                    if (resultIds.Count > 0 || assignmentIds.Count > 0)
+                    {
+                        var resultAssignmentLinks = await _context.ExamResultAssignmentLinks
+                            .Where(l => resultIds.Contains(l.ResultId) || assignmentIds.Contains(l.AssignmentId))
+                            .ToListAsync();
+                        if (resultAssignmentLinks.Count > 0)
+                            _context.ExamResultAssignmentLinks.RemoveRange(resultAssignmentLinks);
+                    }
+
+                    if (resultIds.Count > 0)
+                    {
+                        var userAnswers = await _context.UserAnswers
+                            .Where(ua => resultIds.Contains(ua.ResultId))
+                            .ToListAsync();
+                        if (userAnswers.Count > 0)
+                            _context.UserAnswers.RemoveRange(userAnswers);
+                    }
+
+                    var snapshotQuestions = await _context.ExamSnapshotQuestions
+                        .Where(s => s.ExamId == id || resultIds.Contains(s.ResultId))
+                        .ToListAsync();
+                    if (snapshotQuestions.Count > 0)
+                        _context.ExamSnapshotQuestions.RemoveRange(snapshotQuestions);
+
+                    var relatedNotifications = await _context.Notifications
+                        .Where(n =>
+                            (n.Type.ToLower() == "exam" && n.TargetId == id)
+                            || (n.AssignmentId.HasValue && assignmentIds.Contains(n.AssignmentId.Value)))
+                        .ToListAsync();
+                    if (relatedNotifications.Count > 0)
+                        _context.Notifications.RemoveRange(relatedNotifications);
+
+                    if (recipientIds.Count > 0)
+                    {
+                        var recipientHistory = await _context.ExamAssignmentRecipientHistory
+                            .Where(h => recipientIds.Contains(h.RecipientId))
+                            .ToListAsync();
+                        if (recipientHistory.Count > 0)
+                            _context.ExamAssignmentRecipientHistory.RemoveRange(recipientHistory);
+                    }
+
+                    await _context.SaveChangesAsync();
+
+                    // Bước 2: ExamResults (phải xóa trước ExamAssignments vì FK AssignmentId), Recipients và Targets
+                    if (resultIds.Count > 0)
+                    {
+                        var examResults = await _context.ExamResults
+                            .Where(r => r.ExamId == id)
+                            .ToListAsync();
+                        if (examResults.Count > 0)
+                            _context.ExamResults.RemoveRange(examResults);
+                    }
+
+                    if (assignmentIds.Count > 0)
+                    {
+                        var recipients = await _context.ExamAssignmentRecipients
+                            .Where(r => assignmentIds.Contains(r.AssignmentId))
+                            .ToListAsync();
+                        if (recipients.Count > 0)
+                            _context.ExamAssignmentRecipients.RemoveRange(recipients);
+
+                        var targets = await _context.ExamAssignmentTargets
+                            .Where(t => assignmentIds.Contains(t.AssignmentId))
+                            .ToListAsync();
+                        if (targets.Count > 0)
+                            _context.ExamAssignmentTargets.RemoveRange(targets);
+                    }
+
+                    await _context.SaveChangesAsync();
+
+                    // Bước 3: ExamAssignments, ExamQuestions, và cuối cùng là Exam
+                    if (assignmentIds.Count > 0)
+                    {
+                        var assignments = await _context.ExamAssignments
+                            .Where(a => a.ExamId == id)
+                            .ToListAsync();
+                        if (assignments.Count > 0)
+                            _context.ExamAssignments.RemoveRange(assignments);
+                    }
+
+                    var examQuestionsWithHistory = await _context.ExamQuestions
+                        .Where(eq => eq.ExamId == id)
+                        .ToListAsync();
+                    if (examQuestionsWithHistory.Count > 0)
+                        _context.ExamQuestions.RemoveRange(examQuestionsWithHistory);
+
+                    await _context.SaveChangesAsync();
+
+                    _context.Exams.Remove(exam);
+                    await _context.SaveChangesAsync();
+
+                    int deletedWrongQuestionProgress = await WrongQuestionService.ReconcileProgressAfterExamResultsDeletedAsync(
+                        _context,
+                        resultIds,
+                        affectedUserIds);
+
+                    await transaction.CommitAsync();
+
+                    return Ok(new
+                    {
+                        message = "Đã xóa vĩnh viễn đề thi cùng toàn bộ lịch sử liên quan.",
+                        deletedAttempts = resultIds.Count,
+                        deletedAssignments = assignmentIds.Count,
+                        deletedWrongQuestionProgress
                     });
                 }
 

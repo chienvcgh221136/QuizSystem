@@ -34,6 +34,7 @@ namespace QuizApi.Controllers
     [Authorize(Roles = "Admin")]
     public class StudentGroupsController : ControllerBase
     {
+        public const int MinimumGroupMembers = 2;
         private readonly QuizDbContext _context;
         private readonly ExamAssignmentSyncService _syncService;
 
@@ -208,6 +209,15 @@ namespace QuizApi.Controllers
                 .Distinct()
                 .OrderBy(id => id)
                 .ToList();
+
+            if (requestedUserIds.Count < MinimumGroupMembers)
+            {
+                return BadRequest(new
+                {
+                    message = $"Mỗi nhóm học viên bắt buộc phải có ít nhất {MinimumGroupMembers} thành viên.",
+                    code = "GROUP_MIN_MEMBERS_REQUIRED"
+                });
+            }
 
             if (requestedUserIds.Count > 0)
             {
@@ -626,6 +636,19 @@ namespace QuizApi.Controllers
                     {
                         await transaction.RollbackAsync();
                         return NotFound(new { message = "Học viên không nằm trong nhóm này." });
+                    }
+
+                    int activeMemberCount = await _context.StudentGroupMembers
+                        .CountAsync(m => m.GroupId == id && m.IsActive);
+
+                    if (activeMemberCount - 1 < MinimumGroupMembers)
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new
+                        {
+                            message = $"Nhóm học viên bắt buộc phải có ít nhất {MinimumGroupMembers} thành viên. Hãy thêm thành viên mới hoặc xóa nhóm thay vì gỡ thành viên này.",
+                            code = "GROUP_MIN_MEMBERS_REQUIRED"
+                        });
                     }
 
                     activeMember.IsActive = false;
