@@ -2821,34 +2821,33 @@ namespace QuizApi.Controllers
                 .ToListAsync();
 
             var activeById = existingQuestions.ToDictionary(q => q.QuestionId);
-            var sigToId = new Dictionary<string, int>(StringComparer.Ordinal);
+            var bankIndex = new QuestionDuplicateIndex<int>();
             foreach (var q in existingQuestions)
             {
-                var sig = QuestionExcelHelper.BuildDuplicateSignature(
+                var key = QuestionDuplicateMatcher.BuildKey(
                     q.Content, q.OptionA, q.OptionB, q.OptionC, q.OptionD, q.ImageUrl);
-                if (!sigToId.ContainsKey(sig))
-                {
-                    sigToId[sig] = q.QuestionId;
-                }
+                bankIndex.Add(key, q.QuestionId);
             }
 
-            // Thu thập toàn bộ QuestionId dự kiến tái sử dụng (cả theo ID lẫn theo chữ ký trùng) để khóa QuestionBank tuần tự tăng dần
+            var itemKeys = new List<QuestionDuplicateMatcher.CandidateKey>(items.Count);
+            // Thu thập toàn bộ QuestionId dự kiến tái sử dụng (cả theo ID lẫn theo đối chiếu trùng lặp chuẩn hóa/gần trùng) để khóa QuestionBank tuần tự tăng dần
             var candidateExistingIds = new HashSet<int>();
             foreach (var (raw, validated) in items)
             {
-                var sig = QuestionExcelHelper.BuildDuplicateSignature(
+                var itemKey = QuestionDuplicateMatcher.BuildKey(
                     validated.Content,
                     validated.OptionA,
                     validated.OptionB,
                     validated.OptionC,
                     validated.OptionD,
                     validated.ImageUrl);
+                itemKeys.Add(itemKey);
 
                 if (raw.QuestionId.HasValue && raw.QuestionId.Value > 0 && activeById.ContainsKey(raw.QuestionId.Value))
                 {
                     candidateExistingIds.Add(raw.QuestionId.Value);
                 }
-                if (!requireExistingBankQuestions && sigToId.TryGetValue(sig, out var matchedSigId))
+                if (!requireExistingBankQuestions && bankIndex.TryFindMatch(itemKey, out var matchedSigId))
                 {
                     candidateExistingIds.Add(matchedSigId);
                 }
@@ -2865,15 +2864,10 @@ namespace QuizApi.Controllers
             double scorePerQuestion = Math.Round(FixedExamTotalScore / items.Count, 4);
             int order = 1;
 
-            foreach (var (raw, validated) in items)
+            for (int idx = 0; idx < items.Count; idx++)
             {
-                var sig = QuestionExcelHelper.BuildDuplicateSignature(
-                    validated.Content,
-                    validated.OptionA,
-                    validated.OptionB,
-                    validated.OptionC,
-                    validated.OptionD,
-                    validated.ImageUrl);
+                var (raw, validated) = items[idx];
+                var itemKey = itemKeys[idx];
 
                 int resolvedQuestionId = 0;
 
@@ -2887,9 +2881,8 @@ namespace QuizApi.Controllers
                     }
                     else
                     {
-                        var existingSig = QuestionExcelHelper.BuildDuplicateSignature(
-                            byId.Content, byId.OptionA, byId.OptionB, byId.OptionC, byId.OptionD, byId.ImageUrl);
-                        if (string.Equals(existingSig, sig, StringComparison.Ordinal))
+                        var existingKey = QuestionDuplicateMatcher.BuildKey(byId);
+                        if (QuestionDuplicateMatcher.IsEquivalent(existingKey, itemKey))
                         {
                             resolvedQuestionId = byId.QuestionId;
                         }
@@ -2897,7 +2890,7 @@ namespace QuizApi.Controllers
                 }
 
                 if (!requireExistingBankQuestions && resolvedQuestionId == 0
-                    && sigToId.TryGetValue(sig, out var matchedId)
+                    && bankIndex.TryFindMatch(itemKey, out var matchedId)
                     && lockedExistingById.ContainsKey(matchedId))
                 {
                     resolvedQuestionId = matchedId;
@@ -2931,7 +2924,8 @@ namespace QuizApi.Controllers
                     await _context.SaveChangesAsync();
 
                     resolvedQuestionId = newQuestion.QuestionId;
-                    sigToId[sig] = resolvedQuestionId;
+                    bankIndex.Add(itemKey, resolvedQuestionId);
+                    lockedExistingById[resolvedQuestionId] = newQuestion;
                 }
 
                 if (!attachedIds.Add(resolvedQuestionId))
@@ -4208,18 +4202,34 @@ Quy tắc bắt buộc:
                 {
                     foreach (var (key, base64) in parsed.Images)
                     {
+                        byte[] imageBytes;
                         try
                         {
-                            var publicId = $"quiz_q_{DateTime.UtcNow.Ticks}_{key.ToLower()}";
-                            var cdnUrl   = await _cloudinary.UploadBase64Async(base64, "question-images", publicId);
+                            imageBytes = Convert.FromBase64String(base64);
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+
+                        var publicId = QuestionExcelHelper.BuildDeterministicDocumentImageKey(imageBytes);
+                        try
+                        {
+                            var cdnUrl = await _cloudinary.UploadImageAsync(imageBytes, "question-images", publicId);
                             imageKeyToUrl[key]    = cdnUrl;
                             imageKeyToBase64[key] = base64;
                         }
                         catch (Exception ex)
                         {
-                            var fileName = $"q_img_{DateTime.Now.Ticks}_{key.ToLower()}.jpg";
+                            var imgExt = QuestionExcelHelper.TryDetectImageFormat(imageBytes, out var detectedExt, out _)
+                                ? detectedExt
+                                : ".jpg";
+                            var fileName = $"{publicId}{imgExt}";
                             var filePath = Path.Combine(uploadsDir, fileName);
-                            await System.IO.File.WriteAllBytesAsync(filePath, Convert.FromBase64String(base64));
+                            if (!System.IO.File.Exists(filePath))
+                            {
+                                await System.IO.File.WriteAllBytesAsync(filePath, imageBytes);
+                            }
                             imageKeyToUrl[key]    = $"/uploads/question-images/{fileName}";
                             imageKeyToBase64[key] = base64;
                             Console.WriteLine($"[Cloudinary] Fallback to local for {key}: {ex.Message}");

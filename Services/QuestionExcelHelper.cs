@@ -142,6 +142,40 @@ namespace QuizApi.Services
             return trimmed;
         }
 
+        private static readonly Regex DeterministicDocImageKeyRegex = new(
+            @"(?:^|[/\\])(doc_img_[0-9a-f]{24})(?:\.[a-z0-9]+)?(?:\?.*)?$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex CloudinaryVersionSegmentRegex = new(
+            @"(/image/upload/)v\d+/",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        public static string BuildDeterministicDocumentImageKey(byte[] imageBytes)
+        {
+            var sha256 = ComputeSha256Hex(imageBytes);
+            return $"doc_img_{sha256[..24].ToLowerInvariant()}";
+        }
+
+        public static string NormalizeImageIdentity(string? imageUrl)
+        {
+            var normalized = NormalizeText(imageUrl);
+            if (string.IsNullOrEmpty(normalized)) return string.Empty;
+
+            var docMatch = DeterministicDocImageKeyRegex.Match(normalized);
+            if (docMatch.Success)
+            {
+                var hash = docMatch.Groups[1].Value.Substring("doc_img_".Length).ToLowerInvariant();
+                return $"doc_img:{hash}";
+            }
+
+            if (normalized.Contains("/image/upload/", StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = CloudinaryVersionSegmentRegex.Replace(normalized, "$1");
+            }
+
+            return normalized.ToLowerInvariant();
+        }
+
         public static string BuildDuplicateSignature(
             string? content,
             string? optionA,
@@ -158,7 +192,7 @@ namespace QuizApi.Services
                 Norm(optionB),
                 Norm(optionC),
                 Norm(optionD),
-                Norm(imageUrl));
+                NormalizeImageIdentity(imageUrl));
         }
 
         public static string BuildDuplicateSignature(QuestionBank q)

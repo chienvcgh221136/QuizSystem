@@ -6265,6 +6265,7 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
             public int DuplicateSkippedCount { get; set; }
             public int InvalidSkippedCount { get; set; }
             public List<string> SkippedReasons { get; } = new();
+            public string? DominantMatchedBankCategory { get; set; }
         }
 
         private async Task<FileImportPreviewResult> PreviewFileQuestionsAgainstBankAsync(
@@ -6293,26 +6294,29 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
                     q.OptionB,
                     q.OptionC,
                     q.OptionD,
+                    q.CorrectOption,
+                    q.Category,
+                    q.Level,
                     q.ImageUrl
                 })
                 .ToListAsync();
 
-            var sigToId = new Dictionary<string, int>(StringComparer.Ordinal);
+            var bankIndex = new QuestionDuplicateIndex<int>();
+            var existingById = existingQuestions.ToDictionary(q => q.QuestionId);
             foreach (var eq in existingQuestions)
             {
-                var sig = QuestionExcelHelper.BuildDuplicateSignature(
+                var key = QuestionDuplicateMatcher.BuildKey(
                     eq.Content, eq.OptionA, eq.OptionB, eq.OptionC, eq.OptionD, eq.ImageUrl);
-                if (!sigToId.ContainsKey(sig))
-                {
-                    sigToId[sig] = eq.QuestionId;
-                }
+                bankIndex.Add(key, eq.QuestionId);
             }
 
             var result = new FileImportPreviewResult
             {
                 TotalExtracted = candidateQuestions.Count
             };
-            var seenBatchSigs = new HashSet<string>(StringComparer.Ordinal);
+            var batchIndex = new QuestionDuplicateIndex<int>();
+            var seenExistingIds = new HashSet<int>();
+            var matchedBankCategoryCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
             for (int idx = 0; idx < candidateQuestions.Count; idx++)
             {
@@ -6371,7 +6375,7 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
                     continue;
                 }
 
-                var sig = QuestionExcelHelper.BuildDuplicateSignature(
+                var candidateKey = QuestionDuplicateMatcher.BuildKey(
                     validated.Content,
                     validated.OptionA,
                     validated.OptionB,
@@ -6379,7 +6383,7 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
                     validated.OptionD,
                     validated.ImageUrl);
 
-                if (!seenBatchSigs.Add(sig))
+                if (batchIndex.TryFindMatch(candidateKey, out _))
                 {
                     result.DuplicateSkippedCount++;
                     continue;
@@ -6389,21 +6393,47 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
                 if (!string.IsNullOrWhiteSpace(validated.OptionC)) cleanOptions.Add(validated.OptionC);
                 if (!string.IsNullOrWhiteSpace(validated.OptionD)) cleanOptions.Add(validated.OptionD);
 
-                if (sigToId.TryGetValue(sig, out int existingId))
+                if (bankIndex.TryFindMatch(candidateKey, out int existingId) &&
+                    existingById.TryGetValue(existingId, out var matchedBank))
                 {
+                    if (!seenExistingIds.Add(existingId))
+                    {
+                        result.DuplicateSkippedCount++;
+                        continue;
+                    }
+
+                    batchIndex.Add(candidateKey, existingId);
                     result.ExistingInBankCount++;
+                    if (!DocumentTopicDetector.IsGenericOrPlaceholderCategory(matchedBank.Category))
+                    {
+                        var catName = DocumentTopicDetector.CleanAndClampCategory(matchedBank.Category);
+                        matchedBankCategoryCounts[catName] = matchedBankCategoryCounts.TryGetValue(catName, out var cnt) ? cnt + 1 : 1;
+                    }
+
+                    var existingOptions = new List<string>();
+                    if (!string.IsNullOrWhiteSpace(matchedBank.OptionA)) existingOptions.Add(matchedBank.OptionA);
+                    if (!string.IsNullOrWhiteSpace(matchedBank.OptionB)) existingOptions.Add(matchedBank.OptionB);
+                    if (!string.IsNullOrWhiteSpace(matchedBank.OptionC)) existingOptions.Add(matchedBank.OptionC);
+                    if (!string.IsNullOrWhiteSpace(matchedBank.OptionD)) existingOptions.Add(matchedBank.OptionD);
+                    if (existingOptions.Count < 2) existingOptions = cleanOptions;
+
+                    var existingLevel = string.IsNullOrWhiteSpace(matchedBank.Level)
+                        ? validated.Level
+                        : CanonicalizeLevel(matchedBank.Level);
+
                     result.Questions.Add(BuildQuestionItem(
-                        validated.Content,
+                        matchedBank.Content ?? validated.Content,
                         "Multiple Choice",
-                        cleanOptions,
-                        validated.CorrectOption,
+                        existingOptions,
+                        string.IsNullOrWhiteSpace(matchedBank.CorrectOption) ? validated.CorrectOption : matchedBank.CorrectOption,
                         id: existingId,
-                        imageUrl: validated.ImageUrl,
-                        level: validated.Level,
+                        imageUrl: matchedBank.ImageUrl ?? validated.ImageUrl,
+                        level: existingLevel,
                         bankStatus: "existing"));
                 }
                 else
                 {
+                    batchIndex.Add(candidateKey, 0);
                     result.NewForBankCount++;
                     result.Questions.Add(BuildQuestionItem(
                         validated.Content,
@@ -6413,6 +6443,17 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
                         imageUrl: validated.ImageUrl,
                         level: validated.Level,
                         bankStatus: "new"));
+                }
+            }
+
+            if (matchedBankCategoryCounts.Count > 0 && result.Questions.Count > 0)
+            {
+                var topBankCat = matchedBankCategoryCounts
+                    .OrderByDescending(kv => kv.Value)
+                    .First();
+                if (topBankCat.Value * 2 >= result.Questions.Count || result.NewForBankCount == 0)
+                {
+                    result.DominantMatchedBankCategory = topBankCat.Key;
                 }
             }
 
@@ -6484,15 +6525,25 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
                 ? request.Category.Trim()
                 : string.Empty;
 
-            var (localCategory, _, _) = ParseExamIntentLocally(rawUserMsg);
             if (string.IsNullOrWhiteSpace(preferredCategory))
             {
-                preferredCategory = localCategory;
+                // Ưu tiên nhận diện chủ đề người dùng ghi rõ trong tin nhắn chat (hỗ trợ đa môn học và tránh nhận nhầm từ "it")
+                preferredCategory = DocumentTopicDetector.InferCategoryLocally(null, rawUserMsg, null, allowedCategories) ?? string.Empty;
+            }
+            if (string.IsNullOrWhiteSpace(preferredCategory))
+            {
+                var (localCategory, _, _) = ParseExamIntentLocally(rawUserMsg);
+                if (!string.IsNullOrWhiteSpace(localCategory) &&
+                    !string.Equals(localCategory, "IT", StringComparison.OrdinalIgnoreCase))
+                {
+                    preferredCategory = localCategory;
+                }
             }
             if (string.IsNullOrWhiteSpace(preferredCategory))
             {
                 preferredCategory = allowedCategories.FirstOrDefault(c =>
                     !string.IsNullOrWhiteSpace(c) &&
+                    !string.Equals(c, "IT", StringComparison.OrdinalIgnoreCase) &&
                     ContainsAlias(rawUserMsg, c)) ?? string.Empty;
             }
 
@@ -6509,11 +6560,11 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
                 : $"Extract all valid multiple-choice questions in the document (or generate {MinExamQuestionCount}–20 questions strictly from the document if it is study notes), up to {MaxExamQuestionCount} maximum.";
 
             string categoryRule = string.IsNullOrWhiteSpace(preferredCategory)
-                ? "Pick \"category\" matching KNOWN CATEGORIES if applicable, otherwise a concise topic name (<= 50 chars)."
+                ? "Determine the TRUE subject/topic of the attached document from its content and filename (e.g. \"Lịch sử\", \"Địa lý\", \"Toán\", \"Vật lý\", \"Hóa học\", \"Tiếng Anh\", \"Python\", \"C#\", \"SQL\"). ONLY reuse a name from EXISTING CATEGORIES if the document is genuinely about that exact same subject. NEVER force-fit an unrelated subject (such as History, Literature, Physics, English) into \"IT\" or another existing category! NEVER return generic placeholders like \"Chung\", \"General\", \"Topic Category\", \"Đề thi\", or \"Tài liệu\" when the subject is recognizable. Max 50 chars."
                 : $"Use category \"{preferredCategory}\" (or canonical match).";
 
             string fileSystemPrompt = $@"You are the 'QuizChat Local AI Assistant' extracting or creating multiple-choice exam questions STRICTLY from the attached document.
-KNOWN CATEGORIES IN QUESTION BANK: [{allowedCategoriesStr}]
+EXISTING CATEGORIES IN QUESTION BANK (reference only — DO NOT force-fit unrelated subjects into this list): [{allowedCategoriesStr}]
 {imageKeysHint}
 
 STRICT RULES:
@@ -6551,9 +6602,10 @@ JSON OUTPUT FORMAT:
 
             try
             {
+                // Không truyền lịch sử chat cũ vào luồng trích xuất file để tránh chủ đề các đề thi trước (VD: IT/C#) làm nhiễm sang file mới
                 var completion = await _groqService.ChatDetailedAsync(
                     fileSystemPrompt,
-                    compactHistory,
+                    new List<ChatMessage>(),
                     fileUserPrompt,
                     new GroqRequestOptions(MaxTokens: MaxFileExtractResponseTokens),
                     cancellationToken);
@@ -6574,34 +6626,13 @@ JSON OUTPUT FORMAT:
                 var repairedJson = RepairTruncatedJson(cleanedResponse.Substring(start));
                 var data = JsonSerializer.Deserialize<JsonElement>(
                     QuestionFormattingRules.SanitizeInvalidJsonEscapes(repairedJson));
-                string resolvedCategory = !string.IsNullOrWhiteSpace(preferredCategory)
-                    ? preferredCategory
-                    : (data.TryGetProperty("category", out var catProp) ? (catProp.GetString() ?? string.Empty) : string.Empty);
+                string rawTitle = data.TryGetProperty("title", out var titleProp) && !string.IsNullOrWhiteSpace(titleProp.GetString())
+                    ? titleProp.GetString()!.Trim()
+                    : Path.GetFileNameWithoutExtension(request.FileName ?? string.Empty).Trim();
 
-                resolvedCategory = ResolveCanonicalCategory(resolvedCategory) ?? resolvedCategory;
-                if (allowedCategories.Count > 0 && !string.IsNullOrWhiteSpace(resolvedCategory))
-                {
-                    var exactMatch = allowedCategories.FirstOrDefault(c =>
-                        string.Equals(c, resolvedCategory, StringComparison.OrdinalIgnoreCase));
-                    if (exactMatch != null)
-                    {
-                        resolvedCategory = exactMatch;
-                    }
-                    else
-                    {
-                        var canonicalMatch = allowedCategories.FirstOrDefault(c => IsCategoryMatch(c, resolvedCategory));
-                        if (canonicalMatch != null)
-                            resolvedCategory = canonicalMatch;
-                    }
-                }
-                if (string.IsNullOrWhiteSpace(resolvedCategory))
-                {
-                    resolvedCategory = "Chung";
-                }
-                if (resolvedCategory.Length > 50)
-                {
-                    resolvedCategory = resolvedCategory.Substring(0, 50).Trim();
-                }
+                string aiReturnedCategory = data.TryGetProperty("category", out var catProp)
+                    ? (catProp.GetString() ?? string.Empty)
+                    : string.Empty;
 
                 bool hasExplicitUserLevel = !string.IsNullOrWhiteSpace(request.Level) || TryResolveExplicitLevel(rawUserMsg, out _);
                 string resolvedLevel = !string.IsNullOrWhiteSpace(request.Level)
@@ -6647,7 +6678,10 @@ JSON OUTPUT FORMAT:
                     parsedCandidates = parsedCandidates.Take(MaxExamQuestionCount).ToList();
                 }
 
-                var preview = await PreviewFileQuestionsAgainstBankAsync(parsedCandidates, resolvedCategory, resolvedLevel);
+                var preview = await PreviewFileQuestionsAgainstBankAsync(
+                    parsedCandidates,
+                    string.IsNullOrWhiteSpace(preferredCategory) ? "Chung" : preferredCategory,
+                    resolvedLevel);
                 var previewQuestions = preview.Questions;
                 if (previewQuestions.Count == 0)
                 {
@@ -6659,6 +6693,31 @@ JSON OUTPUT FORMAT:
                         message = $"Các câu hỏi trích xuất từ tệp chưa đủ điều kiện hợp lệ{reasonText}. Vui lòng kiểm tra lại tệp hoặc thử \"Trích xuất bằng Vision AI\".",
                         hasDraft = false
                     });
+                }
+
+                string resolvedCategory;
+                if (!string.IsNullOrWhiteSpace(preferredCategory))
+                {
+                    resolvedCategory = DocumentTopicDetector.ReconcileWithAllowedCategories(preferredCategory, allowedCategories);
+                }
+                else
+                {
+                    var sampleText = (request.FileContent ?? string.Empty) + "\n" + DocumentTopicDetector.BuildQuestionSampleText(previewQuestions);
+                    resolvedCategory = DocumentTopicDetector.ResolveFinalCategory(
+                        aiReturnedCategory,
+                        request.FileName,
+                        rawTitle,
+                        sampleText,
+                        preview.DominantMatchedBankCategory,
+                        allowedCategories);
+                }
+                if (string.IsNullOrWhiteSpace(resolvedCategory))
+                {
+                    resolvedCategory = "Chung";
+                }
+                if (resolvedCategory.Length > 50)
+                {
+                    resolvedCategory = resolvedCategory.Substring(0, 50).Trim();
                 }
 
                 int? aiTimeLimit = null;
@@ -6677,9 +6736,6 @@ JSON OUTPUT FORMAT:
                 string dominantLevel = ResolveMajorityLevel(actualCounts, resolvedLevel);
                 string distSummary = BuildDistributionSummary(actualCounts);
 
-                string rawTitle = data.TryGetProperty("title", out var titleProp) && !string.IsNullOrWhiteSpace(titleProp.GetString())
-                    ? titleProp.GetString()!.Trim()
-                    : Path.GetFileNameWithoutExtension(request.FileName ?? string.Empty).Trim();
                 if (string.IsNullOrWhiteSpace(rawTitle))
                 {
                     rawTitle = $"Đề thi {resolvedCategory} từ tài liệu";
@@ -6858,16 +6914,17 @@ JSON OUTPUT FORMAT:
                 return BadRequest(new { message = "Danh sách câu hỏi trích xuất không hợp lệ." });
             }
 
-            string resolvedCategory = QuestionExcelHelper.CanonicalizeCategory(
-                ResolveCanonicalCategory(request.Category ?? string.Empty) ?? request.Category ?? "Chung");
-            if (string.IsNullOrWhiteSpace(resolvedCategory))
-            {
-                resolvedCategory = "Chung";
-            }
-            if (resolvedCategory.Length > 50)
-            {
-                resolvedCategory = resolvedCategory.Substring(0, 50).Trim();
-            }
+            var allowedCategories = await _context.QuestionBank
+                .AsNoTracking()
+                .Where(q => q.IsActive && !string.IsNullOrEmpty(q.Category))
+                .Select(q => q.Category)
+                .Distinct()
+                .ToListAsync();
+
+            bool hasExplicitCategory = !string.IsNullOrWhiteSpace(request.Category);
+            string resolvedCategory = hasExplicitCategory
+                ? DocumentTopicDetector.ReconcileWithAllowedCategories(request.Category, allowedCategories)
+                : string.Empty;
 
             string fallbackLevel = CanonicalizeLevel(request.Level ?? "Trung cấp");
             var candidateItems = new List<Dictionary<string, object>>();
@@ -6883,7 +6940,10 @@ JSON OUTPUT FORMAT:
                     level: string.IsNullOrWhiteSpace(q.Level) ? fallbackLevel : CanonicalizeLevel(q.Level)));
             }
 
-            var preview = await PreviewFileQuestionsAgainstBankAsync(candidateItems, resolvedCategory, fallbackLevel);
+            var preview = await PreviewFileQuestionsAgainstBankAsync(
+                candidateItems,
+                string.IsNullOrWhiteSpace(resolvedCategory) ? "Chung" : resolvedCategory,
+                fallbackLevel);
             var previewQuestions = preview.Questions;
             if (previewQuestions.Count == 0)
             {
@@ -6891,6 +6951,37 @@ JSON OUTPUT FORMAT:
                     ? $" ({string.Join("; ", preview.SkippedReasons)})"
                     : string.Empty;
                 return BadRequest(new { message = $"Không có câu hỏi nào đạt chuẩn để đưa vào bản thảo{reasonText}." });
+            }
+
+            // Tự nhận diện chủ đề của file khi admin để trống Danh mục mặc định:
+            // Kết hợp AI phân loại + đối chiếu bằng chứng nội dung cục bộ (chống ép nhầm sang danh mục sẵn có như "IT")
+            if (!hasExplicitCategory || DocumentTopicDetector.IsGenericOrPlaceholderCategory(resolvedCategory))
+            {
+                var sampleText = DocumentTopicDetector.BuildQuestionSampleText(previewQuestions);
+                var aiCategory = await DocumentTopicDetector.ClassifyCategoryWithAiAsync(
+                    _groqService,
+                    request.FileName,
+                    request.Title,
+                    previewQuestions,
+                    allowedCategories,
+                    HttpContext?.RequestAborted ?? CancellationToken.None);
+
+                resolvedCategory = DocumentTopicDetector.ResolveFinalCategory(
+                    aiCategory,
+                    request.FileName,
+                    request.Title,
+                    sampleText,
+                    preview.DominantMatchedBankCategory,
+                    allowedCategories);
+            }
+
+            if (string.IsNullOrWhiteSpace(resolvedCategory))
+            {
+                resolvedCategory = "Chung";
+            }
+            if (resolvedCategory.Length > 50)
+            {
+                resolvedCategory = resolvedCategory.Substring(0, 50).Trim();
             }
 
             int actualCount = previewQuestions.Count;
@@ -7019,10 +7110,20 @@ JSON OUTPUT FORMAT:
 
                     foreach (var (key, base64) in parsed.Images)
                     {
+                        byte[] imageBytes;
                         try
                         {
-                            var publicId = $"chatbot_{DateTime.UtcNow.Ticks}_{key.ToLowerInvariant()}";
-                            var cdnUrl = await cloudinary.UploadBase64Async(base64, "chatbot-images", publicId);
+                            imageBytes = Convert.FromBase64String(base64);
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+
+                        var publicId = QuestionExcelHelper.BuildDeterministicDocumentImageKey(imageBytes);
+                        try
+                        {
+                            var cdnUrl = await cloudinary.UploadImageAsync(imageBytes, "question-images", publicId);
                             imageUrls.Add(cdnUrl);
                             imageMap[key] = cdnUrl;
                         }
@@ -7031,9 +7132,15 @@ JSON OUTPUT FORMAT:
                             try
                             {
                                 Directory.CreateDirectory(uploadsDir);
-                                var localName = $"chatbot_img_{DateTime.UtcNow.Ticks}_{key.ToLowerInvariant()}.jpg";
+                                var imgExt = QuestionExcelHelper.TryDetectImageFormat(imageBytes, out var detectedExt, out _)
+                                    ? detectedExt
+                                    : ".jpg";
+                                var localName = $"{publicId}{imgExt}";
                                 var localPath = Path.Combine(uploadsDir, localName);
-                                await System.IO.File.WriteAllBytesAsync(localPath, Convert.FromBase64String(base64));
+                                if (!System.IO.File.Exists(localPath))
+                                {
+                                    await System.IO.File.WriteAllBytesAsync(localPath, imageBytes);
+                                }
                                 var localUrl = $"/uploads/question-images/{localName}";
                                 imageUrls.Add(localUrl);
                                 imageMap[key] = localUrl;
@@ -7050,6 +7157,27 @@ JSON OUTPUT FORMAT:
                 string plainText = Regex.Replace(extractedText, @"\[IMG_\d+\]", string.Empty).Trim();
                 bool isLikelyScanned = plainText.Length < 120;
 
+                List<string> allowedCategoriesForUpload;
+                try
+                {
+                    allowedCategoriesForUpload = await _context.QuestionBank
+                        .AsNoTracking()
+                        .Where(q => q.IsActive && !string.IsNullOrEmpty(q.Category))
+                        .Select(q => q.Category)
+                        .Distinct()
+                        .ToListAsync();
+                }
+                catch
+                {
+                    allowedCategoriesForUpload = new List<string>();
+                }
+
+                string? suggestedCategory = DocumentTopicDetector.InferCategoryLocally(
+                    file.FileName,
+                    null,
+                    plainText,
+                    allowedCategoriesForUpload);
+
                 if (string.IsNullOrWhiteSpace(extractedText))
                 {
                     extractedText = imageUrls.Count > 0
@@ -7064,7 +7192,8 @@ JSON OUTPUT FORMAT:
                     charCount = extractedText.Length,
                     imageUrls,
                     imageMap,
-                    isLikelyScanned
+                    isLikelyScanned,
+                    suggestedCategory
                 });
             }
             catch (InvalidOperationException ex)

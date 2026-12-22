@@ -2439,5 +2439,450 @@ namespace QuizApi.Tests
                     Directory.Delete(tempRoot, recursive: true);
             }
         }
+
+        [Fact]
+        public async Task FileImport_ReuploadingSameQuestionsWithFormatVariationsAndDeterministicImage_ReusesExistingBankQuestions()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            var admin = await SeedAdminAsync(db);
+
+            var fakePngBytes = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4, 5, 6, 7, 8 };
+            var deterministicImgKey = QuestionExcelHelper.BuildDeterministicDocumentImageKey(fakePngBytes);
+            var localImageUrl = $"/uploads/question-images/{deterministicImgKey}.png";
+            var cdnImageUrl = $"https://res.cloudinary.com/demo/image/upload/v1739999999/question-images/{deterministicImgKey}.webp";
+
+            var chatbot = CreateChatbotController(db, new FakeGroqChatClient());
+            var examsController = CreateExamsController(db, admin.UserId, admin.Username!);
+
+            // Lần 1: trích xuất & lưu 10 câu (gồm câu thường, câu công thức, câu có ảnh, câu dài)
+            var run1Questions = new List<ImportFileQuestionItem>
+            {
+                new()
+                {
+                    Text = "Thủ đô của Việt Nam là thành phố nào?",
+                    Options = new List<string> { "Hà Nội", "TP. Hồ Chí Minh", "Đà Nẵng", "Cần Thơ" },
+                    Answer = "A"
+                },
+                new()
+                {
+                    Text = "Giải phương trình $2x + 1 = 5$ tìm nghiệm x.",
+                    Options = new List<string> { "$x = 2$", "$x = -2$", "$x = 3$", "$x = -3$" },
+                    Answer = "A"
+                },
+                new()
+                {
+                    Text = "Quan sát sơ đồ bên dưới và cho biết đây là cấu trúc dữ liệu nào?",
+                    Options = new List<string> { "Stack", "Queue", "Tree", "Graph" },
+                    Answer = "B",
+                    ImageUrl = localImageUrl
+                },
+                new()
+                {
+                    Text = "Trong ngôn ngữ lập trình C#, từ khóa nào sau đây được dùng để khai báo một lớp không thể kế thừa?",
+                    Options = new List<string> { "sealed", "static", "abstract", "virtual" },
+                    Answer = "A"
+                }
+            };
+            for (int i = 5; i <= 10; i++)
+            {
+                run1Questions.Add(new ImportFileQuestionItem
+                {
+                    Text = $"Nội dung câu hỏi kiến thức chuẩn số {i} trong đề thi?",
+                    Options = new List<string> { $"Phương án A{i}", $"Phương án B{i}", $"Phương án C{i}", $"Phương án D{i}" },
+                    Answer = "B"
+                });
+            }
+
+            var import1Res = await chatbot.ImportFileDraft(new ImportFileDraftRequest
+            {
+                FileName = "de-thi-mau.pdf",
+                Title = "Đề thi mẫu lần 1",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                Questions = run1Questions
+            });
+            var import1Payload = ToJsonElement(Assert.IsType<OkObjectResult>(import1Res).Value);
+            Assert.Equal(10, import1Payload.GetProperty("importSummary").GetProperty("newForBankCount").GetInt32());
+            Assert.Equal(0, import1Payload.GetProperty("importSummary").GetProperty("existingInBankCount").GetInt32());
+
+            var save1Res = await examsController.CreateFullExam(new CreateFullExamRequest
+            {
+                Title = "Đề thi mẫu lần 1",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                CreatedByAI = true,
+                FromFileImport = true,
+                Questions = import1Payload.GetProperty("questions").EnumerateArray().Select(q => new FullQuestionRequest
+                {
+                    QuestionId = null,
+                    Text = q.GetProperty("text").GetString()!,
+                    Level = q.GetProperty("level").GetString(),
+                    Options = q.GetProperty("options").EnumerateArray().Select(o => o.GetString()!).ToList(),
+                    Answer = q.GetProperty("answer").GetString()!,
+                    ImageUrl = q.TryGetProperty("imageUrl", out var img) ? img.GetString() : null
+                }).ToList()
+            });
+            var save1Payload = ToJsonElement(Assert.IsType<OkObjectResult>(save1Res).Value);
+            var run1Ids = save1Payload.GetProperty("questionIds").EnumerateArray().Select(x => x.GetInt32()).ToList();
+            Assert.Equal(10, run1Ids.Count);
+            Assert.Equal(10, await db.QuestionBank.CountAsync());
+
+            // Lần 2: cùng 1 file nhưng AI xuất lệch format (tiền tố Câu 1:, A., Markdown, dấu câu, URL Cloudinary cùng hash ảnh, diễn đạt gần trùng)
+            var run2Questions = new List<ImportFileQuestionItem>
+            {
+                new()
+                {
+                    Text = "**Câu 1:** Thủ đô của Việt Nam là thành phố nào.",
+                    Options = new List<string> { "A. Hà Nội", "B. TP Hồ Chí Minh", "C. Đà Nẵng", "D. Cần Thơ" },
+                    Answer = "A"
+                },
+                new()
+                {
+                    Text = "2. Giải phương trình 2x+1=5 tìm nghiệm x:",
+                    Options = new List<string> { "A) x=2", "B) x=-2", "C) x=3", "D) x=-3" },
+                    Answer = "A"
+                },
+                new()
+                {
+                    Text = "Câu 3: Quan sát sơ đồ bên dưới và cho biết đây là cấu trúc dữ liệu nào:",
+                    Options = new List<string> { "A. Stack", "B. Queue", "C. Tree", "D. Graph" },
+                    Answer = "B",
+                    ImageUrl = cdnImageUrl
+                },
+                new()
+                {
+                    Text = "Trong ngôn ngữ lập trình C#, từ khóa nào được dùng để khai báo lớp không thể kế thừa?",
+                    Options = new List<string> { "sealed", "static", "abstract", "virtual" },
+                    Answer = "A"
+                }
+            };
+            for (int i = 5; i <= 10; i++)
+            {
+                run2Questions.Add(new ImportFileQuestionItem
+                {
+                    Text = $"Câu {i}. Nội dung câu hỏi kiến thức chuẩn số {i} trong đề thi",
+                    Options = new List<string> { $"A. Phương án A{i}", $"B. Phương án B{i}", $"C. Phương án C{i}", $"D. Phương án D{i}" },
+                    Answer = "B"
+                });
+            }
+
+            // 2a. Bước preview (ImportFileDraft) phải nhận diện 10/10 câu đã có trong kho
+            var import2Res = await chatbot.ImportFileDraft(new ImportFileDraftRequest
+            {
+                FileName = "de-thi-mau.pdf",
+                Title = "Đề thi mẫu lần 2",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                Questions = run2Questions
+            });
+            var import2Payload = ToJsonElement(Assert.IsType<OkObjectResult>(import2Res).Value);
+            Assert.Equal(0, import2Payload.GetProperty("importSummary").GetProperty("newForBankCount").GetInt32());
+            Assert.Equal(10, import2Payload.GetProperty("importSummary").GetProperty("existingInBankCount").GetInt32());
+            Assert.False(import2Payload.GetProperty("fromFileImport").GetBoolean());
+            Assert.All(import2Payload.GetProperty("questions").EnumerateArray(), q =>
+            {
+                Assert.Equal("existing", q.GetProperty("bankStatus").GetString());
+                Assert.True(q.GetProperty("id").GetInt32() > 0);
+            });
+
+            // 2b. Kể cả khi gọi trực tiếp CreateFullExam(FromFileImport = true, QuestionId = null) với bản lệch format -> vẫn tái sử dụng đúng 10 ID cũ, KHÔNG tạo câu trùng trong QuestionBank
+            var save2Res = await examsController.CreateFullExam(new CreateFullExamRequest
+            {
+                Title = "Đề thi mẫu lần 2",
+                Category = "C#",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                CreatedByAI = true,
+                FromFileImport = true,
+                Questions = run2Questions.Select(q => new FullQuestionRequest
+                {
+                    QuestionId = null,
+                    Text = q.Text!,
+                    Level = "Trung cấp",
+                    Options = q.Options!,
+                    Answer = q.Answer!,
+                    ImageUrl = q.ImageUrl
+                }).ToList()
+            });
+            var save2Payload = ToJsonElement(Assert.IsType<OkObjectResult>(save2Res).Value);
+            var run2Ids = save2Payload.GetProperty("questionIds").EnumerateArray().Select(x => x.GetInt32()).ToList();
+
+            Assert.Equal(10, await db.QuestionBank.CountAsync());
+            Assert.Equal(run1Ids, run2Ids);
+        }
+
+        [Fact]
+        public void QuestionDuplicateMatcher_DoesNotFalselyMergeDifferentMathSignsNumbersOrImages()
+        {
+            var mathPlus = QuestionDuplicateMatcher.BuildKey(
+                "Giải phương trình 2x + 1 = 5", "2", "3", "4", "5", null);
+            var mathMinus = QuestionDuplicateMatcher.BuildKey(
+                "Giải phương trình 2x - 1 = 5", "2", "3", "4", "5", null);
+            var mathDiffNum = QuestionDuplicateMatcher.BuildKey(
+                "Giải phương trình 2x + 3 = 7", "2", "3", "4", "5", null);
+
+            Assert.False(QuestionDuplicateMatcher.IsEquivalent(mathPlus, mathMinus));
+            Assert.False(QuestionDuplicateMatcher.IsEquivalent(mathPlus, mathDiffNum));
+
+            var imgKeyA = QuestionExcelHelper.BuildDeterministicDocumentImageKey(new byte[] { 1, 2, 3, 4 });
+            var imgKeyB = QuestionExcelHelper.BuildDeterministicDocumentImageKey(new byte[] { 5, 6, 7, 8 });
+            Assert.NotEqual(imgKeyA, imgKeyB);
+
+            var sameTextImgA = QuestionDuplicateMatcher.BuildKey(
+                "Quan sát hình sau và chọn đáp án đúng?", "10", "20", "30", "40",
+                $"/uploads/question-images/{imgKeyA}.jpg");
+            var sameTextImgB = QuestionDuplicateMatcher.BuildKey(
+                "Quan sát hình sau và chọn đáp án đúng?", "10", "20", "30", "40",
+                $"/uploads/question-images/{imgKeyB}.jpg");
+            var sameTextImgACdn = QuestionDuplicateMatcher.BuildKey(
+                "Câu 1: Quan sát hình sau và chọn đáp án đúng.", "A. 10", "B. 20", "C. 30", "D. 40",
+                $"https://res.cloudinary.com/demo/image/upload/v1700000123/question-images/{imgKeyA}.png");
+
+            Assert.False(QuestionDuplicateMatcher.IsEquivalent(sameTextImgA, sameTextImgB));
+            Assert.True(QuestionDuplicateMatcher.IsEquivalent(sameTextImgA, sameTextImgACdn));
+
+            var samePromptDiffOptsA = QuestionDuplicateMatcher.BuildKey(
+                "Chọn phát biểu đúng:", "Ý 1", "Ý 2", "Ý 3", "Ý 4", null);
+            var samePromptDiffOptsB = QuestionDuplicateMatcher.BuildKey(
+                "Chọn phát biểu đúng:", "Ý 5", "Ý 6", "Ý 7", "Ý 8", null);
+            Assert.False(QuestionDuplicateMatcher.IsEquivalent(samePromptDiffOptsA, samePromptDiffOptsB));
+        }
+
+        [Fact]
+        public async Task ImportFileDraft_WithoutExplicitCategory_DetectsTopicViaAiLocalAndBankMatch()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            // Seed 1 câu C# để tạo danh mục sẵn trong QuestionBank
+            db.QuestionBank.Add(new QuestionBank
+            {
+                Category = "C#",
+                Level = "Trung cấp",
+                Content = "Câu hỏi mẫu sẵn có về C# trong ngân hàng?",
+                OptionA = "A",
+                OptionB = "B",
+                OptionC = "C",
+                OptionD = "D",
+                CorrectOption = "A",
+                IsActive = true
+            });
+            await db.SaveChangesAsync();
+
+            // 1. Chủ đề hoàn toàn mới chưa có trong DB/từ điển -> AI phân loại từ nội dung câu hỏi
+            var aiNewTopicGroq = new QueuedFakeGroqChatClient(new[] { "{\"category\": \"An toàn lao động\"}" });
+            var controllerAi = CreateChatbotController(db, aiNewTopicGroq);
+            var newTopicRes = await controllerAi.ImportFileDraft(new ImportFileDraftRequest
+            {
+                FileName = "tai-lieu-noi-bo.pdf",
+                Title = "Bài kiểm tra định kỳ",
+                Category = null,
+                Questions = Enumerable.Range(1, 3).Select(i => new ImportFileQuestionItem
+                {
+                    Text = $"Khi làm việc trên cao trong công trường xây dựng, quy định bảo hộ số {i} là gì?",
+                    Options = new List<string> { "Đeo dây đai an toàn", "Không cần mũ", "Đi dép lê", "Làm một mình" },
+                    Answer = "A"
+                }).ToList()
+            });
+            var newTopicPayload = ToJsonElement(Assert.IsType<OkObjectResult>(newTopicRes).Value);
+            Assert.Equal("An toàn lao động", newTopicPayload.GetProperty("category").GetString());
+            Assert.Single(aiNewTopicGroq.CapturedCalls);
+
+            // 2. AI trả tên mở rộng ("Lập trình C#") nhưng kho đã có "C#" -> gom chuẩn về "C#"
+            var aiReconcileGroq = new QueuedFakeGroqChatClient(new[] { "{\"category\": \"Lập trình C#\"}" });
+            var controllerReconcile = CreateChatbotController(db, aiReconcileGroq);
+            var reconcileRes = await controllerReconcile.ImportFileDraft(new ImportFileDraftRequest
+            {
+                FileName = "de-kiem-tra.docx",
+                Category = null,
+                Questions = new List<ImportFileQuestionItem>
+                {
+                    new()
+                    {
+                        Text = "Từ khóa nào dùng để khai báo lớp không kế thừa trong C#?",
+                        Options = new List<string> { "sealed", "static", "abstract", "virtual" },
+                        Answer = "A"
+                    }
+                }
+            });
+            var reconcilePayload = ToJsonElement(Assert.IsType<OkObjectResult>(reconcileRes).Value);
+            Assert.Equal("C#", reconcilePayload.GetProperty("category").GetString());
+
+            // 3. Khi AI trả lỗi/rỗng (FakeGroqChatClient) -> fallback nội bộ vẫn nhận diện đúng "Vật lý"
+            var controllerFallback = CreateChatbotController(db, new FakeGroqChatClient());
+            var physicsRes = await controllerFallback.ImportFileDraft(new ImportFileDraftRequest
+            {
+                FileName = "de-thi-vat-ly-12.pdf",
+                Category = null,
+                Questions = new List<ImportFileQuestionItem>
+                {
+                    new()
+                    {
+                        Text = "Trong dao động điều hòa, gia tốc và vận tốc biến thiên theo quy luật nào?",
+                        Options = new List<string> { "Điều hòa cùng tần số", "Bậc nhất", "Không đổi", "Ngẫu nhiên" },
+                        Answer = "A"
+                    }
+                }
+            });
+            var physicsPayload = ToJsonElement(Assert.IsType<OkObjectResult>(physicsRes).Value);
+            Assert.Equal("Vật lý", physicsPayload.GetProperty("category").GetString());
+        }
+
+        [Fact]
+        public async Task HandleFileExamRequest_WhenAiReturnsGenericCategory_FallsBackToDetectedTopicAndAvoidsEnglishItFalsePositive()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            // Seed danh mục IT để chắc chắn tiếng Anh có từ "it" không bị nhận nhầm thành "IT"
+            db.QuestionBank.Add(new QuestionBank
+            {
+                Category = "IT",
+                Level = "Sơ cấp",
+                Content = "Câu hỏi IT mẫu?",
+                OptionA = "A",
+                OptionB = "B",
+                CorrectOption = "A",
+                IsActive = true
+            });
+            await db.SaveChangesAsync();
+
+            var groq = new QueuedFakeGroqChatClient(new[]
+            {
+                JsonSerializer.Serialize(new
+                {
+                    intent = "create_exam",
+                    title = "English Practice Test",
+                    category = "Chung",
+                    level = "Trung cấp",
+                    timeLimit = 30,
+                    questions = new[]
+                    {
+                        new
+                        {
+                            text = "Choose the best answer: What does it mean when it rains heavily?",
+                            type = "Multiple Choice",
+                            level = "Trung cấp",
+                            options = new[] { "It is pouring", "It is sunny", "It is dry", "It is cold" },
+                            answer = "A",
+                            imageKey = (string?)null
+                        }
+                    },
+                    message = "Đã tạo bản thảo."
+                })
+            });
+
+            var controller = CreateChatbotController(db, groq);
+            var askRes = await controller.Ask(new ChatRequest
+            {
+                Message = "Tạo đề thi từ tài liệu đính kèm.",
+                FileName = "english-grammar-test.docx",
+                FileContent = "Choose the best answer. Mark the letter A, B, C, or D. It is a grammar and vocabulary test."
+            });
+
+            var payload = ToJsonElement(Assert.IsType<OkObjectResult>(askRes).Value);
+            Assert.True(payload.GetProperty("hasDraft").GetBoolean());
+            Assert.Equal("Tiếng Anh", payload.GetProperty("category").GetString());
+        }
+
+        [Fact]
+        public async Task FileImport_HistoryDocument_OverridesHallucinatedOrMislabeledItCategory()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            // Kho hiện chỉ có danh mục "IT" (thậm chí chứa sẵn 1 câu lịch sử từng bị gán nhầm "IT")
+            db.QuestionBank.Add(new QuestionBank
+            {
+                Category = "IT",
+                Level = "Trung cấp",
+                Content = "Chiến dịch Điện Biên Phủ kết thúc thắng lợi vào ngày tháng năm nào?",
+                OptionA = "7/5/1954",
+                OptionB = "19/8/1945",
+                OptionC = "30/4/1975",
+                OptionD = "2/9/1945",
+                CorrectOption = "A",
+                IsActive = true
+            });
+            await db.SaveChangesAsync();
+
+            // 1. Luồng Chat với file: Groq bị bias bởi KNOWN CATEGORIES nên trả "category": "IT" dù title & nội dung là Lịch sử
+            var chatGroq = new QueuedFakeGroqChatClient(new[]
+            {
+                JsonSerializer.Serialize(new
+                {
+                    intent = "create_exam",
+                    title = "Đề thi Lịch sử Việt Nam",
+                    category = "IT",
+                    level = "Trung cấp",
+                    timeLimit = 30,
+                    questions = new[]
+                    {
+                        new
+                        {
+                            text = "Chiến dịch Điện Biên Phủ kết thúc thắng lợi vào ngày tháng năm nào?",
+                            type = "Multiple Choice",
+                            level = "Trung cấp",
+                            options = new[] { "7/5/1954", "19/8/1945", "30/4/1975", "2/9/1945" },
+                            answer = "A",
+                            imageKey = (string?)null
+                        },
+                        new
+                        {
+                            text = "Cách mạng tháng Tám năm 1945 diễn ra trong bối cảnh kháng chiến chống thực dân Pháp và phát xít Nhật như thế nào?",
+                            type = "Multiple Choice",
+                            level = "Trung cấp",
+                            options = new[] { "Tổng khởi nghĩa giành chính quyền", "Hiệp định Giơ-ne-vơ", "Chiến tranh lạnh", "Triều đại nhà Nguyễn" },
+                            answer = "A",
+                            imageKey = (string?)null
+                        }
+                    },
+                    message = "Đã soạn xong đề thi Lịch sử."
+                })
+            });
+            var chatController = CreateChatbotController(db, chatGroq);
+            var chatRes = await chatController.Ask(new ChatRequest
+            {
+                Message = "Tạo đề thi từ tài liệu đính kèm.",
+                FileName = "de-on-tap-lich-su.pdf",
+                FileContent = "Đề ôn tập Lịch sử Việt Nam: Cách mạng tháng Tám, Chiến dịch Điện Biên Phủ, kháng chiến chống thực dân Pháp."
+            });
+            var chatPayload = ToJsonElement(Assert.IsType<OkObjectResult>(chatRes).Value);
+            Assert.Equal("Lịch sử", chatPayload.GetProperty("category").GetString());
+
+            // 2. Luồng Vision AI (ImportFileDraft): AI phân loại bị ép trả "IT" + câu cũ trong kho bị gán nhầm "IT" -> vẫn phải nhận đúng "Lịch sử"
+            var visionGroq = new QueuedFakeGroqChatClient(new[] { "{\"category\": \"IT\"}" });
+            var visionController = CreateChatbotController(db, visionGroq);
+            var visionRes = await visionController.ImportFileDraft(new ImportFileDraftRequest
+            {
+                FileName = "de-on-tap-lich-su.pdf",
+                Title = "Đề ôn tập Lịch sử",
+                Category = null,
+                Questions = new List<ImportFileQuestionItem>
+                {
+                    new()
+                    {
+                        Text = "Chiến dịch Điện Biên Phủ kết thúc thắng lợi vào ngày tháng năm nào?",
+                        Options = new List<string> { "7/5/1954", "19/8/1945", "30/4/1975", "2/9/1945" },
+                        Answer = "A"
+                    },
+                    new()
+                    {
+                        Text = "Hiệp định Giơ-ne-vơ năm 1954 chấm dứt cuộc kháng chiến chống thực dân Pháp ở Đông Dương đúng không?",
+                        Options = new List<string> { "Đúng", "Sai" },
+                        Answer = "A"
+                    }
+                }
+            });
+            var visionPayload = ToJsonElement(Assert.IsType<OkObjectResult>(visionRes).Value);
+            Assert.Equal("Lịch sử", visionPayload.GetProperty("category").GetString());
+        }
     }
 }
