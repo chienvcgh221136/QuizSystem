@@ -52,8 +52,12 @@ namespace QuizApi.Controllers
                     return BadRequest(new { message = "Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu." });
                 }
 
-                // Tìm user theo Username trước
-                var user = await _context.Users.FirstOrDefaultAsync(u => u.Username == username);
+                // Tìm user theo Username trước và đối chiếu chính xác chữ hoa/chữ thường
+                // (SQL Server mặc định dùng collation không phân biệt hoa/thường)
+                var matchingUsers = await _context.Users
+                    .Where(u => u.Username == username)
+                    .ToListAsync();
+                var user = matchingUsers.FirstOrDefault(u => string.Equals(u.Username, username, StringComparison.Ordinal));
 
                 if (user == null)
                 {

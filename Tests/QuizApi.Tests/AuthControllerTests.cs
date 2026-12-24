@@ -30,16 +30,18 @@ namespace QuizApi.Tests
         private const string TestJwtIssuer = "QuizApiTest";
         private const string TestJwtAudience = "QuizAppTestUsers";
 
-        private static SqliteConnection CreateUsersConnection()
+        private static SqliteConnection CreateUsersConnection(bool caseInsensitiveUsername = false)
         {
             var connection = new SqliteConnection("DataSource=:memory:");
             connection.Open();
 
+            var usernameCollation = caseInsensitiveUsername ? "COLLATE NOCASE " : string.Empty;
+
             using var cmd = connection.CreateCommand();
-            cmd.CommandText = @"
+            cmd.CommandText = $@"
                 CREATE TABLE Users (
                     UserId INTEGER PRIMARY KEY AUTOINCREMENT,
-                    Username TEXT NULL UNIQUE,
+                    Username TEXT NULL {usernameCollation}UNIQUE,
                     PasswordHash TEXT NULL,
                     FullName TEXT NULL,
                     Email TEXT NULL,
@@ -348,6 +350,77 @@ namespace QuizApi.Tests
             Assert.False(string.IsNullOrWhiteSpace(jti1));
             Assert.False(string.IsNullOrWhiteSpace(jti2));
             Assert.NotEqual(jti1, jti2);
+        }
+
+        [Theory]
+        [Trait("Category", "Unit")]
+        [InlineData("alice01")]
+        [InlineData("ALICE01")]
+        [InlineData("aLiCe01")]
+        public async Task Login_WithDifferentUsernameCasingOnCaseInsensitiveDb_ReturnsUnauthorized(string inputUsername)
+        {
+            await using var conn = CreateUsersConnection(caseInsensitiveUsername: true);
+            await using var db = CreateContext(conn);
+
+            db.Users.Add(new User
+            {
+                Username = "Alice01",
+                PasswordHash = BCrypt.Net.BCrypt.HashPassword("Secret@123"),
+                FullName = "Alice Nguyen",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+
+            var controller = new AuthController(db, BuildJwtConfig(), NullLogger<AuthController>.Instance);
+
+            var wrongCaseResult = await controller.Login(new LoginRequest
+            {
+                Username = inputUsername,
+                Password = "Secret@123"
+            });
+
+            Assert.IsType<UnauthorizedObjectResult>(wrongCaseResult);
+
+            var exactCaseResult = await controller.Login(new LoginRequest
+            {
+                Username = "Alice01",
+                Password = "Secret@123"
+            });
+
+            Assert.IsType<OkObjectResult>(exactCaseResult);
+        }
+
+        [Theory]
+        [Trait("Category", "Unit")]
+        [InlineData("secret@123")]
+        [InlineData("SECRET@123")]
+        public async Task Login_WithDifferentPasswordCasing_ReturnsUnauthorized(string inputPassword)
+        {
+            await using var conn = CreateUsersConnection(caseInsensitiveUsername: true);
+            await using var db = CreateContext(conn);
+
+            db.Users.Add(new User
+            {
+                Username = "Alice01",
+                PasswordHash = BCrypt.Net.BCrypt.HashPassword("Secret@123"),
+                FullName = "Alice Nguyen",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+
+            var controller = new AuthController(db, BuildJwtConfig(), NullLogger<AuthController>.Instance);
+
+            var result = await controller.Login(new LoginRequest
+            {
+                Username = "Alice01",
+                Password = inputPassword
+            });
+
+            Assert.IsType<UnauthorizedObjectResult>(result);
         }
     }
 }
