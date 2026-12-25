@@ -260,8 +260,20 @@ namespace QuizApi.Tests
         {
             using var conn = CreateConnection();
             await using var db = CreateContext(conn);
+            var student = new User
+            {
+                Username = "student1",
+                PasswordHash = "hash",
+                FullName = "Student 1",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+            await db.SaveChangesAsync();
+
             var groq = new FakeGroqChatClient();
-            var controller = CreateController(db, groq, 1, "student1");
+            var controller = CreateController(db, groq, student.UserId, student.Username);
 
             var emptyResult = await controller.Tutor(new ChatRequest { Message = "   " });
             Assert.IsType<BadRequestObjectResult>(emptyResult);
@@ -782,7 +794,7 @@ namespace QuizApi.Tests
                 Assert.Single(fakeTutor.Calls);
                 Assert.StartsWith("data:image/png;base64,", fakeTutor.Calls[0].ImageDataUrl);
 
-                // Path traversal phải bị từ chối (ImageDataUrl == null, fallback text)
+                // Path traversal / ảnh lỗi phải bị từ chối rõ ràng với 422 QUESTION_IMAGE_UNAVAILABLE (0 gọi LLM)
                 var groqFallback = new FakeGroqChatClient { ResponseToReturn = "Không thấy ảnh." };
                 var controllerTraversal = CreateController(
                     db,
@@ -798,10 +810,12 @@ namespace QuizApi.Tests
                     ResultId = er.ResultId,
                     QuestionOrder = 2
                 });
-                Assert.IsType<OkObjectResult>(res2);
-                Assert.Single(fakeTutor.Calls); // không gọi Vision vì imageDataUrl = null
-                Assert.Single(groqFallback.CapturedCalls);
-                Assert.Contains("ảnh chưa được truyền vào mô hình", groqFallback.CapturedCalls[0].SystemPrompt);
+                var objRes2 = Assert.IsType<ObjectResult>(res2);
+                Assert.Equal(StatusCodes.Status422UnprocessableEntity, objRes2.StatusCode);
+                var payloadJson = JsonSerializer.Serialize(objRes2.Value);
+                Assert.Contains(WrongQuestionService.QuestionImageUnavailableCode, payloadJson);
+                Assert.Single(fakeTutor.Calls); // không gọi Vision thêm lần nữa
+                Assert.Empty(groqFallback.CapturedCalls); // không gọi LLM text fallback khi ảnh lỗi
             }
             finally
             {
@@ -918,15 +932,18 @@ namespace QuizApi.Tests
             Assert.Equal("Chào gia sư", call.History[0].UserMessage);
 
             Assert.Contains($"[CARD_EXAM|{unattemptedExam.ExamId}|Đề Toán Mới|Toán]", call.SystemPrompt);
-            Assert.Contains($"[CARD_EXAM|{inProgressExam.ExamId}|Đề SQL Đang Thi|SQL]", call.SystemPrompt);
+            Assert.DoesNotContain("[ĐỀ THI ĐANG LÀM DỞ]", call.SystemPrompt);
+            Assert.DoesNotContain($"[CARD_EXAM|{inProgressExam.ExamId}|Đề SQL Đang Thi|SQL]", call.SystemPrompt);
             Assert.Contains("Đề C# / Phần 1", call.SystemPrompt);
             Assert.DoesNotContain("Ví dụ: [Tên đề thi](/user/exams?examId=1)", call.SystemPrompt);
 
             var savedTutorMsg = await db.ChatMessages
                 .OrderByDescending(m => m.MessageId)
                 .FirstAsync();
-            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.IsInSession(savedTutorMsg.Metadata, ChatbotController.TutorChatMetadata));
-            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.ParseOrLegacy(savedTutorMsg.Metadata, ChatbotController.TutorChatMetadata).IsComplete);
+            Assert.NotNull(savedTutorMsg.ConversationId);
+            var expectedPrefix = QuizApi.Services.Tutor.TutorConversationService.BuildSessionPrefix(savedTutorMsg.ConversationId!.Value);
+            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.IsInSession(savedTutorMsg.Metadata, expectedPrefix));
+            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.ParseOrLegacy(savedTutorMsg.Metadata, expectedPrefix).IsComplete);
         }
 
         [Fact]
@@ -934,6 +951,18 @@ namespace QuizApi.Tests
         {
             using var conn = CreateConnection();
             await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "student_hist",
+                PasswordHash = "hash",
+                FullName = "Student Hist",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+            await db.SaveChangesAsync();
 
             db.ChatMessages.AddRange(
                 new ChatMessage
@@ -962,7 +991,7 @@ namespace QuizApi.Tests
                 });
             await db.SaveChangesAsync();
 
-            var controller = CreateController(db, new FakeGroqChatClient(), 1, "student_hist");
+            var controller = CreateController(db, new FakeGroqChatClient(), student.UserId, student.Username);
             var actionResult = await controller.GetTutorHistory();
             var ok = Assert.IsType<OkObjectResult>(actionResult);
 
@@ -1024,8 +1053,10 @@ namespace QuizApi.Tests
             var saved = await db.ChatMessages.SingleAsync();
             Assert.Equal("Chào AI", saved.UserMessage);
             Assert.Equal("Xin chào bạn!", saved.AiResponse);
-            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.IsInSession(saved.Metadata, ChatbotController.TutorChatMetadata));
-            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.ParseOrLegacy(saved.Metadata, ChatbotController.TutorChatMetadata).IsComplete);
+            Assert.NotNull(saved.ConversationId);
+            var expectedPrefix = QuizApi.Services.Tutor.TutorConversationService.BuildSessionPrefix(saved.ConversationId!.Value);
+            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.IsInSession(saved.Metadata, expectedPrefix));
+            Assert.True(QuizApi.Services.Tutor.TutorMessageMetadata.ParseOrLegacy(saved.Metadata, expectedPrefix).IsComplete);
         }
 
         [Fact]
@@ -1033,6 +1064,18 @@ namespace QuizApi.Tests
         {
             using var conn = CreateConnection();
             await using var db = CreateContext(conn);
+
+            var adminUser = new User
+            {
+                Username = "admin_user",
+                PasswordHash = "hash",
+                FullName = "Admin User",
+                Role = "Admin",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(adminUser);
+            await db.SaveChangesAsync();
 
             db.ChatMessages.AddRange(
                 new ChatMessage
@@ -1053,7 +1096,7 @@ namespace QuizApi.Tests
                 });
             await db.SaveChangesAsync();
 
-            var controller = CreateController(db, new FakeGroqChatClient(), 1, "admin_user", "Admin");
+            var controller = CreateController(db, new FakeGroqChatClient(), adminUser.UserId, adminUser.Username, "Admin");
             var res = await controller.ClearHistory("tutor");
             Assert.IsType<OkObjectResult>(res);
 
@@ -1063,7 +1106,7 @@ namespace QuizApi.Tests
         }
 
         [Fact]
-        public async Task TutorSession_IsolatedPerLoginJti_StartsFreshOnNewLogin()
+        public async Task TutorSession_PersistsAcrossNewLoginJti_ByUserId()
         {
             using var conn = CreateConnection();
             await using var db = CreateContext(conn);
@@ -1080,7 +1123,7 @@ namespace QuizApi.Tests
             db.Users.Add(student);
             await db.SaveChangesAsync();
 
-            // Login session 1: user chats with tutor
+            // Login session 1 (jti-1): học viên chat với Gia sư AI
             var groq1 = new FakeGroqChatClient { ResponseToReturn = "Trả lời phiên 1" };
             var ctrlSession1 = CreateController(db, groq1, student.UserId, student.Username, jti: "login-jti-1");
             Assert.IsType<OkObjectResult>(await ctrlSession1.Tutor(new ChatRequest { Message = "Câu hỏi phiên 1" }));
@@ -1091,28 +1134,28 @@ namespace QuizApi.Tests
                 Assert.Equal(2, doc1.RootElement.GetProperty("messages").GetArrayLength());
             }
 
-            // Login session 2 (same user logs in again with new jti): history is empty & AI gets no prior session messages
+            // Login session 2 (cùng UserId đăng nhập lại với JWT jti mới): VẪN GIỮ NGUYÊN lịch sử & ngữ cảnh LLM
             var groq2 = new FakeGroqChatClient { ResponseToReturn = "Trả lời phiên 2" };
             var ctrlSession2 = CreateController(db, groq2, student.UserId, student.Username, jti: "login-jti-2");
 
             var hist2BeforeRes = Assert.IsType<OkObjectResult>(await ctrlSession2.GetTutorHistory());
             using (var doc2Before = JsonDocument.Parse(JsonSerializer.Serialize(hist2BeforeRes.Value)))
             {
-                Assert.Equal(0, doc2Before.RootElement.GetProperty("messages").GetArrayLength());
+                Assert.Equal(2, doc2Before.RootElement.GetProperty("messages").GetArrayLength());
             }
 
             Assert.IsType<OkObjectResult>(await ctrlSession2.Tutor(new ChatRequest { Message = "Câu hỏi phiên 2" }));
-            Assert.Empty(groq2.CapturedCalls.Single().History);
+            Assert.Single(groq2.CapturedCalls.Single().History);
+            Assert.Equal("Câu hỏi phiên 1", groq2.CapturedCalls.Single().History[0].UserMessage);
 
-            // Clearing session 2 does not delete session 1's stored record, and session 2 becomes empty
+            // ClearHistory("tutor") xóa hội thoại hiện hành của UserId
             Assert.IsType<OkObjectResult>(await ctrlSession2.ClearHistory("tutor"));
             var hist2AfterClearRes = Assert.IsType<OkObjectResult>(await ctrlSession2.GetTutorHistory());
             using (var doc2After = JsonDocument.Parse(JsonSerializer.Serialize(hist2AfterClearRes.Value)))
             {
                 Assert.Equal(0, doc2After.RootElement.GetProperty("messages").GetArrayLength());
             }
-            var remaining = await db.ChatMessages.SingleAsync();
-            Assert.Equal("Câu hỏi phiên 1", remaining.UserMessage);
+            Assert.Empty(await db.ChatMessages.ToListAsync());
         }
 
         [Fact]

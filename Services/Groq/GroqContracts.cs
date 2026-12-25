@@ -30,10 +30,18 @@ namespace QuizApi.Services
         int TotalTokens,
         int? ReasoningTokens);
 
+    public enum AiRoutingPreference
+    {
+        Default = 0,     // Groq -> Gemini fallback (Admin & mặc định hiện tại)
+        GeminiFirst = 1, // Gemini -> Groq fallback
+        GeminiOnly = 2   // Chỉ dùng Gemini (bảo toàn 100% 1.000 OTPM Groq Vision cho Admin)
+    }
+
     public sealed record GroqRequestOptions(
         int? MaxTokens = null,
         string? ReasoningEffort = null,
-        bool? IncludeReasoning = null);
+        bool? IncludeReasoning = null,
+        AiRoutingPreference RoutingPreference = AiRoutingPreference.Default);
 
     public sealed record GroqCompletionResult(
         string Content,

@@ -1029,10 +1029,10 @@ namespace QuizApi.Tests
             Assert.Single(fakeGroq.CapturedCalls);
         }
 
-        // Image prompt check
+        // Image failure check (Pha 4A requirement: broken/missing image returns 422 QUESTION_IMAGE_UNAVAILABLE, 0 LLM call)
         [Fact]
         [Trait("Category", "Unit")]
-        public async Task AskAi_WhenImageUrlPresent_InstructsAiNotToInferUnseenImageDetails()
+        public async Task AskAi_WhenImageUrlPresentButCannotBeLoaded_Returns422AndDoesNotCallLlm()
         {
             using var conn = SqliteQuizTestFixture.CreateInitializedConnection();
             await using var db = SqliteQuizTestFixture.CreateDbContext(conn);
@@ -1047,17 +1047,9 @@ namespace QuizApi.Tests
 
             var outcome = await service.AskAiWrongQuestionAsync(userId: 1, questionId: 200);
 
-            Assert.Equal(200, outcome.StatusCode);
-            Assert.Single(fakeGroq.CapturedCalls);
-
-            var call = fakeGroq.CapturedCalls[0];
-            Assert.Contains("KHÔNG được truyền trực tiếp vào mô hình", call.SystemPrompt);
-            Assert.Contains("không tự suy diễn nội dung hình ảnh", call.SystemPrompt, StringComparison.OrdinalIgnoreCase);
-
-            var json = ExtractJsonFromUserPrompt(call.UserPrompt);
-            using var doc = JsonDocument.Parse(json);
-            Assert.True(doc.RootElement.GetProperty("hasImage").GetBoolean());
-            Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("imageNotice").GetString()));
+            Assert.Equal(422, outcome.StatusCode);
+            Assert.Equal(WrongQuestionService.QuestionImageUnavailableCode, outcome.Code);
+            Assert.Empty(fakeGroq.CapturedCalls);
         }
     }
 }

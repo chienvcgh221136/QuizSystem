@@ -17,6 +17,7 @@ namespace QuizApi.Models
         public DbSet<UserAnswer> UserAnswers { get; set; }
         public DbSet<ExamSnapshotQuestion> ExamSnapshotQuestions { get; set; }
         public DbSet<ChatMessage> ChatMessages { get; set; }
+        public DbSet<TutorConversation> TutorConversations { get; set; }
         public DbSet<Notification> Notifications { get; set; }
         public DbSet<WrongQuestionProgress> WrongQuestionProgress { get; set; }
         public DbSet<RevokedToken> RevokedTokens { get; set; }
@@ -502,9 +503,40 @@ namespace QuizApi.Models
                     .IsUnique();
             });
 
+            modelBuilder.Entity<TutorConversation>(entity =>
+            {
+                entity.ToTable("TutorConversations");
+                entity.HasKey(c => c.ConversationId);
+                entity.Property(c => c.ConversationId).ValueGeneratedOnAdd();
+                entity.Property(c => c.UserId).IsRequired().HasColumnType("int");
+                entity.Property(c => c.Title)
+                    .IsRequired()
+                    .HasMaxLength(160)
+                    .HasColumnType("nvarchar(160)")
+                    .HasDefaultValueSql("(N'Hội thoại mới')");
+                entity.Property(c => c.CreatedAt)
+                    .IsRequired()
+                    .HasColumnType("datetime2")
+                    .HasDefaultValueSql("(getdate())");
+                entity.Property(c => c.UpdatedAt)
+                    .IsRequired()
+                    .HasColumnType("datetime2")
+                    .HasDefaultValueSql("(getdate())");
+
+                entity.HasOne<User>()
+                    .WithMany()
+                    .HasForeignKey(c => c.UserId)
+                    .HasConstraintName("FK_TutorConversations_Users_UserId")
+                    .OnDelete(DeleteBehavior.NoAction);
+
+                entity.HasIndex(c => new { c.UserId, c.UpdatedAt }, "IX_TutorConversations_UserId_UpdatedAt");
+            });
+
             modelBuilder.Entity<ChatMessage>(entity =>
             {
-                entity.ToTable("ChatMessages");
+                entity.ToTable("ChatMessages", tb => tb.HasCheckConstraint(
+                    "CK_ChatMessages_Feedback",
+                    "[Feedback] IS NULL OR [Feedback] = 1 OR [Feedback] = -1"));
                 entity.HasKey(m => m.MessageId);
                 entity.Property(m => m.MessageId).ValueGeneratedOnAdd();
                 entity.Property(m => m.Username).IsRequired().HasColumnType("nvarchar(max)");
@@ -512,6 +544,17 @@ namespace QuizApi.Models
                 entity.Property(m => m.AiResponse).IsRequired().HasColumnType("nvarchar(max)");
                 entity.Property(m => m.SentAt).IsRequired().HasColumnType("datetime2").HasDefaultValueSql("(getdate())");
                 entity.Property(m => m.Metadata).HasColumnType("nvarchar(max)");
+                entity.Property(m => m.ConversationId).HasColumnType("int");
+                entity.Property(m => m.Feedback).HasColumnType("smallint");
+
+                entity.HasOne<TutorConversation>()
+                    .WithMany()
+                    .HasForeignKey(m => m.ConversationId)
+                    .HasConstraintName("FK_ChatMessages_TutorConversations_ConversationId")
+                    .OnDelete(DeleteBehavior.NoAction);
+
+                entity.HasIndex(m => new { m.ConversationId, m.SentAt, m.MessageId }, "IX_ChatMessages_ConversationId_SentAt")
+                    .HasFilter("[ConversationId] IS NOT NULL");
             });
 
             modelBuilder.Entity<Notification>(entity =>

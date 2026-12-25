@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using QuizApi.Models;
 using QuizApi.Services;
+using QuizApi.Services.Tutor;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -25,12 +26,14 @@ namespace QuizApi.Controllers
         private readonly WrongQuestionService _wrongQuestionService;
         private readonly ILogger<ExamResultsController> _logger;
         private readonly ExamSessionFinalizationService _finalizationService;
+        private readonly TutorSecurityGuard _tutorSecurityGuard;
+        private readonly ActiveUserAiRegistry? _activeUserAiRegistry;
 
         public ExamResultsController(
             QuizDbContext context,
             WrongQuestionService wrongQuestionService,
             ILogger<ExamResultsController> logger)
-            : this(context, wrongQuestionService, logger, null)
+            : this(context, wrongQuestionService, logger, null, null, null)
         {
         }
 
@@ -39,13 +42,18 @@ namespace QuizApi.Controllers
             QuizDbContext context,
             WrongQuestionService wrongQuestionService,
             ILogger<ExamResultsController> logger,
-            ExamSessionFinalizationService? finalizationService = null)
+            ExamSessionFinalizationService? finalizationService = null,
+            TutorSecurityGuard? tutorSecurityGuard = null,
+            ActiveUserAiRegistry? activeUserAiRegistry = null)
         {
             _context = context;
             _wrongQuestionService = wrongQuestionService;
             _logger = logger;
             _finalizationService = finalizationService
                 ?? new ExamSessionFinalizationService(context, wrongQuestionService, NullLogger<ExamSessionFinalizationService>.Instance);
+            _activeUserAiRegistry = activeUserAiRegistry;
+            _tutorSecurityGuard = tutorSecurityGuard
+                ?? new TutorSecurityGuard(context, _finalizationService, _activeUserAiRegistry, NullLogger<TutorSecurityGuard>.Instance);
         }
 
         private bool TryGetCurrentUserId(out int userId)
@@ -529,6 +537,7 @@ namespace QuizApi.Controllers
                     {
                         if (existing.SnapshotVersion == 1)
                         {
+                            _activeUserAiRegistry?.CancelAllForUser(userId, existing.ResultId, existing.ExamId);
                             return await LoadExistingSnapshotSessionAsync(
                                 existing, exam, resumed: true, "Bạn đang làm dở bài này.");
                         }
@@ -614,7 +623,24 @@ namespace QuizApi.Controllers
                 using var transaction = await _context.Database.BeginTransactionAsync();
                 try
                 {
-                    // Khóa dòng Exam bằng UPDLOCK, HOLDLOCK (thứ tự khóa Exams -> QuestionBank) trước khi đọc câu hỏi & tạo snapshot
+                    // Lớp 1 chống TOCTOU: khóa cổng theo UserId TRƯỚC ExamLockHelper.LockExamAsync để giữ thứ tự khóa cố định
+                    await using var userExamGateLock = await UserExamAiGateLock.AcquireAsync(
+                        _context,
+                        transaction,
+                        userId,
+                        UserExamAiGateLock.DefaultTimeoutMs);
+
+                    if (!userExamGateLock.Acquired)
+                    {
+                        await transaction.RollbackAsync();
+                        return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                        {
+                            message = "Hệ thống đang xử lý phiên thi của bạn. Vui lòng thử lại sau ít giây.",
+                            code = TutorSecurityGuard.AiProviderBusyCode
+                        });
+                    }
+
+                    // Khóa dòng Exam bằng UPDLOCK, HOLDLOCK (thứ tự khóa UserExamAiGate -> Exams -> QuestionBank) trước khi đọc câu hỏi & tạo snapshot
                     var lockedExam = await ExamLockHelper.LockExamAsync(_context, request.ExamId);
                     if (lockedExam == null)
                     {
@@ -856,6 +882,9 @@ namespace QuizApi.Controllers
                     await _context.SaveChangesAsync();
                     await transaction.CommitAsync();
 
+                    // Lớp 2 chống TOCTOU: hủy ngay mọi lượt AI học viên đang chạy sau khi commit In_Progress
+                    _activeUserAiRegistry?.CancelAllForUser(userId, result.ResultId, exam.ExamId);
+
                     var responseDtos = persistedSnapshots.Select(s => new ExamSessionQuestionDto
                     {
                         QuestionId = s.QuestionId,
@@ -897,6 +926,7 @@ namespace QuizApi.Controllers
                     {
                         if (concurrent.SnapshotVersion == 1)
                         {
+                            _activeUserAiRegistry?.CancelAllForUser(userId, concurrent.ResultId, concurrent.ExamId);
                             return await LoadExistingSnapshotSessionAsync(
                                 concurrent, exam, resumed: true, "Bạn đang làm dở bài này.");
                         }
@@ -2190,10 +2220,25 @@ namespace QuizApi.Controllers
             int questionId,
             CancellationToken cancellationToken)
         {
+            ActiveUserAiTurn? activeTurn = null;
             try
             {
-                if (!TryGetCurrentUserId(out int userId))
-                    return Unauthorized(new { message = "Thông tin xác thực không hợp lệ." });
+                var access = await _tutorSecurityGuard.ValidateStudentAiAccessAsync(
+                    User,
+                    blockWhenExamInProgress: true,
+                    ct: cancellationToken,
+                    registerActiveTurn: true);
+
+                if (!access.Allowed || !access.UserId.HasValue)
+                {
+                    var payload = TutorSecurityGuard.BuildErrorPayload(access);
+                    return access.HttpStatusCode == StatusCodes.Status401Unauthorized
+                        ? Unauthorized(payload)
+                        : StatusCode(access.HttpStatusCode, payload);
+                }
+
+                activeTurn = access.ActiveTurn;
+                int userId = access.UserId.Value;
 
                 if (questionId <= 0)
                 {
@@ -2204,10 +2249,39 @@ namespace QuizApi.Controllers
                     });
                 }
 
-                var userRole = User.FindFirst(ClaimTypes.Role)?.Value;
+                if (activeTurn?.InterruptedByExam == true)
+                {
+                    return StatusCode(
+                        StatusCodes.Status403Forbidden,
+                        TutorSecurityGuard.BuildExamInterruptedPayload(activeTurn.InterruptResultId, activeTurn.InterruptExamId));
+                }
+
+                var userRole = access.IsAdmin ? "Admin" : "User";
                 var correlationId = Request.Headers["X-Correlation-Id"].FirstOrDefault();
+                using var linkedCts = activeTurn != null
+                    ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, activeTurn.Token)
+                    : null;
+                var effectiveCt = linkedCts?.Token ?? cancellationToken;
+
                 var outcome = await _wrongQuestionService.AskAiWrongQuestionAsync(
-                    userId, questionId, cancellationToken, userRole, correlationId);
+                    userId, questionId, effectiveCt, userRole, correlationId);
+
+                if (activeTurn?.InterruptedByExam == true)
+                {
+                    return StatusCode(
+                        StatusCodes.Status403Forbidden,
+                        TutorSecurityGuard.BuildExamInterruptedPayload(activeTurn.InterruptResultId, activeTurn.InterruptExamId));
+                }
+
+                // Chốt kiểm tra DB cuối trước khi trả 200 OK (chống đua micro-second với StartExam)
+                if (outcome.StatusCode == 200)
+                {
+                    var finalCheck = await _tutorSecurityGuard.CheckActiveInProgressFinalAsync(userId, cancellationToken);
+                    if (!finalCheck.Allowed)
+                    {
+                        return StatusCode(finalCheck.HttpStatusCode, TutorSecurityGuard.BuildErrorPayload(finalCheck));
+                    }
+                }
 
                 if (outcome.RetryAfterSeconds.HasValue)
                 {
@@ -2227,6 +2301,12 @@ namespace QuizApi.Controllers
                     _ => StatusCode(500, new { message = outcome.Message, code = outcome.Code })
                 };
             }
+            catch (OperationCanceledException) when (activeTurn?.InterruptedByExam == true)
+            {
+                return StatusCode(
+                    StatusCodes.Status403Forbidden,
+                    TutorSecurityGuard.BuildExamInterruptedPayload(activeTurn.InterruptResultId, activeTurn.InterruptExamId));
+            }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 return new EmptyResult();
@@ -2239,6 +2319,10 @@ namespace QuizApi.Controllers
                     message = "Đã xảy ra lỗi hệ thống. Vui lòng thử lại sau.",
                     code = "INTERNAL_SERVER_ERROR"
                 });
+            }
+            finally
+            {
+                activeTurn?.Dispose();
             }
         }
     }

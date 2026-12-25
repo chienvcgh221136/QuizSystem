@@ -85,10 +85,12 @@ namespace QuizApi.Services
             GroqRequestOptions? options = null,
             CancellationToken cancellationToken = default)
         {
-            var plan = BuildCandidatePlan(isVision: false);
+            var routingPreference = options?.RoutingPreference ?? AiRoutingPreference.Default;
+            var plan = BuildCandidatePlan(isVision: false, routingPreference);
             return ExecuteNonStreamPlanAsync(
                 plan,
                 isVision: false,
+                routingPreference: routingPreference,
                 maxLocalAttempts: _options.MaxSingleTurnProviderAttempts,
                 invokeAsync: (provider, model, ct) => provider == AiProviderKind.Groq
                     ? _groqService.ChatWithSpecificModelAsync(model, systemPrompt, history, userMessage, options, ct)
@@ -111,10 +113,12 @@ namespace QuizApi.Services
             GroqRequestOptions? options = null,
             CancellationToken cancellationToken = default)
         {
-            var plan = BuildCandidatePlan(isVision: true);
+            var routingPreference = options?.RoutingPreference ?? AiRoutingPreference.Default;
+            var plan = BuildCandidatePlan(isVision: true, routingPreference);
             return ExecuteNonStreamPlanAsync(
                 plan,
                 isVision: true,
+                routingPreference: routingPreference,
                 maxLocalAttempts: _options.MaxChunkProviderAttempts,
                 invokeAsync: (provider, model, ct) => provider == AiProviderKind.Groq
                     ? _groqService.ChatWithVisionSpecificModelAsync(model, systemPrompt, base64JpegImages, options, ct)
@@ -155,7 +159,8 @@ namespace QuizApi.Services
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
             bool isVision = !string.IsNullOrWhiteSpace(imageDataUrl);
-            var plan = BuildCandidatePlan(isVision);
+            var routingPreference = options?.RoutingPreference ?? AiRoutingPreference.Default;
+            var plan = BuildCandidatePlan(isVision, routingPreference);
             var execContext = AiExecutionScope.Current;
 
             int localAttempts = 0;
@@ -373,16 +378,13 @@ namespace QuizApi.Services
                 yield break;
             }
 
-            throw lastException ?? new GroqApiException(
-                HttpStatusCode.ServiceUnavailable,
-                GroqFailureKind.UpstreamError,
-                "AI_SERVICE_UNAVAILABLE",
-                "Tất cả nhà cung cấp AI (Groq & Gemini) hiện đều không khả dụng.");
+            throw lastException ?? BuildEmptyPlanOrUnavailableException(routingPreference);
         }
 
         private async Task<GroqCompletionResult> ExecuteNonStreamPlanAsync(
             List<(AiProviderKind Provider, string Model)> plan,
             bool isVision,
+            AiRoutingPreference routingPreference,
             int maxLocalAttempts,
             Func<AiProviderKind, string, CancellationToken, Task<GroqCompletionResult>> invokeAsync,
             CancellationToken cancellationToken)
@@ -530,17 +532,67 @@ namespace QuizApi.Services
                 return lastTruncatedOrEmpty;
             }
 
-            throw lastException ?? new GroqApiException(
+            throw lastException ?? BuildEmptyPlanOrUnavailableException(routingPreference);
+        }
+
+        private GroqApiException BuildEmptyPlanOrUnavailableException(AiRoutingPreference routingPreference)
+        {
+            if (routingPreference == AiRoutingPreference.GeminiOnly && !_geminiService.IsEnabled)
+            {
+                return new GroqApiException(
+                    HttpStatusCode.ServiceUnavailable,
+                    GroqFailureKind.AuthError,
+                    "GEMINI_DISABLED",
+                    "Gemini Vision hiện chưa được cấu hình (thiếu GEMINI_API_KEY).");
+            }
+
+            return new GroqApiException(
                 HttpStatusCode.ServiceUnavailable,
                 GroqFailureKind.UpstreamError,
                 "AI_SERVICE_UNAVAILABLE",
-                "Tất cả nhà cung cấp AI (Groq & Gemini) hiện đều không khả dụng.");
+                routingPreference == AiRoutingPreference.GeminiOnly
+                    ? "Dịch vụ Gemini AI hiện không khả dụng."
+                    : "Tất cả nhà cung cấp AI (Groq & Gemini) hiện đều không khả dụng.");
         }
 
-        private List<(AiProviderKind Provider, string Model)> BuildCandidatePlan(bool isVision)
+        private List<(AiProviderKind Provider, string Model)> BuildCandidatePlan(
+            bool isVision,
+            AiRoutingPreference routingPreference = AiRoutingPreference.Default)
         {
             var plan = new List<(AiProviderKind, string)>();
             var groqModels = isVision ? _groqService.VisionCandidateModels : _groqService.TextCandidateModels;
+            var geminiModels = isVision ? _geminiService.VisionCandidateModels : _geminiService.TextCandidateModels;
+
+            if (routingPreference == AiRoutingPreference.GeminiOnly)
+            {
+                if (_geminiService.IsEnabled)
+                {
+                    foreach (var m in geminiModels)
+                    {
+                        plan.Add((AiProviderKind.Gemini, m));
+                    }
+                }
+                var geminiCap = Math.Max(1, _options.MaxModelsPerChunk);
+                return plan.Count > geminiCap ? plan.Take(geminiCap).ToList() : plan;
+            }
+
+            if (routingPreference == AiRoutingPreference.GeminiFirst)
+            {
+                if (_geminiService.IsEnabled)
+                {
+                    foreach (var m in geminiModels)
+                    {
+                        plan.Add((AiProviderKind.Gemini, m));
+                    }
+                }
+                foreach (var m in groqModels)
+                {
+                    plan.Add((AiProviderKind.Groq, m));
+                }
+                var firstCap = Math.Max(1, _options.MaxModelsPerChunk);
+                return plan.Count > firstCap ? plan.Take(firstCap).ToList() : plan;
+            }
+
             foreach (var m in groqModels)
             {
                 plan.Add((AiProviderKind.Groq, m));
@@ -548,7 +600,6 @@ namespace QuizApi.Services
 
             if (_geminiService.IsEnabled)
             {
-                var geminiModels = isVision ? _geminiService.VisionCandidateModels : _geminiService.TextCandidateModels;
                 foreach (var m in geminiModels)
                 {
                     plan.Add((AiProviderKind.Gemini, m));

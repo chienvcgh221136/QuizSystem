@@ -3,6 +3,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Unicode;
+using QuizApi.Models;
 
 namespace QuizApi.Services.Tutor
 {
@@ -75,6 +76,19 @@ namespace QuizApi.Services.Tutor
         [JsonPropertyName("imgSrc")]
         public string? ImageSource { get; set; }
 
+        /// <summary>
+        /// Cờ tương thích tiến cho các lượt bị bộ lọc nội dung/Prompt Guard chặn.
+        /// Khi true: ẩn khỏi GetTutorHistory và loại khỏi history gửi LLM.
+        /// </summary>
+        [JsonPropertyName("blocked")]
+        public bool IsBlocked { get; set; }
+
+        /// <summary>
+        /// Cờ đánh dấu câu trả lời được phục vụ từ Cache tầng 1 (0 lượt gọi LLM, 0 trừ quota ngày).
+        /// </summary>
+        [JsonPropertyName("cache")]
+        public bool FromCache { get; set; }
+
         [JsonIgnore]
         public bool IsComplete => string.Equals(Status, StatusComplete, StringComparison.OrdinalIgnoreCase);
 
@@ -91,8 +105,29 @@ namespace QuizApi.Services.Tutor
         public bool CanContinue()
         {
             return IsIncomplete
+                && !IsBlocked
                 && SuccessContinueCount < MaxContinueSuccessCount
                 && FailedContinueCount < MaxContinueFailureCount;
+        }
+
+        /// <summary>
+        /// Chuẩn hóa lọc lịch sử dùng chung cho mọi luồng gửi LLM của Gia sư AI:
+        /// chỉ giữ các lượt thuộc phiên hiện tại, đã hoàn tất (complete), không bị chặn (blocked=false),
+        /// và có đủ nội dung UserMessage + AiResponse.
+        /// </summary>
+        public static bool IsEligibleForLlmHistory(ChatMessage? message, string sessionMetadata)
+        {
+            if (message == null || string.IsNullOrEmpty(sessionMetadata))
+                return false;
+
+            if (!IsInSession(message.Metadata, sessionMetadata))
+                return false;
+
+            if (string.IsNullOrWhiteSpace(message.UserMessage) || string.IsNullOrWhiteSpace(message.AiResponse))
+                return false;
+
+            var meta = ParseOrLegacy(message.Metadata, sessionMetadata);
+            return meta.IsComplete && !meta.IsBlocked;
         }
 
         public static bool IsInSession(string? rawMetadata, string sessionMetadata)
@@ -154,7 +189,8 @@ namespace QuizApi.Services.Tutor
             FailedContinueCount = 0,
             IsContinuing = false,
             ContinueNonce = null,
-            ContinueStartedAtUtc = null
+            ContinueStartedAtUtc = null,
+            IsBlocked = false
         };
     }
 }

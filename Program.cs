@@ -134,6 +134,10 @@ builder.Services.AddHttpClient("GeminiClient", client =>
 {
     client.Timeout = TimeSpan.FromMinutes(5);
 });
+builder.Services.AddHttpClient(QuizApi.Services.Tutor.TutorPromptGuardService.HttpClientName, client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(5);
+});
 // HttpClient chuyên biệt cho khôi phục ảnh Cloudinary an toàn (chặn redirect + giới hạn timeout 10s)
 builder.Services.AddHttpClient(QuizApi.Controllers.ChatbotController.SafeImageHttpClientName, client =>
 {
@@ -171,6 +175,16 @@ builder.Services.AddScoped<QuizApi.Services.FileParserService>();
 builder.Services.AddScoped<QuizApi.Services.WrongQuestionService>();
 builder.Services.AddScoped<QuizApi.Services.ExamAssignmentSyncService>();
 builder.Services.AddScoped<QuizApi.Services.ExamSessionFinalizationService>();
+builder.Services.AddSingleton<QuizApi.Services.Tutor.ActiveUserAiRegistry>();
+builder.Services.AddSingleton<QuizApi.Services.Tutor.TutorLiveRunHub>();
+builder.Services.AddSingleton<QuizApi.Services.Tutor.TutorLayer1CacheService>();
+builder.Services.AddSingleton(sp => new QuizApi.Services.Tutor.TutorPromptGuardService(
+    sp.GetRequiredService<IHttpClientFactory>().CreateClient(QuizApi.Services.Tutor.TutorPromptGuardService.HttpClientName),
+    sp.GetRequiredService<IConfiguration>(),
+    sp.GetRequiredService<QuizApi.Services.AiResilienceOptions>()));
+builder.Services.AddScoped<QuizApi.Services.Tutor.TutorSecurityGuard>();
+builder.Services.AddScoped<QuizApi.Services.Tutor.TutorConversationService>();
+builder.Services.AddScoped<QuizApi.Services.Tutor.TutorTurnExecutor>();
 builder.Services.AddHostedService<QuizApi.Services.ExpiredExamSessionWorker>();
 builder.Services.AddScoped<QuizApi.Services.ExamAssistant.BankInventoryService>();
 builder.Services.AddScoped<QuizApi.Services.ExamAssistant.BankQuestionSelector>();
