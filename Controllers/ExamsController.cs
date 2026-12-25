@@ -2063,15 +2063,28 @@ namespace QuizApi.Controllers
                 var exam = await _context.Exams.AsNoTracking().FirstOrDefaultAsync(e => e.ExamId == id);
                 if (exam == null) return NotFound(new { message = "Không tìm thấy đề thi." });
 
-                var currentQuestionIds = await _context.ExamQuestions
+                var currentQuestions = await _context.ExamQuestions
+                    .AsNoTracking()
                     .Where(eq => eq.ExamId == id)
-                    .Select(eq => eq.QuestionId)
+                    .Join(
+                        _context.QuestionBank.AsNoTracking(),
+                        eq => eq.QuestionId,
+                        q => q.QuestionId,
+                        (eq, q) => q)
                     .ToListAsync();
 
-                // Load candidate questions (exclude ones already in the exam)
+                var currentQuestionIds = currentQuestions.Select(q => q.QuestionId).ToHashSet();
+                var currentDuplicateIndex = new QuestionDuplicateIndex<int>();
+                foreach (var cq in currentQuestions)
+                {
+                    currentDuplicateIndex.Add(QuestionDuplicateMatcher.BuildKey(cq), cq.QuestionId);
+                }
+
+                // Load candidate questions (exclude ones already in the exam or duplicating content in the exam)
                 var candidates = await _context.QuestionBank
                     .AsNoTracking()
                     .Where(q => !currentQuestionIds.Contains(q.QuestionId) && q.IsActive)
+                    .OrderBy(q => q.QuestionId)
                     .ToListAsync();
 
                 bool filterAllCategories = string.Equals(category, "All", StringComparison.OrdinalIgnoreCase);
@@ -2086,6 +2099,9 @@ namespace QuizApi.Controllers
                         return false;
 
                     if (!filterAllLevels && !string.Equals((q.Level ?? string.Empty).Trim(), targetLevel.Trim(), StringComparison.OrdinalIgnoreCase))
+                        return false;
+
+                    if (currentDuplicateIndex.TryFindMatch(QuestionDuplicateMatcher.BuildKey(q), out _))
                         return false;
 
                     return true;

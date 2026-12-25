@@ -272,8 +272,8 @@ namespace QuizApi.Services.ExamAssistant
             // Bước 1: Lọc điều kiện cứng cho từng slice & khử trùng trong nội bộ kho
             var sliceStates = new List<SliceWorkingState>();
             var globalClaimedIds = new HashSet<int>();
-            var globalClaimedSigs = new List<(string Fingerprint, string OptionSig)>();
-            var globalClaimedFps = new HashSet<string>(StringComparer.Ordinal);
+            var globalClaimedSigs = new List<(string Fingerprint, string OptionSig, string ImageIdentity)>();
+            var globalClaimedFps = new HashSet<(string Fingerprint, string ImageIdentity)>();
 
             for (int i = 0; i < plan.CategorySlices.Count; i++)
             {
@@ -305,7 +305,7 @@ namespace QuizApi.Services.ExamAssistant
 
                     // Không để 1 câu hỏi (hoặc bản gần trùng) thuộc đồng thời 2 slice
                     if (globalClaimedIds.Contains(c.QuestionId) ||
-                        QuestionBankCandidateLoader.IsDuplicateAgainstSignatures((c.Fingerprint, c.OptionSig), globalClaimedSigs, globalClaimedFps))
+                        QuestionBankCandidateLoader.IsDuplicateAgainstSignatures((c.Fingerprint, c.OptionSig, c.ImageIdentity), globalClaimedSigs, globalClaimedFps))
                     {
                         continue;
                     }
@@ -321,8 +321,8 @@ namespace QuizApi.Services.ExamAssistant
                     }
 
                     globalClaimedIds.Add(c.QuestionId);
-                    globalClaimedSigs.Add((c.Fingerprint, c.OptionSig));
-                    globalClaimedFps.Add(c.Fingerprint);
+                    globalClaimedSigs.Add((c.Fingerprint, c.OptionSig, c.ImageIdentity));
+                    globalClaimedFps.Add((c.Fingerprint, c.ImageIdentity));
 
                     state.EligiblePool.Add(c);
                     int tier = priorUsage.IsPriorUsed(c) ? 2 : 1;
@@ -1093,8 +1093,10 @@ namespace QuizApi.Services.ExamAssistant
             var rng = new Random(seed);
             var selected = new List<BankQuestionCandidate>();
             var pickedIds = new HashSet<int>(excludeIds ?? Enumerable.Empty<int>());
-            var pickedSigs = new List<(string Fingerprint, string OptionSig)>(excludeSignatures ?? Array.Empty<(string, string)>());
-            var pickedExactFps = new HashSet<string>(pickedSigs.Where(s => !string.IsNullOrEmpty(s.Fingerprint)).Select(s => s.Fingerprint), StringComparer.Ordinal);
+            var hardExcludeSigs = excludeSignatures ?? Array.Empty<(string Fingerprint, string OptionSig)>();
+            var hardExcludeExactFps = new HashSet<string>(hardExcludeSigs.Where(s => !string.IsNullOrEmpty(s.Fingerprint)).Select(s => s.Fingerprint), StringComparer.Ordinal);
+            var pickedSigs = new List<(string Fingerprint, string OptionSig, string ImageIdentity)>();
+            var pickedExactFps = new HashSet<(string Fingerprint, string ImageIdentity)>();
 
             int keywordMatchedTotal = 0;
             var keywordShortfalls = new List<ShortfallReasonDto>();
@@ -1175,8 +1177,16 @@ namespace QuizApi.Services.ExamAssistant
                     {
                         if (takenInBucket >= bucket.Count) break;
                         if (pickedIds.Contains(entry.Candidate.QuestionId)) continue;
+                        if (hardExcludeSigs.Count > 0 &&
+                            QuestionBankCandidateLoader.IsDuplicateAgainstSignatures(
+                                (entry.Candidate.Fingerprint, entry.Candidate.OptionSig),
+                                hardExcludeSigs,
+                                hardExcludeExactFps))
+                        {
+                            continue;
+                        }
                         if (QuestionBankCandidateLoader.IsDuplicateAgainstSignatures(
-                            (entry.Candidate.Fingerprint, entry.Candidate.OptionSig),
+                            (entry.Candidate.Fingerprint, entry.Candidate.OptionSig, entry.Candidate.ImageIdentity),
                             pickedSigs,
                             pickedExactFps))
                         {
@@ -1185,8 +1195,8 @@ namespace QuizApi.Services.ExamAssistant
 
                         selected.Add(entry.Candidate);
                         pickedIds.Add(entry.Candidate.QuestionId);
-                        pickedSigs.Add((entry.Candidate.Fingerprint, entry.Candidate.OptionSig));
-                        pickedExactFps.Add(entry.Candidate.Fingerprint);
+                        pickedSigs.Add((entry.Candidate.Fingerprint, entry.Candidate.OptionSig, entry.Candidate.ImageIdentity));
+                        pickedExactFps.Add((entry.Candidate.Fingerprint, entry.Candidate.ImageIdentity));
                         takenInBucket++;
                         slicePickedCount++;
 

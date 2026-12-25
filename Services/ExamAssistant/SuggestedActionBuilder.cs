@@ -250,15 +250,23 @@ namespace QuizApi.Services.ExamAssistant
                     }
                 }
                 // Tổng kho của chủ đề ít hơn yêu cầu nhưng >= 10
-                else if (catInv.Total < plan.TotalCount && catInv.Total >= 10)
+                else
                 {
-                    actions.Add(new SuggestedActionDto
+                    var totalFailure = allocation.Failures.FirstOrDefault(f =>
+                        string.Equals(f.Criterion, "category:total", StringComparison.OrdinalIgnoreCase) &&
+                        QuestionBankCandidateLoader.IsCategoryMatch(f.Category, catInv.Category));
+                    int maxCreatable = totalFailure != null ? Math.Min(catInv.Total, totalFailure.Available) : catInv.Total;
+
+                    if (maxCreatable < plan.TotalCount && maxCreatable >= 10)
                     {
-                        Label = $"Tạo đề {catInv.Category} tối đa {catInv.Total} câu",
-                        ActionType = "send_prompt",
-                        Prompt = $"Tạo đề {catInv.Category} {catInv.Total} câu",
-                        Variant = "primary"
-                    });
+                        actions.Add(new SuggestedActionDto
+                        {
+                            Label = $"Tạo đề {catInv.Category} tối đa {maxCreatable} câu",
+                            ActionType = "send_prompt",
+                            Prompt = $"Tạo đề {catInv.Category} {maxCreatable} câu",
+                            Variant = "primary"
+                        });
+                    }
                 }
 
                 // Thêm nút xem tồn kho cho chủ đề đó

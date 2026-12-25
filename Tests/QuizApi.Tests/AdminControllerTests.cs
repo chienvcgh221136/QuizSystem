@@ -303,5 +303,24 @@ namespace QuizApi.Tests
                 fromDate: "2026-12-20",
                 toDate: "2026-12-10"));
         }
+
+        [Fact]
+        public async Task GetStats_CountsOnlyActiveQuestions()
+        {
+            await using var conn = TestSqliteSchemaHelper.CreateFullConnection();
+            await using var db = CreateContext(conn);
+
+            db.QuestionBank.AddRange(
+                new QuestionBank { Category = "C#", Level = "Sơ cấp", Content = "Active Q1", OptionA = "A", OptionB = "B", CorrectOption = "A", IsActive = true, CreatedAt = DateTime.UtcNow },
+                new QuestionBank { Category = "C#", Level = "Sơ cấp", Content = "Active Q2", OptionA = "A", OptionB = "B", CorrectOption = "A", IsActive = true, CreatedAt = DateTime.UtcNow },
+                new QuestionBank { Category = "C#", Level = "Sơ cấp", Content = "Retired Q3", OptionA = "A", OptionB = "B", CorrectOption = "A", IsActive = false, CreatedAt = DateTime.UtcNow }
+            );
+            await db.SaveChangesAsync();
+
+            var controller = CreateAdminController(db);
+            var ok = Assert.IsType<OkObjectResult>(await controller.GetStats());
+            var json = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value)).RootElement;
+            Assert.Equal(2, json.GetProperty("TotalQuestions").GetInt32());
+        }
     }
 }

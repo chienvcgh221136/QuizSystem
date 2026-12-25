@@ -15,6 +15,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using QuizApi.Models;
 using QuizApi.Services;
+using QuizApi.Services.ExamAssistant;
 
 namespace QuizApi.Controllers
 {
@@ -47,6 +48,8 @@ namespace QuizApi.Controllers
                     { "Math", "Toán" }
                 };
 
+                var duplicateOriginalMap = QuestionBankCandidateLoader.FindDuplicateOriginalsByCategory(questions);
+
                 var projected = questions.Select(q => new {
                     questionId = q.QuestionId,
                     content = q.Content,
@@ -60,7 +63,9 @@ namespace QuizApi.Controllers
                     explanation = q.Explanation,
                     scorePerQuestion = q.ScorePerQuestion,
                     isActive = q.IsActive,
-                    imageUrl = q.ImageUrl
+                    imageUrl = q.ImageUrl,
+                    isDuplicate = duplicateOriginalMap.ContainsKey(q.QuestionId),
+                    duplicateOfQuestionId = duplicateOriginalMap.TryGetValue(q.QuestionId, out var origId) ? (int?)origId : null
                 }).ToList();
 
                 return Ok(projected);
@@ -129,7 +134,12 @@ namespace QuizApi.Controllers
         }
 
         private async Task<int?> FindDuplicateQuestionIdAsync(
-            string signature,
+            string? content,
+            string? optionA,
+            string? optionB,
+            string? optionC,
+            string? optionD,
+            string? imageUrl,
             int? excludeQuestionId = null)
         {
             var query = _context.QuestionBank
@@ -152,14 +162,17 @@ namespace QuizApi.Controllers
                     q.OptionD,
                     q.ImageUrl
                 })
+                .OrderBy(q => q.QuestionId)
                 .ToListAsync();
 
+            var targetKey = QuestionDuplicateMatcher.BuildKey(
+                content, optionA, optionB, optionC, optionD, imageUrl);
+
             var match = candidates.FirstOrDefault(q =>
-                string.Equals(
-                    QuestionExcelHelper.BuildDuplicateSignature(
+                QuestionDuplicateMatcher.IsEquivalent(
+                    QuestionDuplicateMatcher.BuildKey(
                         q.Content, q.OptionA, q.OptionB, q.OptionC, q.OptionD, q.ImageUrl),
-                    signature,
-                    StringComparison.Ordinal));
+                    targetKey));
 
             return match?.QuestionId;
         }
@@ -192,15 +205,13 @@ namespace QuizApi.Controllers
                     return BadRequest(new { message = string.Join(" ", validated.Errors) });
                 }
 
-                var signature = QuestionExcelHelper.BuildDuplicateSignature(
+                var duplicateId = await FindDuplicateQuestionIdAsync(
                     validated.Content,
                     validated.OptionA,
                     validated.OptionB,
                     validated.OptionC,
                     validated.OptionD,
                     validated.ImageUrl);
-
-                var duplicateId = await FindDuplicateQuestionIdAsync(signature);
                 if (duplicateId.HasValue)
                 {
                     return Conflict(new
@@ -365,15 +376,14 @@ namespace QuizApi.Controllers
 
                         if (updatedQuestion.IsActive)
                         {
-                            var signature = QuestionExcelHelper.BuildDuplicateSignature(
+                            var duplicateId = await FindDuplicateQuestionIdAsync(
                                 validated.Content,
                                 validated.OptionA,
                                 validated.OptionB,
                                 validated.OptionC,
                                 validated.OptionD,
-                                validated.ImageUrl);
-
-                            var duplicateId = await FindDuplicateQuestionIdAsync(signature, excludeQuestionId: id);
+                                validated.ImageUrl,
+                                excludeQuestionId: id);
                             if (duplicateId.HasValue)
                             {
                                 await transaction.RollbackAsync();
@@ -565,16 +575,14 @@ namespace QuizApi.Controllers
                             }
                         }
 
-                        var newSignature = QuestionExcelHelper.BuildDuplicateSignature(
+                        bool retiredOriginal = false;
+                        var duplicateId = await FindDuplicateQuestionIdAsync(
                             validated.Content,
                             validated.OptionA,
                             validated.OptionB,
                             validated.OptionC,
                             validated.OptionD,
                             validated.ImageUrl);
-
-                        bool retiredOriginal = false;
-                        var duplicateId = await FindDuplicateQuestionIdAsync(newSignature);
                         if (duplicateId.HasValue && duplicateId.Value != id)
                         {
                             await transaction.RollbackAsync();
@@ -969,8 +977,9 @@ namespace QuizApi.Controllers
                     .ToListAsync();
 
                 var dbSignatures = new Dictionary<string, int>(StringComparer.Ordinal);
+                var dbDuplicateIndex = new QuestionDuplicateIndex<int>();
                 var dbByTextSig = new Dictionary<string, List<(int QuestionId, string? ImageUrl)>>(StringComparer.Ordinal);
-                foreach (var q in existingQuestions)
+                foreach (var q in existingQuestions.OrderBy(x => x.QuestionId))
                 {
                     var sig = QuestionExcelHelper.BuildDuplicateSignature(
                         q.Content, q.OptionA, q.OptionB, q.OptionC, q.OptionD, q.ImageUrl);
@@ -978,6 +987,9 @@ namespace QuizApi.Controllers
                     {
                         dbSignatures[sig] = q.QuestionId;
                     }
+                    dbDuplicateIndex.Add(
+                        QuestionDuplicateMatcher.BuildKey(q.Content, q.OptionA, q.OptionB, q.OptionC, q.OptionD, q.ImageUrl),
+                        q.QuestionId);
 
                     var textSig = QuestionExcelHelper.BuildDuplicateSignature(
                         q.Content, q.OptionA, q.OptionB, q.OptionC, q.OptionD, imageUrl: null);
@@ -1008,6 +1020,16 @@ namespace QuizApi.Controllers
                         row.Status = "duplicate_in_db";
                         row.DuplicateQuestionId = existingId;
                         row.Message = $"Câu hỏi đã tồn tại trong ngân hàng (ID: {existingId}).";
+                        continue;
+                    }
+
+                    var rowKey = QuestionDuplicateMatcher.BuildKey(
+                        row.Content, row.OptionA, row.OptionB, row.OptionC, row.OptionD, imageToken);
+                    if (dbDuplicateIndex.TryFindMatch(rowKey, out int nearExistingId))
+                    {
+                        row.Status = "duplicate_in_db";
+                        row.DuplicateQuestionId = nearExistingId;
+                        row.Message = $"Câu hỏi trùng hoặc gần trùng với câu đã có trong ngân hàng (ID: {nearExistingId}).";
                         continue;
                     }
 
@@ -1160,9 +1182,14 @@ namespace QuizApi.Controllers
                         q.Content, q.OptionA, q.OptionB, q.OptionC, q.OptionD, q.ImageUrl)),
                     StringComparer.Ordinal);
 
+                var knownDuplicateIndex = new QuestionDuplicateIndex<int>();
                 var dbByTextSig = new Dictionary<string, List<(int QuestionId, string? ImageUrl)>>(StringComparer.Ordinal);
-                foreach (var q in existingQuestions)
+                foreach (var q in existingQuestions.OrderBy(x => x.QuestionId))
                 {
+                    knownDuplicateIndex.Add(
+                        QuestionDuplicateMatcher.BuildKey(q.Content, q.OptionA, q.OptionB, q.OptionC, q.OptionD, q.ImageUrl),
+                        q.QuestionId);
+
                     var textSig = QuestionExcelHelper.BuildDuplicateSignature(
                         q.Content, q.OptionA, q.OptionB, q.OptionC, q.OptionD, imageUrl: null);
                     if (!dbByTextSig.TryGetValue(textSig, out var list))
@@ -1261,12 +1288,21 @@ namespace QuizApi.Controllers
                         validated.OptionD,
                         imageToken);
 
-                    if (!knownSignatures.Add(sig))
+                    var itemKey = QuestionDuplicateMatcher.BuildKey(
+                        validated.Content,
+                        validated.OptionA,
+                        validated.OptionB,
+                        validated.OptionC,
+                        validated.OptionD,
+                        imageToken);
+
+                    if (!knownSignatures.Add(sig) || knownDuplicateIndex.TryFindMatch(itemKey, out _))
                     {
                         skippedDuplicateCount++;
                         continue;
                     }
 
+                    knownDuplicateIndex.Add(itemKey, -(pendingItems.Count + 1));
                     pendingItems.Add((validated, embeddedBytes, embeddedExt, embeddedSha));
                 }
 
