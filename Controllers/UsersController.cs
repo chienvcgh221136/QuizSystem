@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using QuizApi.Models;
 using QuizApi.Services;
 using QuizApi.Services.ExamAssistant;
+using QuizApi.Services.Tutor;
 using System;
 using System.Collections.Generic;
 using System.Data;
@@ -42,18 +43,24 @@ namespace QuizApi.Controllers
         private readonly QuizDbContext _context;
         private readonly ILogger<UsersController> _logger;
         private readonly ExamAssignmentSyncService _syncService;
+        private readonly TutorLiveRunHub? _tutorLiveRunHub;
 
         public UsersController(QuizDbContext context)
-            : this(context, NullLogger<UsersController>.Instance, null)
+            : this(context, NullLogger<UsersController>.Instance, null, null)
         {
         }
 
         [ActivatorUtilitiesConstructor]
-        public UsersController(QuizDbContext context, ILogger<UsersController> logger, ExamAssignmentSyncService? syncService = null)
+        public UsersController(
+            QuizDbContext context,
+            ILogger<UsersController> logger,
+            ExamAssignmentSyncService? syncService = null,
+            TutorLiveRunHub? tutorLiveRunHub = null)
         {
             _context = context;
             _logger = logger ?? NullLogger<UsersController>.Instance;
             _syncService = syncService ?? new ExamAssignmentSyncService(context);
+            _tutorLiveRunHub = tutorLiveRunHub;
         }
 
         private async Task<int?> ResolveCurrentAdminUserIdAsync()
@@ -599,12 +606,22 @@ namespace QuizApi.Controllers
                     .Where(n => n.UserId == id)
                     .ExecuteDeleteAsync();
 
+                _tutorLiveRunHub?.CancelAllRunsForUser(id);
+
+                await _context.ChatMessages
+                    .Where(m => m.ConversationId.HasValue && _context.TutorConversations.Any(c => c.UserId == id && c.ConversationId == m.ConversationId.Value))
+                    .ExecuteDeleteAsync();
+
                 if (!string.IsNullOrWhiteSpace(user.Username))
                 {
                     await _context.ChatMessages
                         .Where(m => m.Username == user.Username)
                         .ExecuteDeleteAsync();
                 }
+
+                await _context.TutorConversations
+                    .Where(c => c.UserId == id)
+                    .ExecuteDeleteAsync();
 
                 _context.Entry(user).State = EntityState.Detached;
                 await _context.Users

@@ -12,5 +12,7 @@ namespace QuizApi.Models
         public string AiResponse { get; set; } = string.Empty;
         public DateTime SentAt { get; set; } = DateTime.Now;
         public string? Metadata { get; set; } // Để lưu JSON metadata nếu cần (ví dụ: intent, examId)
+        public int? ConversationId { get; set; }
+        public short? Feedback { get; set; } // 1 = Thích, -1 = Không thích, null = Chưa đánh giá
     }
 }

@@ -121,14 +121,30 @@ namespace QuizApi.Tests
                     FOREIGN KEY (ResultId) REFERENCES ExamResults(ResultId) ON DELETE CASCADE
                 );
 
+                CREATE TABLE TutorConversations (
+                    ConversationId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    UserId INTEGER NOT NULL,
+                    Title TEXT NOT NULL DEFAULT 'Hội thoại mới',
+                    CreatedAt TEXT NOT NULL,
+                    UpdatedAt TEXT NOT NULL,
+                    FOREIGN KEY (UserId) REFERENCES Users(UserId) ON DELETE NO ACTION
+                );
+                CREATE INDEX IX_TutorConversations_UserId_UpdatedAt
+                    ON TutorConversations(UserId, UpdatedAt);
+
                 CREATE TABLE ChatMessages (
                     MessageId INTEGER PRIMARY KEY AUTOINCREMENT,
                     Username TEXT NOT NULL,
                     UserMessage TEXT NOT NULL,
                     AiResponse TEXT NOT NULL,
                     SentAt TEXT NOT NULL,
-                    Metadata TEXT NULL
+                    Metadata TEXT NULL,
+                    ConversationId INTEGER NULL,
+                    Feedback INTEGER NULL CHECK (Feedback IS NULL OR Feedback IN (-1, 1)),
+                    FOREIGN KEY (ConversationId) REFERENCES TutorConversations(ConversationId) ON DELETE NO ACTION
                 );
+                CREATE INDEX IX_ChatMessages_ConversationId_SentAt
+                    ON ChatMessages(ConversationId, SentAt, MessageId);
 
                 CREATE TABLE Notifications (
                     NotificationId INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -186,6 +202,31 @@ namespace QuizApi.Tests
             if (TableExists(connection, "Notifications") && !ColumnExists(connection, "Notifications", "AssignmentId"))
             {
                 Exec(connection, "ALTER TABLE Notifications ADD COLUMN AssignmentId INTEGER NULL;");
+            }
+
+            Exec(connection, @"
+                CREATE TABLE IF NOT EXISTS TutorConversations (
+                    ConversationId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    UserId INTEGER NOT NULL,
+                    Title TEXT NOT NULL DEFAULT 'Hội thoại mới',
+                    CreatedAt TEXT NOT NULL,
+                    UpdatedAt TEXT NOT NULL,
+                    FOREIGN KEY (UserId) REFERENCES Users(UserId) ON DELETE NO ACTION
+                );
+                CREATE INDEX IF NOT EXISTS IX_TutorConversations_UserId_UpdatedAt
+                    ON TutorConversations(UserId, UpdatedAt);
+            ");
+
+            if (TableExists(connection, "ChatMessages"))
+            {
+                if (!ColumnExists(connection, "ChatMessages", "ConversationId"))
+                {
+                    Exec(connection, "ALTER TABLE ChatMessages ADD COLUMN ConversationId INTEGER NULL;");
+                }
+                if (!ColumnExists(connection, "ChatMessages", "Feedback"))
+                {
+                    Exec(connection, "ALTER TABLE ChatMessages ADD COLUMN Feedback INTEGER NULL;");
+                }
             }
 
             Exec(connection, @"

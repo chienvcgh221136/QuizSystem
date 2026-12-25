@@ -1,12 +1,16 @@
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using QuizApi.Controllers;
 using QuizApi.Models;
 using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Linq;
+using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,7 +30,17 @@ namespace QuizApi.Services
         public const int MaxConcurrencyAttempts = 3;
         public const int MaxAiPromptInputChars = 8000;
         public const int MaxAiResponseTokens = 2000;
-        public const int CurrentAiPromptVersion = 1;
+        public const int CurrentAiPromptVersion = 2;
+        public const string QuestionImageUnavailableCode = "QUESTION_IMAGE_UNAVAILABLE";
+        public const string QuestionImageUnavailableMessage =
+            "Hình ảnh của câu hỏi này đang bị lỗi hoặc không thể tải được, nên gia sư AI tạm thời chưa thể trả lời câu hỏi này.";
+
+        private static readonly HashSet<string> SupportedVisionImageMimes = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "image/jpeg",
+            "image/png",
+            "image/webp"
+        };
 
         public WrongQuestionService(
             QuizDbContext context,
@@ -626,7 +640,33 @@ namespace QuizApi.Services
             bool initialIsMastered = phase1.InitialIsMastered;
             string initialMode = initialIsMastered ? "explain" : "hint";
 
-            if (!TryBuildAiPrompts(initialQuestion, initialIsMastered, out var systemPrompt, out var userPrompt))
+            // Resolve question image from DB first; fail cleanly if image is broken/unsupported (0 quota spent)
+            string? resolvedImageDataUrl = null;
+            List<(string MimeType, byte[] DecodedBytes)>? resolvedCacheImages = null;
+            if (!string.IsNullOrWhiteSpace(initialQuestion.ImageUrl))
+            {
+                var (imgOk, imgDataUrl, imgCacheEntry) = await TryResolveQuestionVisionImageAsync(
+                    initialQuestion.ImageUrl,
+                    cancellationToken);
+
+                if (!imgOk || string.IsNullOrEmpty(imgDataUrl) || !imgCacheEntry.HasValue)
+                {
+                    _logger.LogWarning(
+                        "Cannot load question image for AskAiWrongQuestionAsync (QuestionId={QuestionId})",
+                        questionId);
+                    return AskAiOutcome.Error(
+                        422,
+                        QuestionImageUnavailableCode,
+                        QuestionImageUnavailableMessage,
+                        questionId);
+                }
+
+                resolvedImageDataUrl = imgDataUrl;
+                resolvedCacheImages = new List<(string MimeType, byte[] DecodedBytes)> { imgCacheEntry.Value };
+            }
+
+            bool hasAttachedImage = !string.IsNullOrEmpty(resolvedImageDataUrl);
+            if (!TryBuildAiPrompts(initialQuestion, initialIsMastered, out var systemPrompt, out var userPrompt, imageAttached: hasAttachedImage))
             {
                 return AskAiOutcome.Error(
                     400,
@@ -695,7 +735,8 @@ namespace QuizApi.Services
                     userPrompt,
                     initialQuestion.ImageUrl,
                     MaxAiResponseTokens,
-                    "low");
+                    hasAttachedImage ? "vision-gemini" : "low",
+                    resolvedCacheImages);
 
                 // Pre-Flight Cache Hit Order: run Phase 3a BEFORE committing quota!
                 if (_aiCache != null && initialCacheKey != null && _aiCache.TryGet(initialCacheKey, out var preFlightCached) && preFlightCached != null)
@@ -765,7 +806,8 @@ namespace QuizApi.Services
                                 questionId,
                                 systemPrompt,
                                 userPrompt,
-                                flightCt);
+                                flightCt,
+                                resolvedImageDataUrl);
 
                             var quotaOutcome = flightCtx.ToOutcome(explicitSuccess: ok && completion != null);
                             return new SingleFlightExecutionOutcome(
@@ -791,7 +833,8 @@ namespace QuizApi.Services
                             questionId,
                             systemPrompt,
                             userPrompt,
-                            cancellationToken);
+                            cancellationToken,
+                            resolvedImageDataUrl);
                     }
 
                     _dailyQuota?.SettleByOutcome(reservation, localExecContext.ToOutcome(explicitSuccess: firstSuccess && firstResult != null));
@@ -915,7 +958,30 @@ namespace QuizApi.Services
             }
 
             var latestQuestion = phase3a.LatestResolution!.Question!;
-            if (!TryBuildAiPrompts(latestQuestion, isMastered: false, out var hintSystemPrompt, out var hintUserPrompt))
+            string? hintImageDataUrl = null;
+            List<(string MimeType, byte[] DecodedBytes)>? hintCacheImages = null;
+            if (!string.IsNullOrWhiteSpace(latestQuestion.ImageUrl))
+            {
+                var (imgOk, imgDataUrl, imgCacheEntry) = await TryResolveQuestionVisionImageAsync(
+                    latestQuestion.ImageUrl,
+                    cancellationToken);
+
+                if (!imgOk || string.IsNullOrEmpty(imgDataUrl) || !imgCacheEntry.HasValue)
+                {
+                    if (reservation != null) _dailyQuota?.Refund(reservation);
+                    return (AskAiOutcome.Error(
+                        422,
+                        QuestionImageUnavailableCode,
+                        QuestionImageUnavailableMessage,
+                        questionId), reservation != null);
+                }
+
+                hintImageDataUrl = imgDataUrl;
+                hintCacheImages = new List<(string MimeType, byte[] DecodedBytes)> { imgCacheEntry.Value };
+            }
+
+            bool hintHasImage = !string.IsNullOrEmpty(hintImageDataUrl);
+            if (!TryBuildAiPrompts(latestQuestion, isMastered: false, out var hintSystemPrompt, out var hintUserPrompt, imageAttached: hintHasImage))
             {
                 if (reservation != null) _dailyQuota?.Refund(reservation);
                 return (AskAiOutcome.Error(
@@ -937,7 +1003,8 @@ namespace QuizApi.Services
                 hintUserPrompt,
                 latestQuestion.ImageUrl,
                 MaxAiResponseTokens,
-                "low");
+                hintHasImage ? "vision-gemini" : "low",
+                hintCacheImages);
 
             if (_aiCache != null && hintCacheKey != null)
             {
@@ -956,7 +1023,8 @@ namespace QuizApi.Services
                             questionId,
                             hintSystemPrompt,
                             hintUserPrompt,
-                            flightCt);
+                            flightCt,
+                            hintImageDataUrl);
                         return new SingleFlightExecutionOutcome(
                             Success: ok,
                             Completion: completion,
@@ -979,7 +1047,8 @@ namespace QuizApi.Services
                         questionId,
                         hintSystemPrompt,
                         hintUserPrompt,
-                        cancellationToken);
+                        cancellationToken,
+                        hintImageDataUrl);
                 }
 
                 if (reservation != null)
@@ -1226,12 +1295,15 @@ namespace QuizApi.Services
             AuthoritativeMissedQuestion question,
             bool isMastered,
             out string systemPrompt,
-            out string userPrompt)
+            out string userPrompt,
+            bool imageAttached = false)
         {
             bool hasImage = !string.IsNullOrWhiteSpace(question.ImageUrl);
-            string? imageNotice = hasImage
-                ? "Câu hỏi có hình minh họa trên giao diện nhưng chỉ dữ liệu văn bản được cung cấp."
-                : null;
+            string? imageNotice = !hasImage
+                ? null
+                : imageAttached
+                    ? "Hình minh họa của câu hỏi đã được đính kèm trực tiếp trong yêu cầu."
+                    : "Câu hỏi có hình minh họa trên giao diện nhưng chỉ dữ liệu văn bản được cung cấp.";
 
             var optionsObj = new
             {
@@ -1273,9 +1345,11 @@ namespace QuizApi.Services
                 return false;
             }
 
-            string imageRule = hasImage
-                ? "\n- Lưu ý hình ảnh: Hình minh họa của câu hỏi KHÔNG được truyền trực tiếp vào mô hình. Phải nói rõ với người học rằng bạn không nhìn thấy hình minh họa, tuyệt đối không tự suy diễn nội dung hình ảnh hay khẳng định đặc điểm hình học/chi tiết hình ảnh chưa được mô tả trong văn bản; chỉ gợi ý hoặc giải thích dựa trên dữ liệu văn bản hiện có."
-                : string.Empty;
+            string imageRule = !hasImage
+                ? string.Empty
+                : imageAttached
+                    ? "\n- Lưu ý hình ảnh: Hình minh họa của câu hỏi ĐÃ được đính kèm trực tiếp. Hãy quan sát kỹ hình ảnh kết hợp với nội dung văn bản để gợi ý hoặc giải thích chính xác; nếu chi tiết trong ảnh quá mờ không đọc được thì hãy nêu rõ."
+                    : "\n- Lưu ý hình ảnh: Hình minh họa của câu hỏi KHÔNG được truyền trực tiếp vào mô hình. Phải nói rõ với người học rằng bạn không nhìn thấy hình minh họa, tuyệt đối không tự suy diễn nội dung hình ảnh hay khẳng định đặc điểm hình học/chi tiết hình ảnh chưa được mô tả trong văn bản; chỉ gợi ý hoặc giải thích dựa trên dữ liệu văn bản hiện có.";
 
             string mathFormulaRulesForExplain =
                 "\n- Quy tắc trình bày toán học và công thức (áp dụng khi câu hỏi có nội dung toán học):\n" +
@@ -1288,7 +1362,7 @@ namespace QuizApi.Services
                 "  + KHÔNG ĐƯỢC chỉ đưa ra kết quả toán học mà bỏ qua công thức trung gian.\n" +
                 "- Định dạng trình bày Markdown trực quan:\n" +
                 "  + Dùng tiêu đề (##, ###), **chữ đậm**, *chữ nghiêng*, ~~gạch ngang~~ (ý sai), `mã nội tuyến`, khối mã có ngôn ngữ (```csharp...), bảng so sánh, danh sách từng bước (1., 2., 3.), checklist (- [ ] / - [x]), đường phân cách (---), chỉ số trên/dưới (<sub>, <sup> hoặc LaTeX) khi phù hợp.\n" +
-                "  + Có thể dùng callout: `> [!NOTE]` (kiến thức quan trọng), `> [!WARNING]` (cảnh báo lỗi thường gặp), `> [!TIP]` (gợi ý), `> [!CONCLUSION]` (tóm tắt cuối bài), và khối thu gọn `<details><summary>Tiêu đề</summary>...</details>` cho phần giải thích mở rộng.";
+                "  + Có thể dùng callout: `> [!NOTE]` (kiến thức quan trọng), `> [!LUU-Y]` / `> [!WARNING]` (cảnh báo lỗi thường gặp), `> [!TIP]` (gợi ý), `> [!CONCLUSION]` (tóm tắt cuối bài), khối so sánh gọn ```so-sanh (`Tiêu chí | A | B`), và khối thu gọn `<details><summary>Tiêu đề</summary>...</details>` cho phần giải thích mở rộng.";
 
             string mathFormulaRulesForHint =
                 "\n- Quy tắc trình bày toán học và công thức (áp dụng khi câu hỏi có nội dung toán học, đồng thời vẫn tuân thủ tuyệt đối quy tắc 1-5 không tiết lộ đáp án cuối cùng của câu hỏi):\n" +
@@ -1333,41 +1407,148 @@ namespace QuizApi.Services
             return true;
         }
 
+        private async Task<(bool Ok, string? DataUrl, (string MimeType, byte[] DecodedBytes)? CacheImage)> TryResolveQuestionVisionImageAsync(
+            string imageUrl,
+            CancellationToken cancellationToken)
+        {
+            var webHostEnv = _serviceProvider?.GetService<IWebHostEnvironment>();
+            var httpClientFactory = _serviceProvider?.GetService<IHttpClientFactory>();
+            var configuration = _serviceProvider?.GetService<IConfiguration>();
+
+            var dataUrl = await ChatbotController.ResolveSafeImageDataUrlStaticAsync(
+                imageUrl,
+                webHostEnv,
+                httpClientFactory,
+                configuration,
+                cancellationToken);
+
+            if (string.IsNullOrWhiteSpace(dataUrl))
+            {
+                return (false, null, null);
+            }
+
+            if (!TryParseSupportedImageDataUrl(dataUrl, out var mimeType, out var decodedBytes))
+            {
+                return (false, null, null);
+            }
+
+            return (true, dataUrl, (mimeType, decodedBytes));
+        }
+
+        internal static bool TryParseSupportedImageDataUrl(
+            string dataUrl,
+            out string mimeType,
+            out byte[] decodedBytes)
+        {
+            mimeType = string.Empty;
+            decodedBytes = Array.Empty<byte>();
+
+            if (string.IsNullOrWhiteSpace(dataUrl) || !dataUrl.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            int commaIdx = dataUrl.IndexOf(',');
+            if (commaIdx <= 5)
+            {
+                return false;
+            }
+
+            var header = dataUrl.Substring(5, commaIdx - 5);
+            if (!header.Contains("base64", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            int semiIdx = header.IndexOf(';');
+            mimeType = (semiIdx >= 0 ? header.Substring(0, semiIdx) : header).Trim().ToLowerInvariant();
+            if (!SupportedVisionImageMimes.Contains(mimeType))
+            {
+                return false;
+            }
+
+            var base64Part = dataUrl.Substring(commaIdx + 1).Trim();
+            try
+            {
+                decodedBytes = Convert.FromBase64String(base64Part);
+                return decodedBytes.Length > 0;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+        }
+
         private async Task<(bool Success, GroqCompletionResult? Result, AskAiOutcome? ErrorOutcome)> InvokeGroqSafelyAsync(
             int questionId,
             string systemPrompt,
             string userPrompt,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string? imageDataUrl = null)
         {
-            IGroqChatClient? groqClient;
+            bool useVision = !string.IsNullOrWhiteSpace(imageDataUrl);
             try
             {
-                groqClient = _serviceProvider.GetService<IGroqChatClient>();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Không thể khởi tạo IGroqChatClient khi xử lý Ask-AI cho QuestionId={QuestionId}", questionId);
-                return (false, null, AskAiOutcome.Error(503, "AI_SERVICE_UNAVAILABLE", "Dịch vụ gia sư AI hiện chưa sẵn sàng. Vui lòng thử lại sau."));
-            }
+                GroqCompletionResult completion;
+                if (useVision)
+                {
+                    IGroqVisionClient? visionClient;
+                    try
+                    {
+                        visionClient = _serviceProvider.GetService<IGroqVisionClient>();
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Không thể khởi tạo IGroqVisionClient khi xử lý Ask-AI cho QuestionId={QuestionId}", questionId);
+                        return (false, null, AskAiOutcome.Error(503, "AI_SERVICE_UNAVAILABLE", "Dịch vụ gia sư AI hình ảnh hiện chưa sẵn sàng. Vui lòng thử lại sau."));
+                    }
 
-            if (groqClient == null)
-            {
-                _logger.LogWarning("IGroqChatClient chưa được đăng ký trong DI khi xử lý Ask-AI cho QuestionId={QuestionId}", questionId);
-                return (false, null, AskAiOutcome.Error(503, "AI_SERVICE_UNAVAILABLE", "Dịch vụ gia sư AI hiện chưa sẵn sàng. Vui lòng thử lại sau."));
-            }
+                    if (visionClient == null)
+                    {
+                        _logger.LogWarning("IGroqVisionClient chưa được đăng ký trong DI khi xử lý Ask-AI cho QuestionId={QuestionId}", questionId);
+                        return (false, null, AskAiOutcome.Error(503, "AI_SERVICE_UNAVAILABLE", "Dịch vụ gia sư AI hình ảnh hiện chưa sẵn sàng. Vui lòng thử lại sau."));
+                    }
 
-            try
-            {
-                var completion = await groqClient.ChatDetailedAsync(
-                    systemPrompt,
-                    new List<ChatMessage>(),
-                    userPrompt,
-                    new GroqRequestOptions(MaxTokens: MaxAiResponseTokens, ReasoningEffort: "low"),
-                    cancellationToken);
+                    var combinedPrompt = $"{systemPrompt}\n\n{userPrompt}";
+                    completion = await visionClient.ChatWithVisionDetailedAsync(
+                        combinedPrompt,
+                        new List<string> { imageDataUrl! },
+                        new GroqRequestOptions(
+                            MaxTokens: MaxAiResponseTokens,
+                            ReasoningEffort: null,
+                            RoutingPreference: AiRoutingPreference.GeminiOnly),
+                        cancellationToken);
+                }
+                else
+                {
+                    IGroqChatClient? groqClient;
+                    try
+                    {
+                        groqClient = _serviceProvider.GetService<IGroqChatClient>();
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Không thể khởi tạo IGroqChatClient khi xử lý Ask-AI cho QuestionId={QuestionId}", questionId);
+                        return (false, null, AskAiOutcome.Error(503, "AI_SERVICE_UNAVAILABLE", "Dịch vụ gia sư AI hiện chưa sẵn sàng. Vui lòng thử lại sau."));
+                    }
+
+                    if (groqClient == null)
+                    {
+                        _logger.LogWarning("IGroqChatClient chưa được đăng ký trong DI khi xử lý Ask-AI cho QuestionId={QuestionId}", questionId);
+                        return (false, null, AskAiOutcome.Error(503, "AI_SERVICE_UNAVAILABLE", "Dịch vụ gia sư AI hiện chưa sẵn sàng. Vui lòng thử lại sau."));
+                    }
+
+                    completion = await groqClient.ChatDetailedAsync(
+                        systemPrompt,
+                        new List<ChatMessage>(),
+                        userPrompt,
+                        new GroqRequestOptions(MaxTokens: MaxAiResponseTokens, ReasoningEffort: "low"),
+                        cancellationToken);
+                }
 
                 if (string.IsNullOrWhiteSpace(completion.Content))
                 {
-                    _logger.LogWarning("Groq trả về phản hồi rỗng cho QuestionId={QuestionId}", questionId);
+                    _logger.LogWarning("AI trả về phản hồi rỗng cho QuestionId={QuestionId} (Vision={UseVision})", questionId, useVision);
                     return (false, null, AskAiOutcome.Error(503, "AI_SERVICE_UNAVAILABLE", "Dịch vụ gia sư AI hiện không phản hồi hợp lệ. Vui lòng thử lại sau."));
                 }
 

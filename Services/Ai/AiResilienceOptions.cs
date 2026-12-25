@@ -10,6 +10,7 @@ namespace QuizApi.Services
         public const string DefaultGroqTextModel = "openai/gpt-oss-20b";
         public static readonly string[] DefaultGroqTextFallbackModels = { "openai/gpt-oss-120b" };
         public const string DefaultGroqVisionModel = "qwen/qwen3.8-27b";
+        public const string DefaultGroqPromptGuardModel = "meta-llama/llama-prompt-guard-2-22m";
 
         public const string DefaultGeminiTextModel = "gemini-3.5-flash-lite";
         public static readonly string[] DefaultGeminiTextFallbackModels = { "gemini-3.8-flash" };
@@ -21,6 +22,10 @@ namespace QuizApi.Services
         public string GroqVisionModel { get; set; } = DefaultGroqVisionModel;
         public string[] GroqVisionFallbackModels { get; set; } = Array.Empty<string>();
         public int GroqVisionOtpmLimit { get; set; } = 1000;
+        public bool PromptGuardEnabled { get; set; } = true;
+        public string GroqPromptGuardModel { get; set; } = DefaultGroqPromptGuardModel;
+        public double PromptGuardThreshold { get; set; } = 0.85;
+        public int PromptGuardTimeoutMs { get; set; } = 2000;
 
         public string GeminiApiKey { get; set; } = string.Empty;
         public string GeminiTextModel { get; set; } = DefaultGeminiTextModel;
@@ -102,6 +107,12 @@ namespace QuizApi.Services
                 excludePrimary: options.GroqVisionModel);
 
             options.GroqVisionOtpmLimit = ReadInt(configuration, "GROQ_VISION_OTPM_LIMIT", "GroqSettings:VisionOtpmLimit", 1000);
+            options.PromptGuardEnabled = ReadBool(configuration, "GROQ_PROMPT_GUARD_ENABLED", "GroqSettings:PromptGuardEnabled", true);
+            options.GroqPromptGuardModel = FirstNonEmpty(
+                Environment.GetEnvironmentVariable("GROQ_PROMPT_GUARD_MODEL"),
+                configuration["GroqSettings:PromptGuardModel"],
+                DefaultGroqPromptGuardModel);
+            options.PromptGuardTimeoutMs = ReadInt(configuration, "GROQ_PROMPT_GUARD_TIMEOUT_MS", "GroqSettings:PromptGuardTimeoutMs", 2000);
 
             options.GeminiApiKey = FirstNonEmpty(
                 Environment.GetEnvironmentVariable("GEMINI_API_KEY"),

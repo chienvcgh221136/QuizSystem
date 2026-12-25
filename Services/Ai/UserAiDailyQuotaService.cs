@@ -28,6 +28,15 @@ namespace QuizApi.Services
         AiDailyQuotaReservationHandle? Handle,
         bool IsUnlimitedBypass = false);
 
+    public sealed record AiDailyQuotaSnapshot(
+        bool Enabled,
+        bool IsUnlimitedBypass,
+        int DailyLimit,
+        int UsedToday,
+        int Remaining,
+        int RetryAfterSeconds,
+        DateTimeOffset ResetsAtVietnam);
+
     public sealed class UserAiDailyQuotaService
     {
         private static readonly TimeSpan SettledRetention = TimeSpan.FromHours(24);
@@ -319,6 +328,61 @@ namespace QuizApi.Services
             }
 
             return affected;
+        }
+
+        public AiDailyQuotaSnapshot GetQuotaSnapshot(int userId, string? role)
+        {
+            var (_, nowVn) = GetCurrentTimes();
+            var nextMidnightVn = new DateTimeOffset(nowVn.Date.AddDays(1), AppTimeHelper.VietnamOffset);
+            var retryAfterSeconds = Math.Max(1, (int)Math.Ceiling((nextMidnightVn - nowVn).TotalSeconds));
+
+            if (!_options.DailyQuotaEnabled)
+            {
+                return new AiDailyQuotaSnapshot(
+                    Enabled: false,
+                    IsUnlimitedBypass: true,
+                    DailyLimit: 0,
+                    UsedToday: 0,
+                    Remaining: 0,
+                    RetryAfterSeconds: retryAfterSeconds,
+                    ResetsAtVietnam: nextMidnightVn);
+            }
+
+            var isAdmin = string.Equals(role, "Admin", StringComparison.OrdinalIgnoreCase);
+            var dailyLimit = isAdmin ? _options.AdminDailyLimit : _options.UserDailyLimit;
+            if (dailyLimit <= 0)
+            {
+                return new AiDailyQuotaSnapshot(
+                    Enabled: true,
+                    IsUnlimitedBypass: true,
+                    DailyLimit: 0,
+                    UsedToday: 0,
+                    Remaining: 0,
+                    RetryAfterSeconds: retryAfterSeconds,
+                    ResetsAtVietnam: nextMidnightVn);
+            }
+
+            CleanupExpiredAndOldSettled(forcePruneSettled: false);
+
+            var dayKey = nowVn.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+            int usedToday = 0;
+            if (_buckets.TryGetValue((userId, dayKey), out var bucket))
+            {
+                lock (bucket.SyncRoot)
+                {
+                    usedToday = bucket.CommittedCount + bucket.ActiveReservedCount;
+                }
+            }
+
+            var remaining = Math.Max(0, dailyLimit - usedToday);
+            return new AiDailyQuotaSnapshot(
+                Enabled: true,
+                IsUnlimitedBypass: false,
+                DailyLimit: dailyLimit,
+                UsedToday: usedToday,
+                Remaining: remaining,
+                RetryAfterSeconds: retryAfterSeconds,
+                ResetsAtVietnam: nextMidnightVn);
         }
 
         public (int UsedCount, int ActiveReservedCount) GetDaySnapshotForTesting(int userId, string dayKey)

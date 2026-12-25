@@ -34,6 +34,12 @@ namespace QuizApi.Migrations
                         .IsRequired()
                         .HasColumnType("nvarchar(max)");
 
+                    b.Property<int?>("ConversationId")
+                        .HasColumnType("int");
+
+                    b.Property<short?>("Feedback")
+                        .HasColumnType("smallint");
+
                     b.Property<string>("Metadata")
                         .HasColumnType("nvarchar(max)");
 
@@ -52,7 +58,13 @@ namespace QuizApi.Migrations
 
                     b.HasKey("MessageId");
 
-                    b.ToTable("ChatMessages", (string)null);
+                    b.HasIndex(new[] { "ConversationId", "SentAt", "MessageId" }, "IX_ChatMessages_ConversationId_SentAt")
+                        .HasFilter("[ConversationId] IS NOT NULL");
+
+                    b.ToTable("ChatMessages", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_ChatMessages_Feedback", "[Feedback] IS NULL OR [Feedback] = 1 OR [Feedback] = -1");
+                        });
                 });
 
             modelBuilder.Entity("QuizApi.Models.Exam", b =>
@@ -841,6 +853,41 @@ namespace QuizApi.Migrations
                         });
                 });
 
+            modelBuilder.Entity("QuizApi.Models.TutorConversation", b =>
+                {
+                    b.Property<int>("ConversationId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("ConversationId"));
+
+                    b.Property<DateTime>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("datetime2")
+                        .HasDefaultValueSql("(getdate())");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(160)
+                        .HasColumnType("nvarchar(160)")
+                        .HasDefaultValueSql("(N'Hội thoại mới')");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("datetime2")
+                        .HasDefaultValueSql("(getdate())");
+
+                    b.Property<int>("UserId")
+                        .HasColumnType("int");
+
+                    b.HasKey("ConversationId");
+
+                    b.HasIndex(new[] { "UserId", "UpdatedAt" }, "IX_TutorConversations_UserId_UpdatedAt");
+
+                    b.ToTable("TutorConversations", (string)null);
+                });
+
             modelBuilder.Entity("QuizApi.Models.User", b =>
                 {
                     b.Property<int>("UserId")
@@ -990,6 +1037,15 @@ namespace QuizApi.Migrations
 
                             t.HasCheckConstraint("CK_WrongQuestionProgress_DismissRequiresMastered", "[IsDismissed] = (0) OR [IsMastered] = (1)");
                         });
+                });
+
+            modelBuilder.Entity("QuizApi.Models.ChatMessage", b =>
+                {
+                    b.HasOne("QuizApi.Models.TutorConversation", null)
+                        .WithMany()
+                        .HasForeignKey("ConversationId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .HasConstraintName("FK_ChatMessages_TutorConversations_ConversationId");
                 });
 
             modelBuilder.Entity("QuizApi.Models.Exam", b =>
@@ -1192,6 +1248,16 @@ namespace QuizApi.Migrations
                         .OnDelete(DeleteBehavior.NoAction)
                         .IsRequired()
                         .HasConstraintName("FK_StudentGroupMembers_Users_UserId");
+                });
+
+            modelBuilder.Entity("QuizApi.Models.TutorConversation", b =>
+                {
+                    b.HasOne("QuizApi.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("FK_TutorConversations_Users_UserId");
                 });
 
             modelBuilder.Entity("QuizApi.Models.UserAnswer", b =>
