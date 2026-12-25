@@ -1592,5 +1592,70 @@ namespace QuizApi.Tests
             Assert.Equal("Cho đoạn code:\n```csharp\nvar x = 10;\n    Console.WriteLine(x);\n```", saved.Content);
             Assert.Equal("Dòng 1\nDòng 2", saved.Explanation);
         }
+
+        [Fact]
+        public async Task GetAllQuestions_FlagsDuplicatesConsistentWithAiInventory_AndCreateBlocksShuffledNearDuplicate()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var original = new QuestionBank
+            {
+                Category = "ASP.NET Core",
+                Level = "Trung cấp",
+                Content = "Vai trò mặc định của Kestrel trong một ứng dụng ASP.NET Core là gì?",
+                OptionA = "ORM ánh xạ bảng SQL Server",
+                OptionB = "Web server đa nền tảng lắng nghe HTTP",
+                OptionC = "Trình quản lý gói NuGet",
+                OptionD = "Bộ biên dịch Razor View",
+                CorrectOption = "B",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            var duplicateRow = new QuestionBank
+            {
+                Category = "ASP.NET Core",
+                Level = "Trung cấp",
+                Content = "Vai trò mặc định của Kestrel trong một ứng dụng ASP.NET Core là gì?",
+                OptionA = "ORM ánh xạ bảng SQL Server",
+                OptionB = "Web server đa nền tảng lắng nghe HTTP",
+                OptionC = "Trình quản lý gói NuGet",
+                OptionD = "Bộ biên dịch Razor View",
+                CorrectOption = "B",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.QuestionBank.AddRange(original, duplicateRow);
+            await db.SaveChangesAsync();
+
+            var controller = CreateController(db);
+
+            // 1. GET /api/Questions phải đánh dấu duplicateRow trùng với original
+            var listOk = Assert.IsType<OkObjectResult>(await controller.GetAllQuestions());
+            var listJson = JsonDocument.Parse(JsonSerializer.Serialize(listOk.Value)).RootElement;
+            Assert.Equal(2, listJson.GetArrayLength());
+            var first = listJson.EnumerateArray().First(x => x.GetProperty("questionId").GetInt32() == original.QuestionId);
+            var second = listJson.EnumerateArray().First(x => x.GetProperty("questionId").GetInt32() == duplicateRow.QuestionId);
+            Assert.False(first.GetProperty("isDuplicate").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, first.GetProperty("duplicateOfQuestionId").ValueKind);
+            Assert.True(second.GetProperty("isDuplicate").GetBoolean());
+            Assert.Equal(original.QuestionId, second.GetProperty("duplicateOfQuestionId").GetInt32());
+
+            // 2. POST /api/Questions chặn cả trường hợp thêm tiền tố "Câu 1:" và đảo thứ tự đáp án
+            var shuffledDup = new QuestionBank
+            {
+                Category = "ASP.NET Core",
+                Level = "Trung cấp",
+                Content = "Câu 1: Vai trò mặc định của Kestrel trong một ứng dụng ASP.NET Core là gì?",
+                OptionA = "Bộ biên dịch Razor View",
+                OptionB = "Trình quản lý gói NuGet",
+                OptionC = "Web server đa nền tảng lắng nghe HTTP",
+                OptionD = "ORM ánh xạ bảng SQL Server",
+                CorrectOption = "C",
+                IsActive = true
+            };
+            var conflictRes = await controller.CreateQuestion(shuffledDup);
+            Assert.IsType<ConflictObjectResult>(conflictRes);
+        }
     }
 }

@@ -216,6 +216,7 @@ namespace QuizApi.Services.ExamAssistant
         public required string CanonicalLevel { get; init; }
         public required string CorrectOption { get; init; }
         public bool HasImage { get; init; }
+        public string ImageIdentity { get; init; } = string.Empty;
         public required string Fingerprint { get; init; }
         public required string OptionSig { get; init; }
         public string NormalizedContent { get; init; } = string.Empty;
@@ -295,6 +296,9 @@ namespace QuizApi.Services.ExamAssistant
 
         [JsonPropertyName("byLevelWithImages")]
         public Dictionary<string, int> ByLevelWithImages { get; set; } = new(StringComparer.Ordinal);
+
+        [JsonPropertyName("duplicateCount")]
+        public int DuplicateCount { get; set; }
     }
 
     public sealed class BankInventoryDto
@@ -304,6 +308,9 @@ namespace QuizApi.Services.ExamAssistant
 
         [JsonPropertyName("totalWithImages")]
         public int TotalWithImages { get; set; }
+
+        [JsonPropertyName("totalDuplicateQuestions")]
+        public int TotalDuplicateQuestions { get; set; }
 
         [JsonPropertyName("categories")]
         public List<CategoryInventoryDto> Categories { get; set; } = new();

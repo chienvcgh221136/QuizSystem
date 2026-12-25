@@ -27,7 +27,7 @@ namespace QuizApi.Controllers
         {
             var totalUsers = await _context.Users.AsNoTracking().CountAsync();
             var totalExams = await _context.Exams.AsNoTracking().Where(e => e.Status == "Published").CountAsync();
-            var totalQuestions = await _context.QuestionBank.AsNoTracking().CountAsync();
+            var totalQuestions = await _context.QuestionBank.AsNoTracking().CountAsync(q => q.IsActive);
 
             var completedAttempts = await _context.ExamResults
                 .AsNoTracking()

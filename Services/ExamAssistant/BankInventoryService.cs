@@ -118,9 +118,20 @@ namespace QuizApi.Services.ExamAssistant
             return !numsA.SequenceEqual(numsB, StringComparer.Ordinal);
         }
 
-        public static bool AreQuestionsNearDuplicate(string fpA, string fpB, string? optSigA = null, string? optSigB = null)
+        public static bool AreQuestionsNearDuplicate(
+            string fpA,
+            string fpB,
+            string? optSigA = null,
+            string? optSigB = null,
+            string? imageIdA = null,
+            string? imageIdB = null)
         {
             if (string.IsNullOrEmpty(fpA) || string.IsNullOrEmpty(fpB)) return false;
+            if (imageIdA != null && imageIdB != null &&
+                !string.Equals(imageIdA, imageIdB, StringComparison.Ordinal))
+            {
+                return false;
+            }
             if (string.Equals(fpA, fpB, StringComparison.Ordinal)) return true;
 
             var tokensA = fpA.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
@@ -164,6 +175,89 @@ namespace QuizApi.Services.ExamAssistant
                     return true;
             }
             return false;
+        }
+
+        public static bool IsDuplicateAgainstSignatures(
+            (string Fingerprint, string OptionSig, string ImageIdentity) candidate,
+            IReadOnlyList<(string Fingerprint, string OptionSig, string ImageIdentity)> existingSignatures,
+            HashSet<(string Fingerprint, string ImageIdentity)>? fastExactSet = null)
+        {
+            if (string.IsNullOrEmpty(candidate.Fingerprint)) return true;
+            if (fastExactSet != null && fastExactSet.Contains((candidate.Fingerprint, candidate.ImageIdentity))) return true;
+
+            for (int i = 0; i < existingSignatures.Count; i++)
+            {
+                var ex = existingSignatures[i];
+                if (AreQuestionsNearDuplicate(
+                    candidate.Fingerprint,
+                    ex.Fingerprint,
+                    candidate.OptionSig,
+                    ex.OptionSig,
+                    candidate.ImageIdentity,
+                    ex.ImageIdentity))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Tìm các câu hỏi bị trùng trong cùng danh mục (giữ câu có QuestionId nhỏ nhất làm bản gốc),
+        /// dùng chung đúng quy tắc chống trùng với BankInventoryService và SlotAllocationSolver.
+        /// Trả về map: duplicateQuestionId -> originalQuestionId.
+        /// </summary>
+        public static Dictionary<int, int> FindDuplicateOriginalsByCategory(IEnumerable<QuestionBank> activeQuestions)
+        {
+            var duplicateToOriginal = new Dictionary<int, int>();
+            if (activeQuestions == null) return duplicateToOriginal;
+
+            var byCategory = activeQuestions
+                .Where(q => q != null && q.IsActive)
+                .GroupBy(q => QuestionExcelHelper.CanonicalizeCategory(q.Category), StringComparer.OrdinalIgnoreCase);
+
+            foreach (var group in byCategory)
+            {
+                var seen = new List<(int QuestionId, string Fingerprint, string OptionSig, string ImageIdentity)>();
+                var exactMap = new Dictionary<(string Fingerprint, string ImageIdentity), int>();
+
+                foreach (var q in group.OrderBy(x => x.QuestionId))
+                {
+                    var fp = NormalizeQuestionFingerprint(q.Content);
+                    if (string.IsNullOrEmpty(fp)) continue;
+
+                    var optSig = BuildQuestionOptionSignature(new[] { q.OptionA, q.OptionB, q.OptionC, q.OptionD });
+                    var imageId = QuestionExcelHelper.NormalizeImageIdentity(q.ImageUrl);
+
+                    if (exactMap.TryGetValue((fp, imageId), out var exactOrigId))
+                    {
+                        duplicateToOriginal[q.QuestionId] = exactOrigId;
+                        continue;
+                    }
+
+                    int? matchedOrigId = null;
+                    for (int i = 0; i < seen.Count; i++)
+                    {
+                        var ex = seen[i];
+                        if (AreQuestionsNearDuplicate(fp, ex.Fingerprint, optSig, ex.OptionSig, imageId, ex.ImageIdentity))
+                        {
+                            matchedOrigId = ex.QuestionId;
+                            break;
+                        }
+                    }
+
+                    if (matchedOrigId.HasValue)
+                    {
+                        duplicateToOriginal[q.QuestionId] = matchedOrigId.Value;
+                        continue;
+                    }
+
+                    seen.Add((q.QuestionId, fp, optSig, imageId));
+                    exactMap[(fp, imageId)] = q.QuestionId;
+                }
+            }
+
+            return duplicateToOriginal;
         }
 
         public static bool TryCanonicalizeLevel(string? rawLevel, out string canonicalLevel)
@@ -431,6 +525,7 @@ namespace QuizApi.Services.ExamAssistant
             var canonicalCategory = QuestionExcelHelper.CanonicalizeCategory(q.Category);
             var correct = (q.CorrectOption ?? string.Empty).Trim().ToUpperInvariant();
             var hasImage = !string.IsNullOrWhiteSpace(q.ImageUrl);
+            var imageIdentity = QuestionExcelHelper.NormalizeImageIdentity(q.ImageUrl);
 
             var extraParts = string.Join(" ", new[]
             {
@@ -448,6 +543,7 @@ namespace QuizApi.Services.ExamAssistant
                 CanonicalLevel = canonicalLevel,
                 CorrectOption = correct,
                 HasImage = hasImage,
+                ImageIdentity = imageIdentity,
                 Fingerprint = fp,
                 OptionSig = optSig,
                 NormalizedContent = NormalizeForMatch(q.Content),
@@ -589,30 +685,50 @@ namespace QuizApi.Services.ExamAssistant
                 .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(g =>
                 {
-                    var items = g.ToList();
+                    // Khớp cùng quy tắc chống trùng với SlotAllocationSolver để số tồn kho khớp 100% với số câu có thể bốc vào đề
+                    var seenSigs = new List<(string Fingerprint, string OptionSig, string ImageIdentity)>();
+                    var seenFps = new HashSet<(string Fingerprint, string ImageIdentity)>();
+                    var uniqueItems = new List<BankQuestionCandidate>();
+                    int duplicateSkipped = 0;
+
+                    foreach (var item in g.OrderBy(c => c.QuestionId))
+                    {
+                        if (QuestionBankCandidateLoader.IsDuplicateAgainstSignatures((item.Fingerprint, item.OptionSig, item.ImageIdentity), seenSigs, seenFps))
+                        {
+                            duplicateSkipped++;
+                            continue;
+                        }
+
+                        seenSigs.Add((item.Fingerprint, item.OptionSig, item.ImageIdentity));
+                        seenFps.Add((item.Fingerprint, item.ImageIdentity));
+                        uniqueItems.Add(item);
+                    }
+
                     var byLevel = new Dictionary<string, int>(StringComparer.Ordinal);
                     var byLevelWithImages = new Dictionary<string, int>(StringComparer.Ordinal);
                     foreach (var lvl in QuestionBankCandidateLoader.CanonicalLevelsOrder)
                     {
-                        byLevel[lvl] = items.Count(i => i.CanonicalLevel == lvl);
-                        byLevelWithImages[lvl] = items.Count(i => i.CanonicalLevel == lvl && i.HasImage);
+                        byLevel[lvl] = uniqueItems.Count(i => i.CanonicalLevel == lvl);
+                        byLevelWithImages[lvl] = uniqueItems.Count(i => i.CanonicalLevel == lvl && i.HasImage);
                     }
 
                     return new CategoryInventoryDto
                     {
-                        Category = items[0].CanonicalCategory,
-                        Total = items.Count,
-                        WithImages = items.Count(i => i.HasImage),
+                        Category = uniqueItems[0].CanonicalCategory,
+                        Total = uniqueItems.Count,
+                        WithImages = uniqueItems.Count(i => i.HasImage),
                         ByLevel = byLevel,
-                        ByLevelWithImages = byLevelWithImages
+                        ByLevelWithImages = byLevelWithImages,
+                        DuplicateCount = duplicateSkipped
                     };
                 })
                 .ToList();
 
             return new BankInventoryDto
             {
-                TotalValidQuestions = list.Count,
-                TotalWithImages = list.Count(i => i.HasImage),
+                TotalValidQuestions = categoryDtos.Sum(c => c.Total),
+                TotalWithImages = categoryDtos.Sum(c => c.WithImages),
+                TotalDuplicateQuestions = categoryDtos.Sum(c => c.DuplicateCount),
                 Categories = categoryDtos
             };
         }
@@ -648,17 +764,22 @@ namespace QuizApi.Services.ExamAssistant
             if (!string.IsNullOrWhiteSpace(requestedCategory) && inventory.Categories.Count == 1)
             {
                 var cat = inventory.Categories[0];
-                sb.AppendLine($"Tồn kho hợp lệ của chủ đề **{cat.Category}**: tổng **{cat.Total} câu** (trong đó **{cat.WithImages} câu có hình ảnh**):");
+                string dupNote = cat.DuplicateCount > 0 ? $", đã loại {cat.DuplicateCount} câu trùng lặp" : string.Empty;
+                sb.AppendLine($"Tồn kho hợp lệ của chủ đề **{cat.Category}**: tổng **{cat.Total} câu** (trong đó **{cat.WithImages} câu có hình ảnh**{dupNote}):");
                 sb.AppendLine($"- Sơ cấp: {cat.ByLevel.GetValueOrDefault("Sơ cấp")} câu ({cat.ByLevelWithImages.GetValueOrDefault("Sơ cấp")} có ảnh)");
                 sb.AppendLine($"- Trung cấp: {cat.ByLevel.GetValueOrDefault("Trung cấp")} câu ({cat.ByLevelWithImages.GetValueOrDefault("Trung cấp")} có ảnh)");
                 sb.Append($"- Cao cấp: {cat.ByLevel.GetValueOrDefault("Cao cấp")} câu ({cat.ByLevelWithImages.GetValueOrDefault("Cao cấp")} có ảnh)");
                 return sb.ToString();
             }
 
-            sb.AppendLine($"Ngân hàng câu hỏi hiện có **{inventory.TotalValidQuestions} câu hợp lệ** thuộc **{inventory.Categories.Count} chủ đề** (**{inventory.TotalWithImages} câu có hình ảnh**):");
+            string totalDupNote = inventory.TotalDuplicateQuestions > 0
+                ? $" · đã loại {inventory.TotalDuplicateQuestions} câu trùng lặp"
+                : string.Empty;
+            sb.AppendLine($"Ngân hàng câu hỏi hiện có **{inventory.TotalValidQuestions} câu hợp lệ** thuộc **{inventory.Categories.Count} chủ đề** (**{inventory.TotalWithImages} câu có hình ảnh**{totalDupNote}):");
             foreach (var cat in inventory.Categories)
             {
-                sb.AppendLine($"- **{cat.Category}**: {cat.Total} câu (Sơ cấp: {cat.ByLevel.GetValueOrDefault("Sơ cấp")}, Trung cấp: {cat.ByLevel.GetValueOrDefault("Trung cấp")}, Cao cấp: {cat.ByLevel.GetValueOrDefault("Cao cấp")}, Ảnh: {cat.WithImages})");
+                string catDupNote = cat.DuplicateCount > 0 ? $", Trùng loại: {cat.DuplicateCount}" : string.Empty;
+                sb.AppendLine($"- **{cat.Category}**: {cat.Total} câu (Sơ cấp: {cat.ByLevel.GetValueOrDefault("Sơ cấp")}, Trung cấp: {cat.ByLevel.GetValueOrDefault("Trung cấp")}, Cao cấp: {cat.ByLevel.GetValueOrDefault("Cao cấp")}, Ảnh: {cat.WithImages}{catDupNote})");
             }
             return sb.ToString().TrimEnd();
         }

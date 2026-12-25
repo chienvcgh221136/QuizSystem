@@ -1526,5 +1526,147 @@ namespace QuizApi.Tests
             Assert.False(res4.GetProperty("hasDraft").GetBoolean());
             Assert.Contains("Hiện tại chủ đề \"Triết học\" chưa có trong Ngân hàng câu hỏi", res4.GetProperty("message").GetString()!);
         }
+
+        [Fact]
+        public async Task Ask_DuplicateQuestionsInBank_InventoryMatchesSelectableCountAndSuggestsMaxCreatable()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            // Seed ASP.NET Core giống dữ liệu thực tế bị trùng: 7 Sơ cấp + 7 Cao cấp + 7 Trung cấp gốc + 14 Trung cấp trùng lặp (= 35 dòng DB, 21 câu không trùng)
+            await SeedQuestionsAsync(db, "ASP.NET Core", "Sơ cấp", 7);
+            await SeedQuestionsAsync(db, "ASP.NET Core", "Cao cấp", 7);
+            var midOriginals = await SeedQuestionsAsync(db, "ASP.NET Core", "Trung cấp", 7);
+
+            for (int copy = 0; copy < 2; copy++)
+            {
+                foreach (var orig in midOriginals)
+                {
+                    db.QuestionBank.Add(new QuestionBank
+                    {
+                        Category = orig.Category,
+                        Level = orig.Level,
+                        Content = orig.Content,
+                        OptionA = orig.OptionA,
+                        OptionB = orig.OptionB,
+                        OptionC = orig.OptionC,
+                        OptionD = orig.OptionD,
+                        CorrectOption = orig.CorrectOption,
+                        ScorePerQuestion = 1.0,
+                        IsActive = true,
+                        CreatedAt = DateTime.UtcNow
+                    });
+                }
+            }
+            await db.SaveChangesAsync();
+
+            var invService = new BankInventoryService(db);
+            var inv = await invService.GetInventoryAsync("ASP.NET Core");
+            Assert.Equal(21, inv.TotalValidQuestions);
+            Assert.Equal(14, inv.TotalDuplicateQuestions);
+            var invCat = Assert.Single(inv.Categories);
+            Assert.Equal(7, invCat.ByLevel["Sơ cấp"]);
+            Assert.Equal(7, invCat.ByLevel["Trung cấp"]);
+            Assert.Equal(7, invCat.ByLevel["Cao cấp"]);
+            Assert.Equal(14, invCat.DuplicateCount);
+
+            var groq = new ScriptedGroqClient();
+            var controller = CreateChatbotController(db, groq);
+
+            // 1. Yêu cầu 35 câu -> báo thiếu 14 câu, tồn kho khớp 21 (không báo mâu thuẫn 35), và gợi ý nút tạo tối đa 21 câu
+            var res35 = ToJson(Assert.IsType<OkObjectResult>(await controller.Ask(new ChatRequest
+            {
+                Message = "Tạo đề ASP.NET CORE 35 câu"
+            })).Value);
+
+            Assert.False(res35.GetProperty("hasDraft").GetBoolean());
+            Assert.False(res35.GetProperty("operationSucceeded").GetBoolean());
+            var msg = res35.GetProperty("message").GetString()!;
+            Assert.Contains("21 câu hợp lệ", msg);
+            Assert.Contains("thiếu 14 câu", msg);
+
+            var respInv = res35.GetProperty("inventory");
+            Assert.Equal(21, respInv.GetProperty("totalValidQuestions").GetInt32());
+            Assert.Equal(14, respInv.GetProperty("totalDuplicateQuestions").GetInt32());
+            var respCat = respInv.GetProperty("categories")[0];
+            Assert.Equal(21, respCat.GetProperty("total").GetInt32());
+            Assert.Equal(7, respCat.GetProperty("byLevel").GetProperty("Trung cấp").GetInt32());
+            Assert.Equal(14, respCat.GetProperty("duplicateCount").GetInt32());
+
+            var actions = res35.GetProperty("suggestedActions").EnumerateArray().ToList();
+            var maxBtn = Assert.Single(actions, a => a.GetProperty("actionType").GetString() == "send_prompt");
+            Assert.Equal("primary", maxBtn.GetProperty("variant").GetString());
+            Assert.Equal("Tạo đề ASP.NET Core 21 câu", maxBtn.GetProperty("prompt").GetString());
+            Assert.Contains(actions, a => a.GetProperty("actionType").GetString() == "open_inventory");
+
+            // 2. Bấm gợi ý tạo tối đa 21 câu -> thành công 21 câu không trùng
+            var res21 = ToJson(Assert.IsType<OkObjectResult>(await controller.Ask(new ChatRequest
+            {
+                Message = maxBtn.GetProperty("prompt").GetString()!
+            })).Value);
+            Assert.True(res21.GetProperty("hasDraft").GetBoolean());
+            Assert.Equal(21, res21.GetProperty("questions").GetArrayLength());
+            Assert.Empty(groq.Calls);
+        }
+
+        [Fact]
+        public async Task BankInventoryService_AndSelector_TreatSameTextWithDifferentImagesAsDistinct()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            // Seed 8 câu chữ khác nhau + 2 câu cùng lời dẫn nhưng khác hình minh họa (= 10 câu hợp lệ)
+            await SeedQuestionsAsync(db, "Toán", "Sơ cấp", 8);
+            db.QuestionBank.AddRange(
+                new QuestionBank
+                {
+                    Category = "Toán",
+                    Level = "Trung cấp",
+                    Content = "Quan sát hình bên dưới và chọn đáp án đúng?",
+                    OptionA = "A",
+                    OptionB = "B",
+                    OptionC = "C",
+                    OptionD = "D",
+                    CorrectOption = "A",
+                    ImageUrl = "/uploads/question-images/diagram_1.png",
+                    ScorePerQuestion = 1.0,
+                    IsActive = true,
+                    CreatedAt = DateTime.UtcNow
+                },
+                new QuestionBank
+                {
+                    Category = "Toán",
+                    Level = "Trung cấp",
+                    Content = "Quan sát hình bên dưới và chọn đáp án đúng?",
+                    OptionA = "A",
+                    OptionB = "B",
+                    OptionC = "C",
+                    OptionD = "D",
+                    CorrectOption = "B",
+                    ImageUrl = "/uploads/question-images/diagram_2.png",
+                    ScorePerQuestion = 1.0,
+                    IsActive = true,
+                    CreatedAt = DateTime.UtcNow
+                });
+            await db.SaveChangesAsync();
+
+            var inv = await new BankInventoryService(db).GetInventoryAsync("Toán");
+            Assert.Equal(10, inv.TotalValidQuestions);
+            Assert.Equal(2, inv.TotalWithImages);
+            Assert.Equal(0, inv.TotalDuplicateQuestions);
+
+            var groq = new ScriptedGroqClient();
+            var controller = CreateChatbotController(db, groq);
+            var res = ToJson(Assert.IsType<OkObjectResult>(await controller.Ask(new ChatRequest
+            {
+                Message = "Tạo đề Toán 10 câu"
+            })).Value);
+
+            Assert.True(res.GetProperty("hasDraft").GetBoolean());
+            Assert.Equal(10, res.GetProperty("questions").GetArrayLength());
+            Assert.Equal(2, res.GetProperty("imageQuestionCount").GetInt32());
+        }
     }
 }
