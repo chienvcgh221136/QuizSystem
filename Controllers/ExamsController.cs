@@ -529,7 +529,9 @@ namespace QuizApi.Controllers
             [FromQuery] int page = 1,
             [FromQuery] int pageSize = 20,
             [FromQuery] string? search = null,
-            [FromQuery] string? status = null)
+            [FromQuery] string? status = null,
+            [FromQuery] string? sortBy = null,
+            [FromQuery] string? sortDir = null)
         {
             if (id <= 0)
                 return BadRequest(new { message = "Mã đề thi không hợp lệ." });
@@ -550,6 +552,34 @@ namespace QuizApi.Controllers
                     normalizedStatus = "Expired";
                 else
                     return BadRequest(new { message = "Trạng thái lọc không hợp lệ. Chỉ chấp nhận: All, Submitted, In_Progress, Expired." });
+            }
+
+            string normalizedSortBy = "startedAt";
+            if (!string.IsNullOrWhiteSpace(sortBy))
+            {
+                var trimmedSort = sortBy.Trim();
+                if (string.Equals(trimmedSort, "startedAt", StringComparison.OrdinalIgnoreCase))
+                    normalizedSortBy = "startedAt";
+                else if (string.Equals(trimmedSort, "score", StringComparison.OrdinalIgnoreCase))
+                    normalizedSortBy = "score";
+                else if (string.Equals(trimmedSort, "duration", StringComparison.OrdinalIgnoreCase))
+                    normalizedSortBy = "duration";
+                else if (string.Equals(trimmedSort, "exitCount", StringComparison.OrdinalIgnoreCase))
+                    normalizedSortBy = "exitCount";
+                else
+                    return BadRequest(new { message = "Trường sắp xếp không hợp lệ. Chỉ chấp nhận: startedAt, score, duration, exitCount." });
+            }
+
+            bool sortAscending = false;
+            if (!string.IsNullOrWhiteSpace(sortDir))
+            {
+                var trimmedDir = sortDir.Trim();
+                if (string.Equals(trimmedDir, "asc", StringComparison.OrdinalIgnoreCase))
+                    sortAscending = true;
+                else if (string.Equals(trimmedDir, "desc", StringComparison.OrdinalIgnoreCase))
+                    sortAscending = false;
+                else
+                    return BadRequest(new { message = "Hướng sắp xếp không hợp lệ. Chỉ chấp nhận: asc, desc." });
             }
 
             try
@@ -646,18 +676,62 @@ namespace QuizApi.Controllers
                 int expiredCount = await allResultsQuery.CountAsync(r => r.Status == "Expired");
                 int inProgressCount = await allResultsQuery.CountAsync(r => r.Status == "In_Progress");
 
-                var scoredQuery = allResultsQuery
-                    .Where(r => (r.Status == "Submitted" || r.Status == "Expired") && r.Score.HasValue);
+                var scoredRows = await allResultsQuery
+                    .Where(r => (r.Status == "Submitted" || r.Status == "Expired") && r.Score.HasValue)
+                    .Select(r => new
+                    {
+                        r.Status,
+                        r.ScoringVersion,
+                        r.Score,
+                        r.Percentage
+                    })
+                    .ToListAsync();
 
-                int scoredAttemptCount = await scoredQuery.CountAsync();
+                int scoredAttemptCount = scoredRows.Count;
                 double? averageScore = scoredAttemptCount > 0
-                    ? Math.Round(await scoredQuery.AverageAsync(r => r.Score!.Value), 2, MidpointRounding.AwayFromZero)
+                    ? Math.Round(scoredRows.Average(r => r.Score!.Value), 2, MidpointRounding.AwayFromZero)
                     : null;
                 double? highestScore = scoredAttemptCount > 0
-                    ? Math.Round(await scoredQuery.MaxAsync(r => r.Score!.Value), 2, MidpointRounding.AwayFromZero)
+                    ? Math.Round(scoredRows.Max(r => r.Score!.Value), 2, MidpointRounding.AwayFromZero)
                     : null;
 
-                // Truy vấn danh sách lượt làm có lọc trạng thái, tìm kiếm học viên và phân trang ở backend
+                int passedCount = 0;
+                int lowScoreCount = 0;
+                int mediumScoreCount = 0;
+                int highScoreCount = 0;
+                int percentageCount = 0;
+
+                foreach (var row in scoredRows)
+                {
+                    var m = ScoringVersionHelper.ResolveResultMetrics(
+                        row.Status,
+                        row.ScoringVersion,
+                        row.Score,
+                        row.Percentage,
+                        exam.TotalScore,
+                        legacyNullPassedWhenMissing: true);
+
+                    if (m.Percentage.HasValue)
+                    {
+                        percentageCount++;
+                        var pct = m.Percentage.Value;
+                        if (pct >= ScoringVersionHelper.PassPercentageThreshold)
+                            passedCount++;
+
+                        if (pct >= 80m)
+                            highScoreCount++;
+                        else if (pct >= 50m)
+                            mediumScoreCount++;
+                        else
+                            lowScoreCount++;
+                    }
+                }
+
+                double? passRate = percentageCount > 0
+                    ? Math.Round(passedCount * 100.0 / percentageCount, 1, MidpointRounding.AwayFromZero)
+                    : null;
+
+                // Truy vấn danh sách lượt làm có lọc trạng thái, tìm kiếm học viên, sắp xếp và phân trang ở backend
                 var attemptsQuery =
                     from r in _context.ExamResults.AsNoTracking()
                     where r.ExamId == id
@@ -688,12 +762,123 @@ namespace QuizApi.Controllers
                 int totalCount = await attemptsQuery.CountAsync();
                 int totalPages = totalCount == 0 ? 0 : (int)Math.Ceiling(totalCount / (double)pageSize);
 
-                var pagedRows = await attemptsQuery
-                    .OrderByDescending(x => x.Result.StartTime)
-                    .ThenByDescending(x => x.Result.ResultId)
-                    .Skip((page - 1) * pageSize)
-                    .Take(pageSize)
-                    .ToListAsync();
+                static int? ComputeDurationSeconds(ExamResult r, DateTime currentNow)
+                {
+                    if (!r.StartTime.HasValue) return null;
+                    bool isDone = r.Status == "Submitted" || r.Status == "Expired";
+                    if (isDone && r.SubmitTime.HasValue)
+                    {
+                        return (int)Math.Max(
+                            0,
+                            Math.Round((r.SubmitTime.Value - r.StartTime.Value).TotalSeconds, MidpointRounding.AwayFromZero));
+                    }
+                    if (r.Status == "In_Progress")
+                    {
+                        return (int)Math.Max(
+                            0,
+                            Math.Round((currentNow - r.StartTime.Value).TotalSeconds, MidpointRounding.AwayFromZero));
+                    }
+                    return null;
+                }
+
+                var pagedRows = normalizedSortBy switch
+                {
+                    "score" => sortAscending
+                        ? await attemptsQuery
+                            .OrderBy(x => (x.Result.Status == "Submitted" || x.Result.Status == "Expired") && x.Result.Score.HasValue ? 0 : 1)
+                            .ThenBy(x => x.Result.Score)
+                            .ThenByDescending(x => x.Result.ResultId)
+                            .Skip((page - 1) * pageSize)
+                            .Take(pageSize)
+                            .ToListAsync()
+                        : await attemptsQuery
+                            .OrderBy(x => (x.Result.Status == "Submitted" || x.Result.Status == "Expired") && x.Result.Score.HasValue ? 0 : 1)
+                            .ThenByDescending(x => x.Result.Score)
+                            .ThenByDescending(x => x.Result.ResultId)
+                            .Skip((page - 1) * pageSize)
+                            .Take(pageSize)
+                            .ToListAsync(),
+                    "exitCount" => sortAscending
+                        ? await attemptsQuery
+                            .OrderBy(x => x.Result.ExitCount)
+                            .ThenByDescending(x => x.Result.ResultId)
+                            .Skip((page - 1) * pageSize)
+                            .Take(pageSize)
+                            .ToListAsync()
+                        : await attemptsQuery
+                            .OrderByDescending(x => x.Result.ExitCount)
+                            .ThenByDescending(x => x.Result.ResultId)
+                            .Skip((page - 1) * pageSize)
+                            .Take(pageSize)
+                            .ToListAsync(),
+                    "duration" => null!,
+                    _ => sortAscending
+                        ? await attemptsQuery
+                            .OrderBy(x => x.Result.StartTime)
+                            .ThenByDescending(x => x.Result.ResultId)
+                            .Skip((page - 1) * pageSize)
+                            .Take(pageSize)
+                            .ToListAsync()
+                        : await attemptsQuery
+                            .OrderByDescending(x => x.Result.StartTime)
+                            .ThenByDescending(x => x.Result.ResultId)
+                            .Skip((page - 1) * pageSize)
+                            .Take(pageSize)
+                            .ToListAsync()
+                };
+
+                if (normalizedSortBy == "duration")
+                {
+                    var durationKeys = await attemptsQuery
+                        .Select(x => new
+                        {
+                            x.Result.ResultId,
+                            x.Result.StartTime,
+                            x.Result.SubmitTime,
+                            x.Result.Status
+                        })
+                        .ToListAsync();
+
+                    var orderedDuration = durationKeys.Select(k => new
+                    {
+                        k.ResultId,
+                        Duration = ComputeDurationSeconds(new ExamResult
+                        {
+                            StartTime = k.StartTime,
+                            SubmitTime = k.SubmitTime,
+                            Status = k.Status
+                        }, now)
+                    });
+
+                    var pagedIds = (sortAscending
+                        ? orderedDuration
+                            .OrderBy(k => k.Duration.HasValue ? 0 : 1)
+                            .ThenBy(k => k.Duration)
+                            .ThenByDescending(k => k.ResultId)
+                        : orderedDuration
+                            .OrderBy(k => k.Duration.HasValue ? 0 : 1)
+                            .ThenByDescending(k => k.Duration)
+                            .ThenByDescending(k => k.ResultId))
+                        .Skip((page - 1) * pageSize)
+                        .Take(pageSize)
+                        .Select(k => k.ResultId)
+                        .ToList();
+
+                    if (pagedIds.Count == 0)
+                    {
+                        pagedRows = await attemptsQuery.Where(_ => false).ToListAsync();
+                    }
+                    else
+                    {
+                        var fetched = await attemptsQuery
+                            .Where(x => pagedIds.Contains(x.Result.ResultId))
+                            .ToListAsync();
+                        var orderLookup = pagedIds
+                            .Select((rid, idx) => new { rid, idx })
+                            .ToDictionary(x => x.rid, x => x.idx);
+                        pagedRows = fetched.OrderBy(r => orderLookup[r.Result.ResultId]).ToList();
+                    }
+                }
 
                 // Chỉ tải liên kết đợt giao thật cho các ResultId trên trang hiện tại (không suy luận từ ExamAssignmentRecipients)
                 var pagedResultIds = pagedRows.Select(x => x.Result.ResultId).ToList();
@@ -854,7 +1039,15 @@ namespace QuizApi.Controllers
                         InProgressCount = inProgressCount,
                         ScoredAttemptCount = scoredAttemptCount,
                         AverageScore = averageScore,
-                        HighestScore = highestScore
+                        HighestScore = highestScore,
+                        PassedCount = passedCount,
+                        PassRate = passRate,
+                        ScoreDistribution = new
+                        {
+                            LowCount = lowScoreCount,
+                            MediumCount = mediumScoreCount,
+                            HighCount = highScoreCount
+                        }
                     },
                     AssignmentsSummary = new
                     {
@@ -4617,6 +4810,314 @@ VĂN BẢN ĐỀ THI:
             catch (Exception ex)
             {
                 return StatusCode(500, new { message = "Lỗi khi xuất đề thi.", error = ex.Message });
+            }
+        }
+
+        [HttpGet("{id}/admin-overview/export")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> ExportAdminExamAttempts(
+            int id,
+            [FromQuery] string? search = null,
+            [FromQuery] string? status = null,
+            [FromQuery] string? sortBy = null,
+            [FromQuery] string? sortDir = null)
+        {
+            if (id <= 0)
+                return BadRequest(new { message = "Mã đề thi không hợp lệ." });
+
+            string? normalizedStatus = null;
+            if (!string.IsNullOrWhiteSpace(status) && !string.Equals(status.Trim(), "All", StringComparison.OrdinalIgnoreCase))
+            {
+                var trimmedStatus = status.Trim();
+                if (string.Equals(trimmedStatus, "Submitted", StringComparison.OrdinalIgnoreCase))
+                    normalizedStatus = "Submitted";
+                else if (string.Equals(trimmedStatus, "In_Progress", StringComparison.OrdinalIgnoreCase))
+                    normalizedStatus = "In_Progress";
+                else if (string.Equals(trimmedStatus, "Expired", StringComparison.OrdinalIgnoreCase))
+                    normalizedStatus = "Expired";
+                else
+                    return BadRequest(new { message = "Trạng thái lọc không hợp lệ. Chỉ chấp nhận: All, Submitted, In_Progress, Expired." });
+            }
+
+            string normalizedSortBy = "startedAt";
+            if (!string.IsNullOrWhiteSpace(sortBy))
+            {
+                var trimmedSort = sortBy.Trim();
+                if (string.Equals(trimmedSort, "startedAt", StringComparison.OrdinalIgnoreCase))
+                    normalizedSortBy = "startedAt";
+                else if (string.Equals(trimmedSort, "score", StringComparison.OrdinalIgnoreCase))
+                    normalizedSortBy = "score";
+                else if (string.Equals(trimmedSort, "duration", StringComparison.OrdinalIgnoreCase))
+                    normalizedSortBy = "duration";
+                else if (string.Equals(trimmedSort, "exitCount", StringComparison.OrdinalIgnoreCase))
+                    normalizedSortBy = "exitCount";
+                else
+                    return BadRequest(new { message = "Trường sắp xếp không hợp lệ. Chỉ chấp nhận: startedAt, score, duration, exitCount." });
+            }
+
+            bool sortAscending = false;
+            if (!string.IsNullOrWhiteSpace(sortDir))
+            {
+                var trimmedDir = sortDir.Trim();
+                if (string.Equals(trimmedDir, "asc", StringComparison.OrdinalIgnoreCase))
+                    sortAscending = true;
+                else if (string.Equals(trimmedDir, "desc", StringComparison.OrdinalIgnoreCase))
+                    sortAscending = false;
+                else
+                    return BadRequest(new { message = "Hướng sắp xếp không hợp lệ. Chỉ chấp nhận: asc, desc." });
+            }
+
+            try
+            {
+                var now = AppTimeHelper.NowVietnam();
+
+                var exam = await _context.Exams
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(e => e.ExamId == id);
+
+                if (exam == null)
+                    return NotFound(new { message = "Không tìm thấy đề thi." });
+
+                var attemptsQuery =
+                    from r in _context.ExamResults.AsNoTracking()
+                    where r.ExamId == id
+                    join u in _context.Users.AsNoTracking() on r.UserId equals u.UserId into userJoin
+                    from user in userJoin.DefaultIfEmpty()
+                    select new
+                    {
+                        Result = r,
+                        FullName = user != null ? user.FullName : null,
+                        Username = user != null ? user.Username : null,
+                        Email = user != null ? user.Email : null
+                    };
+
+                if (normalizedStatus != null)
+                {
+                    attemptsQuery = attemptsQuery.Where(x => x.Result.Status == normalizedStatus);
+                }
+
+                if (!string.IsNullOrWhiteSpace(search))
+                {
+                    var term = search.Trim().ToLower();
+                    attemptsQuery = attemptsQuery.Where(x =>
+                        (x.FullName != null && x.FullName.ToLower().Contains(term)) ||
+                        (x.Username != null && x.Username.ToLower().Contains(term)) ||
+                        (x.Email != null && x.Email.ToLower().Contains(term)));
+                }
+
+                static int? ComputeDurationSeconds(ExamResult r, DateTime currentNow)
+                {
+                    if (!r.StartTime.HasValue) return null;
+                    bool isDone = r.Status == "Submitted" || r.Status == "Expired";
+                    if (isDone && r.SubmitTime.HasValue)
+                    {
+                        return (int)Math.Max(
+                            0,
+                            Math.Round((r.SubmitTime.Value - r.StartTime.Value).TotalSeconds, MidpointRounding.AwayFromZero));
+                    }
+                    if (r.Status == "In_Progress")
+                    {
+                        return (int)Math.Max(
+                            0,
+                            Math.Round((currentNow - r.StartTime.Value).TotalSeconds, MidpointRounding.AwayFromZero));
+                    }
+                    return null;
+                }
+
+                var rawRows = await attemptsQuery.ToListAsync();
+
+                var sortedRows = normalizedSortBy switch
+                {
+                    "score" => sortAscending
+                        ? rawRows
+                            .OrderBy(x => (x.Result.Status == "Submitted" || x.Result.Status == "Expired") && x.Result.Score.HasValue ? 0 : 1)
+                            .ThenBy(x => x.Result.Score)
+                            .ThenByDescending(x => x.Result.ResultId)
+                            .ToList()
+                        : rawRows
+                            .OrderBy(x => (x.Result.Status == "Submitted" || x.Result.Status == "Expired") && x.Result.Score.HasValue ? 0 : 1)
+                            .ThenByDescending(x => x.Result.Score)
+                            .ThenByDescending(x => x.Result.ResultId)
+                            .ToList(),
+                    "exitCount" => sortAscending
+                        ? rawRows.OrderBy(x => x.Result.ExitCount).ThenByDescending(x => x.Result.ResultId).ToList()
+                        : rawRows.OrderByDescending(x => x.Result.ExitCount).ThenByDescending(x => x.Result.ResultId).ToList(),
+                    "duration" => sortAscending
+                        ? rawRows
+                            .OrderBy(x => ComputeDurationSeconds(x.Result, now).HasValue ? 0 : 1)
+                            .ThenBy(x => ComputeDurationSeconds(x.Result, now))
+                            .ThenByDescending(x => x.Result.ResultId)
+                            .ToList()
+                        : rawRows
+                            .OrderBy(x => ComputeDurationSeconds(x.Result, now).HasValue ? 0 : 1)
+                            .ThenByDescending(x => ComputeDurationSeconds(x.Result, now))
+                            .ThenByDescending(x => x.Result.ResultId)
+                            .ToList(),
+                    _ => sortAscending
+                        ? rawRows.OrderBy(x => x.Result.StartTime).ThenByDescending(x => x.Result.ResultId).ToList()
+                        : rawRows.OrderByDescending(x => x.Result.StartTime).ThenByDescending(x => x.Result.ResultId).ToList()
+                };
+
+                var resultIds = sortedRows.Select(x => x.Result.ResultId).ToList();
+                var linksByResultId = resultIds.Count > 0
+                    ? (await _context.ExamResultAssignmentLinks
+                        .AsNoTracking()
+                        .Where(l => resultIds.Contains(l.ResultId))
+                        .OrderBy(l => l.AssignmentId)
+                        .ToListAsync())
+                        .GroupBy(l => l.ResultId)
+                        .ToDictionary(g => g.Key, g => g.Select(l => l.AssignmentId).ToList())
+                    : new Dictionary<int, List<int>>();
+
+                var assignmentTitleMap = (await _context.ExamAssignments
+                    .AsNoTracking()
+                    .Where(a => a.ExamId == id)
+                    .Select(a => new { a.AssignmentId, a.Title })
+                    .ToListAsync())
+                    .ToDictionary(
+                        a => a.AssignmentId,
+                        a => !string.IsNullOrWhiteSpace(a.Title) ? a.Title.Trim() : $"Đợt #{a.AssignmentId}");
+
+                static string FormatVn(DateTime? dt) =>
+                    dt.HasValue ? dt.Value.ToString("dd/MM/yyyy HH:mm") : string.Empty;
+
+                static string MapStatusLabel(string? s) => s switch
+                {
+                    "Submitted" => "Đã nộp",
+                    "Expired" => "Hết giờ",
+                    "In_Progress" => "Đang làm",
+                    _ => s ?? string.Empty
+                };
+
+                using var workbook = new XLWorkbook();
+                var ws = workbook.Worksheets.Add("Bảng điểm");
+
+                ws.Cell(1, 1).Value = $"Bảng điểm đề thi: {exam.Title}";
+                ws.Cell(1, 1).Style.Font.Bold = true;
+                ws.Cell(1, 1).Style.Font.FontSize = 13;
+
+                ws.Cell(2, 1).Value = $"Xuất lúc: {now:dd/MM/yyyy HH:mm:ss} (GMT+7) · Tổng số lượt: {sortedRows.Count}";
+                ws.Cell(2, 1).Style.Font.Italic = true;
+                ws.Cell(2, 1).Style.Font.FontColor = XLColor.FromHtml("#475569");
+
+                string[] headers =
+                {
+                    "STT",
+                    "Học viên",
+                    "Username",
+                    "Email",
+                    "Trạng thái",
+                    "Điểm",
+                    "Thang điểm",
+                    "Số câu đúng",
+                    "Tổng câu",
+                    "Tỷ lệ (%)",
+                    "Bắt đầu (GMT+7)",
+                    "Kết thúc (GMT+7)",
+                    "Thời lượng (giây)",
+                    "Số lần thoát",
+                    "Đợt giao"
+                };
+
+                const int headerRowIndex = 4;
+                for (int c = 0; c < headers.Length; c++)
+                {
+                    var cell = ws.Cell(headerRowIndex, c + 1);
+                    cell.Value = headers[c];
+                    cell.Style.Font.Bold = true;
+                    cell.Style.Font.FontColor = XLColor.FromHtml("#0f172a");
+                    cell.Style.Fill.BackgroundColor = XLColor.FromHtml("#e2e8f0");
+                    cell.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+                    cell.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+                    cell.Style.Border.OutsideBorder = XLBorderStyleValues.Thin;
+                    cell.Style.Border.OutsideBorderColor = XLColor.FromHtml("#cbd5e1");
+                }
+                ws.Row(headerRowIndex).Height = 24;
+
+                int rowIndex = headerRowIndex + 1;
+                for (int i = 0; i < sortedRows.Count; i++)
+                {
+                    var item = sortedRows[i];
+                    var r = item.Result;
+                    bool isCompleted = r.Status == "Submitted" || r.Status == "Expired";
+                    var metrics = ScoringVersionHelper.ResolveResultMetrics(
+                        r.Status,
+                        r.ScoringVersion,
+                        r.Score,
+                        r.Percentage,
+                        exam.TotalScore,
+                        legacyNullPassedWhenMissing: true);
+                    int? durationSeconds = ComputeDurationSeconds(r, now);
+
+                    var linkedIds = new List<int>();
+                    if (linksByResultId.TryGetValue(r.ResultId, out var fromLinks))
+                    {
+                        foreach (var aId in fromLinks)
+                            if (!linkedIds.Contains(aId)) linkedIds.Add(aId);
+                    }
+                    if (r.AssignmentId.HasValue && !linkedIds.Contains(r.AssignmentId.Value))
+                        linkedIds.Add(r.AssignmentId.Value);
+
+                    var assignmentTitles = string.Join("; ", linkedIds
+                        .Where(aId => assignmentTitleMap.ContainsKey(aId))
+                        .Select(aId => assignmentTitleMap[aId]));
+
+                    string studentName = !string.IsNullOrWhiteSpace(item.FullName)
+                        ? item.FullName.Trim()
+                        : (!string.IsNullOrWhiteSpace(item.Username) ? item.Username.Trim() : $"Học viên #{r.UserId}");
+
+                    ws.Cell(rowIndex, 1).Value = i + 1;
+                    ws.Cell(rowIndex, 2).SetValue(studentName);
+                    ws.Cell(rowIndex, 3).SetValue(item.Username ?? string.Empty);
+                    ws.Cell(rowIndex, 4).SetValue(item.Email ?? string.Empty);
+                    ws.Cell(rowIndex, 5).SetValue(MapStatusLabel(r.Status));
+
+                    if (isCompleted && r.Score.HasValue)
+                        ws.Cell(rowIndex, 6).Value = Math.Round(r.Score.Value, 2, MidpointRounding.AwayFromZero);
+                    if (isCompleted && metrics.MaxScore.HasValue)
+                        ws.Cell(rowIndex, 7).Value = Math.Round(metrics.MaxScore.Value, 2, MidpointRounding.AwayFromZero);
+                    if (isCompleted && r.CorrectAnswers.HasValue)
+                        ws.Cell(rowIndex, 8).Value = r.CorrectAnswers.Value;
+                    if (r.TotalQuestions.HasValue)
+                        ws.Cell(rowIndex, 9).Value = r.TotalQuestions.Value;
+                    if (isCompleted && metrics.Percentage.HasValue)
+                        ws.Cell(rowIndex, 10).Value = (double)metrics.Percentage.Value;
+
+                    ws.Cell(rowIndex, 11).SetValue(FormatVn(r.StartTime));
+                    ws.Cell(rowIndex, 12).SetValue(isCompleted ? FormatVn(r.SubmitTime) : string.Empty);
+                    if (durationSeconds.HasValue)
+                        ws.Cell(rowIndex, 13).Value = durationSeconds.Value;
+                    ws.Cell(rowIndex, 14).Value = r.ExitCount;
+                    ws.Cell(rowIndex, 15).SetValue(assignmentTitles);
+
+                    for (int c = 1; c <= headers.Length; c++)
+                    {
+                        var cell = ws.Cell(rowIndex, c);
+                        cell.Style.Border.OutsideBorder = XLBorderStyleValues.Thin;
+                        cell.Style.Border.OutsideBorderColor = XLColor.FromHtml("#e2e8f0");
+                        cell.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+                    }
+
+                    rowIndex++;
+                }
+
+                double[] widths = { 6, 24, 16, 26, 13, 10, 12, 13, 11, 12, 18, 18, 17, 13, 28 };
+                for (int c = 0; c < widths.Length; c++)
+                {
+                    ws.Column(c + 1).Width = widths[c];
+                }
+                ws.SheetView.FreezeRows(headerRowIndex);
+
+                using var stream = new MemoryStream();
+                workbook.SaveAs(stream);
+                return File(
+                    stream.ToArray(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    $"BangDiem_{id}.xlsx");
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = "Lỗi khi xuất file Excel bảng điểm.", error = ex.Message });
             }
         }
     }
