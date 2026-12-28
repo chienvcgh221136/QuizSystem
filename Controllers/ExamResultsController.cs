@@ -1846,9 +1846,10 @@ namespace QuizApi.Controllers
                 if (resultId <= 0)
                     return BadRequest(new { message = "ResultId không hợp lệ." });
 
+                bool isAdmin = User.IsInRole("Admin");
                 var result = await _context.ExamResults
                     .AsNoTracking()
-                    .FirstOrDefaultAsync(r => r.ResultId == resultId && r.UserId == userId);
+                    .FirstOrDefaultAsync(r => r.ResultId == resultId && (isAdmin || r.UserId == userId));
 
                 if (result == null)
                     return NotFound(new { message = "Không tìm thấy kết quả bài thi." });

@@ -665,7 +665,98 @@ namespace QuizApi.Tests
             Assert.IsType<BadRequestObjectResult>(await controller.GetAdminExamOverview(1, pageSize: 0));
             Assert.IsType<BadRequestObjectResult>(await controller.GetAdminExamOverview(1, pageSize: 101));
             Assert.IsType<BadRequestObjectResult>(await controller.GetAdminExamOverview(1, status: "InvalidStatus"));
+            Assert.IsType<BadRequestObjectResult>(await controller.GetAdminExamOverview(1, sortBy: "invalidField"));
+            Assert.IsType<BadRequestObjectResult>(await controller.GetAdminExamOverview(1, sortDir: "sideways"));
             Assert.IsType<NotFoundObjectResult>(await controller.GetAdminExamOverview(999));
+        }
+
+        [Fact]
+        public async Task GetAdminExamOverview_ComputesPassRateAndScoreDistribution_AndSortsByScoreDurationAndExitCount()
+        {
+            var fixedNow = new DateTime(2026, 12, 20, 16, 0, 0);
+            using var timeScope = AppTimeHelper.OverrideNow(fixedNow);
+            await using var conn = CreateConnectionWithoutUniqueAttempt();
+            await using var db = CreateContext(conn);
+
+            var admin = new User { Username = "admin", PasswordHash = "h", FullName = "Admin", Role = "Admin", IsActive = true, CreatedAt = fixedNow.AddDays(-5) };
+            var uLow = new User { Username = "low", PasswordHash = "h", FullName = "Low Score", Role = "User", IsActive = true, CreatedAt = fixedNow.AddDays(-3) };
+            var uMid = new User { Username = "mid", PasswordHash = "h", FullName = "Mid Score", Role = "User", IsActive = true, CreatedAt = fixedNow.AddDays(-3) };
+            var uHigh = new User { Username = "high", PasswordHash = "h", FullName = "High Score", Role = "User", IsActive = true, CreatedAt = fixedNow.AddDays(-3) };
+            var uLive = new User { Username = "live", PasswordHash = "h", FullName = "In Progress", Role = "User", IsActive = true, CreatedAt = fixedNow.AddDays(-3) };
+            db.Users.AddRange(admin, uLow, uMid, uHigh, uLive);
+            await db.SaveChangesAsync();
+
+            var exam = new Exam
+            {
+                Title = "Đề kiểm tra sort & distribution",
+                Category = "Toán",
+                Level = "Trung bình",
+                TimeLimit = 20,
+                TotalScore = 10,
+                Status = "Published",
+                AccessMode = "Public",
+                CreatedBy = "admin",
+                CreatedAt = fixedNow.AddDays(-1)
+            };
+            db.Exams.Add(exam);
+            await db.SaveChangesAsync();
+
+            db.ExamResults.AddRange(
+                // Low: 3.0 (30%), duration 30s, 3 exits
+                new ExamResult { ExamId = exam.ExamId, UserId = uLow.UserId, StartTime = fixedNow.AddMinutes(-30), SubmitTime = fixedNow.AddMinutes(-30).AddSeconds(30), Score = 3.0, Status = "Submitted", ScoringVersion = ScoringVersionHelper.Scale10V1, Percentage = 30m, ExitCount = 3 },
+                // Mid: 6.0 (60%), duration 600s, 1 exit
+                new ExamResult { ExamId = exam.ExamId, UserId = uMid.UserId, StartTime = fixedNow.AddMinutes(-20), SubmitTime = fixedNow.AddMinutes(-10), Score = 6.0, Status = "Submitted", ScoringVersion = ScoringVersionHelper.Scale10V1, Percentage = 60m, ExitCount = 1 },
+                // High: 9.0 (90%), duration 300s, 0 exits
+                new ExamResult { ExamId = exam.ExamId, UserId = uHigh.UserId, StartTime = fixedNow.AddMinutes(-15), SubmitTime = fixedNow.AddMinutes(-10), Score = 9.0, Status = "Submitted", ScoringVersion = ScoringVersionHelper.Scale10V1, Percentage = 90m, ExitCount = 0 },
+                // In_Progress: null score, duration 120s, 0 exits
+                new ExamResult { ExamId = exam.ExamId, UserId = uLive.UserId, StartTime = fixedNow.AddMinutes(-2), SubmitTime = null, Score = null, Status = "In_Progress", ScoringVersion = ScoringVersionHelper.Scale10V1, ExitCount = 0 }
+            );
+            await db.SaveChangesAsync();
+
+            var controller = CreateController(db, admin.UserId);
+
+            // Sort by score DESC -> high (9), mid (6), low (3), live (null last)
+            var byScoreDesc = SerializeOkResult(await controller.GetAdminExamOverview(exam.ExamId, sortBy: "score", sortDir: "desc"));
+            var stats = byScoreDesc.GetProperty("stats");
+            Assert.Equal(2, stats.GetProperty("passedCount").GetInt32());
+            Assert.Equal(66.7, stats.GetProperty("passRate").GetDouble(), 1);
+            var dist = stats.GetProperty("scoreDistribution");
+            Assert.Equal(1, dist.GetProperty("lowCount").GetInt32());
+            Assert.Equal(1, dist.GetProperty("mediumCount").GetInt32());
+            Assert.Equal(1, dist.GetProperty("highCount").GetInt32());
+
+            var scoreDescUsers = byScoreDesc.GetProperty("attempts").EnumerateArray().Select(a => a.GetProperty("username").GetString()).ToList();
+            Assert.Equal(new[] { "high", "mid", "low", "live" }, scoreDescUsers);
+
+            // Sort by score ASC -> low (3), mid (6), high (9), live (still null last!)
+            var byScoreAsc = SerializeOkResult(await controller.GetAdminExamOverview(exam.ExamId, sortBy: "score", sortDir: "asc"));
+            var scoreAscUsers = byScoreAsc.GetProperty("attempts").EnumerateArray().Select(a => a.GetProperty("username").GetString()).ToList();
+            Assert.Equal(new[] { "low", "mid", "high", "live" }, scoreAscUsers);
+
+            // Sort by duration ASC -> low (30s), live (120s), high (300s), mid (600s)
+            var byDurAsc = SerializeOkResult(await controller.GetAdminExamOverview(exam.ExamId, sortBy: "duration", sortDir: "asc"));
+            var durAscUsers = byDurAsc.GetProperty("attempts").EnumerateArray().Select(a => a.GetProperty("username").GetString()).ToList();
+            Assert.Equal(new[] { "low", "live", "high", "mid" }, durAscUsers);
+
+            // Sort by exitCount DESC -> low (3), mid (1), ...
+            var byExitDesc = SerializeOkResult(await controller.GetAdminExamOverview(exam.ExamId, sortBy: "exitCount", sortDir: "desc"));
+            var exitDescUsers = byExitDesc.GetProperty("attempts").EnumerateArray().Select(a => a.GetProperty("username").GetString()).ToList();
+            Assert.Equal("low", exitDescUsers[0]);
+            Assert.Equal("mid", exitDescUsers[1]);
+
+            // Export Excel respects status filter and sortBy/sortDir and produces a valid .xlsx workbook
+            var exportResult = Assert.IsType<FileContentResult>(
+                await controller.ExportAdminExamAttempts(exam.ExamId, status: "Submitted", sortBy: "score", sortDir: "desc"));
+            Assert.Equal("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", exportResult.ContentType);
+            Assert.EndsWith(".xlsx", exportResult.FileDownloadName);
+            using var ms = new System.IO.MemoryStream(exportResult.FileContents);
+            using var wb = new ClosedXML.Excel.XLWorkbook(ms);
+            var ws = wb.Worksheet("Bảng điểm");
+            Assert.Equal("High Score", ws.Cell(5, 2).GetString());
+            Assert.Equal(9.0, ws.Cell(5, 6).GetDouble(), 2);
+            Assert.Equal("Mid Score", ws.Cell(6, 2).GetString());
+            Assert.Equal("Low Score", ws.Cell(7, 2).GetString());
+            Assert.True(ws.Cell(8, 2).IsEmpty());
         }
     }
 }
