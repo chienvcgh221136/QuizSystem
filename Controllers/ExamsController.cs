@@ -92,11 +92,6 @@ namespace QuizApi.Controllers
         private const int MinExamQuestionCount = 10;
         private const int MaxExamQuestionCount = 100;
 
-        private static readonly Dictionary<string, string> CategoryCanonicalMap = new(StringComparer.OrdinalIgnoreCase)
-        {
-            { "Math", "Toán" }
-        };
-
         private static readonly Dictionary<string, string> LevelCanonicalMap = new(StringComparer.OrdinalIgnoreCase)
         {
             { "Sơ cấp", "Sơ cấp" },
@@ -133,24 +128,10 @@ namespace QuizApi.Controllers
         };
 
         private static string CanonicalizeCategory(string? s)
-        {
-            if (string.IsNullOrWhiteSpace(s)) return string.Empty;
-            var trimmed = Regex.Replace(s.Trim(), @"\s+", " ");
-            return CategoryCanonicalMap.TryGetValue(trimmed, out var mapped) ? mapped : trimmed;
-        }
-
-        private static string NormalizeCategoryForCompare(string? s)
-        {
-            return CanonicalizeCategory(s).ToLowerInvariant();
-        }
+            => QuestionExcelHelper.CanonicalizeCategory(s);
 
         private static bool IsCategoryMatch(string? examCategory, string? questionCategory)
-        {
-            var a = NormalizeCategoryForCompare(examCategory);
-            var b = NormalizeCategoryForCompare(questionCategory);
-            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
-            return string.Equals(a, b, StringComparison.Ordinal);
-        }
+            => QuestionBankCandidateLoader.IsCategoryMatch(examCategory, questionCategory);
 
         private static bool TryNormalizeLevel(string? level, out string canonical)
         {

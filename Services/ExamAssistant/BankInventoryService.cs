@@ -23,6 +23,8 @@ namespace QuizApi.Services.ExamAssistant
             { "IT",           new[] { "công nghệ thông tin", "cntt", "information technology", "it" } },
             { "SQL",          new[] { "sql", "sql server", "database", "db", "t-sql", "tsql" } },
             { "Toán",         new[] { "toán", "math", "toán học", "mathematics" } },
+            { "Địa lý",       new[] { "địa lý", "địa lí", "dia ly", "dia li", "geography" } },
+            { "Vật lý",       new[] { "vật lý", "vật lí", "vat ly", "vat li", "physics" } },
         };
 
         public static readonly Dictionary<string, string[]> LevelAliases = new(StringComparer.OrdinalIgnoreCase)
@@ -47,6 +49,57 @@ namespace QuizApi.Services.ExamAssistant
         private static readonly Regex MultiWhitespaceRegex = new(
             @"\s+",
             RegexOptions.Compiled);
+
+        private static readonly Regex VietnameseOpenSyllableYRegex = new(
+            @"(?<![a-z])([bcdfghklmnpqrstvx]|ch|gh|gi|kh|ng|ngh|nh|ph|qu|th|tr)y(?![a-z])",
+            RegexOptions.Compiled);
+
+        private static readonly Regex VietnameseAccentedOpenSyllableIRegex = new(
+            @"(?<![\p{L}])([bcdfghklmnpqrstvx]|ch|gh|gi|kh|ng|ngh|nh|ph|qu|th|tr)([iíìỉĩị])(?![\p{L}])",
+            RegexOptions.Compiled);
+
+        /// <summary>
+        /// Quy đổi chính tả i/y tiếng Việt ở âm tiết mở (ly/li, ky/ki, my/mi...) trên chuỗi đã bỏ dấu, chữ thường.
+        /// Giữ nguyên độ dài chuỗi (1 ký tự y -> 1 ký tự i) để không làm lệch chỉ số khớp span.
+        /// </summary>
+        public static string FoldVietnameseIY(string? foldedLowerValue)
+        {
+            if (string.IsNullOrEmpty(foldedLowerValue)) return string.Empty;
+            return VietnameseOpenSyllableYRegex.Replace(foldedLowerValue, "$1i");
+        }
+
+        /// <summary>
+        /// Chuẩn hóa tên chủ đề để so khớp (bỏ dấu + đồng nhất chính tả i/y tiếng Việt, giữ ký hiệu như #, +, .).
+        /// </summary>
+        public static string NormalizeCategoryForMatch(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+            var folded = FoldVietnameseIY(RemoveDiacriticsAndLower(value));
+            return MultiWhitespaceRegex.Replace(folded, " ").Trim();
+        }
+
+        /// <summary>
+        /// Khóa gom nhóm chủ đề trong tồn kho: giữ dấu thanh và ký hiệu (#, +, .), chỉ gộp biến thể chính tả i/y (VD: "Địa lý 12" &amp; "Địa lí 12").
+        /// </summary>
+        public static string BuildCategoryGroupKey(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+            var lower = MultiWhitespaceRegex.Replace(value.Trim().Normalize(NormalizationForm.FormC).ToLowerInvariant(), " ");
+            return VietnameseAccentedOpenSyllableIRegex.Replace(lower, m =>
+            {
+                var mapped = m.Groups[2].Value[0] switch
+                {
+                    'i' => 'y',
+                    'í' => 'ý',
+                    'ì' => 'ỳ',
+                    'ỉ' => 'ỷ',
+                    'ĩ' => 'ỹ',
+                    'ị' => 'ỵ',
+                    var ch => ch
+                };
+                return m.Groups[1].Value + mapped;
+            });
+        }
 
         public static string RemoveDiacriticsAndLower(string? value)
         {
@@ -214,7 +267,7 @@ namespace QuizApi.Services.ExamAssistant
 
             var byCategory = activeQuestions
                 .Where(q => q != null && q.IsActive)
-                .GroupBy(q => QuestionExcelHelper.CanonicalizeCategory(q.Category), StringComparer.OrdinalIgnoreCase);
+                .GroupBy(q => BuildCategoryGroupKey(QuestionExcelHelper.CanonicalizeCategory(q.Category)), StringComparer.OrdinalIgnoreCase);
 
             foreach (var group in byCategory)
             {
@@ -429,12 +482,13 @@ namespace QuizApi.Services.ExamAssistant
                     return kv.Key;
             }
 
+            var normalizedTrimmed = NormalizeCategoryForMatch(trimmed);
             foreach (var kv in CategoryAliases)
             {
                 foreach (var alias in kv.Value)
                 {
                     if (string.Equals(trimmed, alias, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(NormalizeForMatch(trimmed), NormalizeForMatch(alias), StringComparison.Ordinal))
+                        string.Equals(normalizedTrimmed, NormalizeCategoryForMatch(alias), StringComparison.Ordinal))
                     {
                         return kv.Key;
                     }
@@ -459,7 +513,7 @@ namespace QuizApi.Services.ExamAssistant
                 return true;
             }
 
-            return string.Equals(NormalizeForMatch(lTrim), NormalizeForMatch(rTrim), StringComparison.Ordinal);
+            return string.Equals(NormalizeCategoryForMatch(lTrim), NormalizeCategoryForMatch(rTrim), StringComparison.Ordinal);
         }
 
         /// <summary>
@@ -681,7 +735,7 @@ namespace QuizApi.Services.ExamAssistant
 
             var list = filtered.ToList();
             var categoryDtos = list
-                .GroupBy(c => c.CanonicalCategory, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(c => QuestionBankCandidateLoader.BuildCategoryGroupKey(c.CanonicalCategory), StringComparer.OrdinalIgnoreCase)
                 .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(g =>
                 {

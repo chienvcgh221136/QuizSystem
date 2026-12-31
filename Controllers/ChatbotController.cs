@@ -74,15 +74,7 @@ namespace QuizApi.Controllers
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.Create(System.Text.Unicode.UnicodeRanges.All)
         };
 
-        private static readonly Dictionary<string, string[]> CategoryAliases = new(StringComparer.OrdinalIgnoreCase)
-        {
-            { "ASP.NET Core", new[] { "asp.net core", "aspnet core", "asp net core", "asp.net", "aspnet", "asp net" } },
-            { "C#",           new[] { "c#", "csharp", "c sharp" } },
-            { ".NET Core",    new[] { "dotnet", ".net", ".net core", "dotnet core" } },
-            { "IT",           new[] { "công nghệ thông tin", "cntt", "information technology", "it" } },
-            { "SQL",          new[] { "sql", "sql server", "database", "db", "t-sql", "tsql" } },
-            { "Toán",         new[] { "toán", "math", "toán học", "mathematics" } },
-        };
+        private static Dictionary<string, string[]> CategoryAliases => QuestionBankCandidateLoader.CategoryAliases;
 
         private static bool ContainsAlias(string source, string alias)
         {
@@ -1800,37 +1792,13 @@ namespace QuizApi.Controllers
         /// tên category hoặc alias. Trả về null nếu không nhận ra.
         /// </summary>
         internal static string? ResolveCanonicalCategory(string category)
-        {
-            if (string.IsNullOrWhiteSpace(category)) return null;
-
-            // Tìm match trong CategoryAliases
-            foreach (var kv in CategoryAliases)
-            {
-                // So khớp với chính canonical key
-                if (string.Equals(category.Trim(), kv.Key, StringComparison.OrdinalIgnoreCase))
-                    return kv.Key;
-
-                // So khớp với aliases
-                if (kv.Value.Any(alias => string.Equals(category.Trim(), alias, StringComparison.OrdinalIgnoreCase)))
-                    return kv.Key;
-            }
-
-            // Không nhận ra → trả nguyên bản (để match exact với DB)
-            return category.Trim();
-        }
+            => QuestionBankCandidateLoader.ResolveCanonicalCategory(category);
 
         internal static bool IsCategoryMatch(string dbCategory, string requestedCategory)
         {
             if (string.IsNullOrWhiteSpace(dbCategory)) return false;
-
-            // Resolve cả hai về canonical key
-            var requestedCanonical = ResolveCanonicalCategory(requestedCategory);
-            var dbCanonical = ResolveCanonicalCategory(dbCategory);
-
-            if (string.IsNullOrWhiteSpace(requestedCanonical)) return true; // không lọc
-
-            // So sánh exact canonical key
-            return string.Equals(dbCanonical, requestedCanonical, StringComparison.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(requestedCategory)) return true; // không lọc
+            return QuestionBankCandidateLoader.IsCategoryMatch(dbCategory, requestedCategory);
         }
 
         private static string CanonicalizeLevel(string level)
@@ -2475,7 +2443,7 @@ namespace QuizApi.Controllers
         }
 
         private static readonly System.Text.RegularExpressions.Regex TutorInternalTagRegex = new(
-            @"\[(?:PRACTICE_Q[^\]]*|ResultId\s*=\s*\d+|ĐỀ THI ĐANG XEM[^\]]*|TỔNG HỢP KẾT QUẢ[^\]]*|NGUỒN_GIẢNG_BÀI|HÌNH_ẢNH|TRỐNG)\]\s*:?|<\/?(?:student_memory|strict_rules|current_turn_mode)>",
+            @"\[(?:PRACTICE_Q[^\]]*|ResultId\s*=\s*\d+|ĐỀ THI ĐANG XEM[^\]]*|TỔNG HỢP KẾT QUẢ[^\]]*|Câu hỏi đang đính kèm ở lượt này[^\]]*|NGUỒN_GIẢNG_BÀI|HÌNH_ẢNH|TRỐNG)\]\s*:?|<\/?(?:student_memory|strict_rules|current_turn_mode)>",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 
         private static readonly System.Text.RegularExpressions.Regex QuizExplainOrAnswerRegex = new(
@@ -2524,7 +2492,8 @@ namespace QuizApi.Controllers
             "[PRACTICE_Q",
             "[ResultId",
             "[ĐỀ THI ĐANG XEM",
-            "[TỔNG HỢP KẾT QUẢ"
+            "[TỔNG HỢP KẾT QUẢ",
+            "[Câu hỏi đang đính kèm ở lượt này"
         };
 
         internal static bool IsFlashcardQuizRequest(string? message)
@@ -2993,6 +2962,7 @@ namespace QuizApi.Controllers
             public List<ChatMessage> History { get; init; } = new();
             public string SystemPrompt { get; init; } = string.Empty;
             public string UserMessage { get; init; } = string.Empty;
+            public string LlmUserMessage { get; init; } = string.Empty;
             public string? ImageDataUrl { get; init; }
             public int? ResolvedResultId { get; init; }
             public int? ResolvedQuestionOrder { get; init; }
@@ -3485,6 +3455,7 @@ namespace QuizApi.Controllers
                 History = turn.History,
                 SystemPrompt = turn.SystemPrompt,
                 UserMessage = turn.UserMessage,
+                LlmUserMessage = turn.LlmUserMessage,
                 ImageDataUrl = turn.ImageDataUrl,
                 ResolvedResultId = turn.ResolvedResultId,
                 ResolvedQuestionOrder = turn.ResolvedQuestionOrder,
@@ -3765,7 +3736,8 @@ namespace QuizApi.Controllers
                 // Che PII 2 chiều cho bản sao lịch sử & câu hỏi trước khi gửi LLM (không sửa SystemPrompt / dữ liệu lưu DB)
                 var piiMasker = new TutorPiiMasker();
                 var maskedHistory = piiMasker.MaskHistory(prepared.History);
-                var maskedUserMessage = piiMasker.Mask(prepared.UserMessage);
+                var maskedUserMessage = piiMasker.Mask(
+                    string.IsNullOrEmpty(prepared.LlmUserMessage) ? prepared.UserMessage : prepared.LlmUserMessage);
 
                 GroqCompletionResult completion;
                 using (AiExecutionScope.Begin(execContext))
@@ -4079,7 +4051,8 @@ namespace QuizApi.Controllers
             var fullResponse = new StringBuilder();
             var piiMasker = new TutorPiiMasker();
             var maskedHistory = piiMasker.MaskHistory(prepared.History);
-            var maskedUserMessage = piiMasker.Mask(prepared.UserMessage);
+            var maskedUserMessage = piiMasker.Mask(
+                string.IsNullOrEmpty(prepared.LlmUserMessage) ? prepared.UserMessage : prepared.LlmUserMessage);
             var streamSanitizer = new TutorStreamSanitizer(prepared.IsFlashcardQuizRequest);
             var piiUnmasker = piiMasker.CreateStreamUnmasker();
 

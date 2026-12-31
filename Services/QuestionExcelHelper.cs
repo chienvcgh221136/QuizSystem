@@ -81,7 +81,13 @@ namespace QuizApi.Services
 
         private static readonly Dictionary<string, string> CategoryCanonicalMap = new(StringComparer.OrdinalIgnoreCase)
         {
-            { "Math", "Toán" }
+            { "Math", "Toán" },
+            { "Địa lí", "Địa lý" },
+            { "Dia ly", "Địa lý" },
+            { "Dia li", "Địa lý" },
+            { "Vật lí", "Vật lý" },
+            { "Vat ly", "Vật lý" },
+            { "Vat li", "Vật lý" }
         };
 
         private static readonly Dictionary<string, string> LevelCanonicalMap = new(StringComparer.OrdinalIgnoreCase)

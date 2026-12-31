@@ -11,7 +11,9 @@ using System.Collections.Generic;
 using System.Data;
 using System.Linq;
 using System.Net.Http;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -30,7 +32,13 @@ namespace QuizApi.Services
         public const int MaxConcurrencyAttempts = 3;
         public const int MaxAiPromptInputChars = 8000;
         public const int MaxAiResponseTokens = 2000;
-        public const int CurrentAiPromptVersion = 2;
+        public const int CurrentAiPromptVersion = 3;
+
+        // Giữ nguyên tiếng Việt Unicode khi gửi LLM, vẫn escape ký tự nhạy cảm (<, >, `, &) để chống prompt injection
+        private static readonly JsonSerializerOptions AiPromptJsonOptions = new()
+        {
+            Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
+        };
         public const string QuestionImageUnavailableCode = "QUESTION_IMAGE_UNAVAILABLE";
         public const string QuestionImageUnavailableMessage =
             "Hình ảnh của câu hỏi này đang bị lỗi hoặc không thể tải được, nên gia sư AI tạm thời chưa thể trả lời câu hỏi này.";
@@ -1337,7 +1345,7 @@ namespace QuizApi.Services
                     imageNotice
                 };
 
-            string serializedJson = JsonSerializer.Serialize(payloadObj);
+            string serializedJson = JsonSerializer.Serialize(payloadObj, AiPromptJsonOptions);
             if (serializedJson.Length > MaxAiPromptInputChars)
             {
                 systemPrompt = string.Empty;

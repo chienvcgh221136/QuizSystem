@@ -26,6 +26,7 @@ namespace QuizApi.Services.Tutor
         public List<ChatMessage> History { get; init; } = new();
         public string SystemPrompt { get; init; } = string.Empty;
         public string UserMessage { get; init; } = string.Empty;
+        public string LlmUserMessage { get; init; } = string.Empty;
         public string? ImageDataUrl { get; init; }
         public int? ResolvedResultId { get; init; }
         public int? ResolvedQuestionOrder { get; init; }
@@ -234,6 +235,7 @@ namespace QuizApi.Services.Tutor
                     History = history,
                     SystemPrompt = BuildGeneralTheorySystemPrompt(),
                     UserMessage = trimmedMessage,
+                    LlmUserMessage = trimmedMessage,
                     ImageDataUrl = null,
                     ResolvedResultId = null,
                     ResolvedQuestionOrder = null,
@@ -700,7 +702,8 @@ namespace QuizApi.Services.Tutor
 
                 piiMasker = new TutorPiiMasker();
                 var maskedHistory = piiMasker.MaskHistory(prepared.History);
-                var maskedUserMessage = piiMasker.Mask(prepared.UserMessage);
+                var maskedUserMessage = piiMasker.Mask(
+                    string.IsNullOrEmpty(prepared.LlmUserMessage) ? prepared.UserMessage : prepared.LlmUserMessage);
                 streamSanitizer = new ChatbotController.TutorStreamSanitizer(prepared.IsFlashcardQuizRequest);
                 piiUnmasker = piiMasker.CreateStreamUnmasker();
                 var reqOptions = ChatbotController.BuildTutorRequestOptions(prepared.HadVisionImage);
@@ -1870,6 +1873,7 @@ namespace QuizApi.Services.Tutor
             string practicePoolContext = "Hiện không có câu sai nào chưa thuộc trong kho ôn tập.";
             string? attachedImageDataUrl = null;
             string? resolvedImageSource = overrideImageSource;
+            QuestionDetailRow? attachedQuestion = null;
             var requestedOrders = ChatbotController.ParseRequestedQuestionOrders(trimmedMessage, request?.QuestionOrder);
 
             try
@@ -1932,6 +1936,21 @@ namespace QuizApi.Services.Tutor
 
                     if (allTargetQuestions.Count > 0)
                     {
+                        if (request?.QuestionId is > 0)
+                        {
+                            attachedQuestion = allTargetQuestions.FirstOrDefault(q => q.QuestionId == request.QuestionId.Value);
+                        }
+                        else if (request?.QuestionOrder is > 0)
+                        {
+                            attachedQuestion = allTargetQuestions.FirstOrDefault(q => q.OrderIndex == request.QuestionOrder.Value);
+                        }
+
+                        if (attachedQuestion != null)
+                        {
+                            resolvedQuestionId ??= attachedQuestion.QuestionId;
+                            resolvedQuestionOrder ??= attachedQuestion.OrderIndex;
+                        }
+
                         var selectedForContext = new List<QuestionDetailRow>();
                         var includedOrders = new HashSet<int>();
 
@@ -2137,8 +2156,33 @@ namespace QuizApi.Services.Tutor
                             qb.OptionC,
                             qb.OptionD,
                             qb.CorrectOption,
-                            qb.Explanation
+                            qb.Explanation,
+                            qb.ImageUrl
                         }).ToListAsync(ct);
+
+                    if (attachedQuestion == null && request?.QuestionId is > 0)
+                    {
+                        var wpMatch = activeWrongProgress.FirstOrDefault(x => x.QuestionId == request.QuestionId.Value);
+                        if (wpMatch != null)
+                        {
+                            attachedQuestion = new QuestionDetailRow
+                            {
+                                QuestionId = wpMatch.QuestionId,
+                                OrderIndex = 0,
+                                Content = wpMatch.Content,
+                                SelectedOption = null,
+                                CorrectOption = (wpMatch.CorrectOption ?? string.Empty).Trim().ToUpperInvariant(),
+                                IsCorrect = wpMatch.IsMastered,
+                                OptionA = wpMatch.OptionA,
+                                OptionB = wpMatch.OptionB,
+                                OptionC = wpMatch.OptionC,
+                                OptionD = wpMatch.OptionD,
+                                Explanation = wpMatch.Explanation,
+                                ImageUrl = wpMatch.ImageUrl
+                            };
+                            resolvedQuestionId ??= wpMatch.QuestionId;
+                        }
+                    }
 
                     if (activeWrongProgress.Count > 0)
                     {
@@ -2276,21 +2320,35 @@ namespace QuizApi.Services.Tutor
 {HighlightFormattingRule}
 </strict_rules>";
 
-            if (isFlashcardQuizRequest)
-            {
-                systemPrompt += @"
-
-<current_turn_mode>
-LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
-- Chỉ xuất ra: (1) tiêu đề ngắn, (2) nội dung câu hỏi, (3) các phương án A, B, C, D dạng danh sách gạch đầu dòng, (4) câu mời học viên chọn đáp án.
-- TUYỆT ĐỐI KHÔNG xuất ra đáp án đúng (A/B/C/D), KHÔNG viết phần ""Đáp án đúng"" hay ""Giải thích"", KHÔNG xác nhận hay gợi ý đáp án nào đúng ở lượt này.
-</current_turn_mode>";
-            }
-
             if (!skipImageResolution && string.IsNullOrEmpty(attachedImageDataUrl) && !string.IsNullOrWhiteSpace(overrideImageSource))
             {
                 attachedImageDataUrl = await imageResolver(overrideImageSource, ct);
             }
+
+            if (attachedQuestion != null || isFlashcardQuizRequest)
+            {
+                var modeSections = new List<string>();
+                if (attachedQuestion != null)
+                {
+                    modeSections.Add(BuildAttachedQuestionFocusSection(
+                        attachedQuestion,
+                        isFlashcardQuizRequest,
+                        imageAttachedToModel: !string.IsNullOrEmpty(attachedImageDataUrl)));
+                }
+                if (isFlashcardQuizRequest)
+                {
+                    modeSections.Add(
+                        "LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).\n" +
+                        "- Chỉ xuất ra: (1) tiêu đề ngắn, (2) nội dung câu hỏi, (3) các phương án A, B, C, D dạng danh sách gạch đầu dòng, (4) câu mời học viên chọn đáp án.\n" +
+                        "- TUYỆT ĐỐI KHÔNG xuất ra đáp án đúng (A/B/C/D), KHÔNG viết phần \"Đáp án đúng\" hay \"Giải thích\", KHÔNG xác nhận hay gợi ý đáp án nào đúng ở lượt này.");
+                }
+
+                systemPrompt += $"\n\n<current_turn_mode>\n{string.Join("\n\n", modeSections)}\n</current_turn_mode>";
+            }
+
+            var llmUserMessage = attachedQuestion != null
+                ? BuildAttachedQuestionLlmUserMessage(trimmedMessage, attachedQuestion)
+                : trimmedMessage;
 
             return (new TutorPreparedTurn
             {
@@ -2302,6 +2360,7 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
                 History = history,
                 SystemPrompt = systemPrompt,
                 UserMessage = trimmedMessage,
+                LlmUserMessage = llmUserMessage,
                 ImageDataUrl = attachedImageDataUrl,
                 ResolvedResultId = resolvedResultId,
                 ResolvedQuestionOrder = resolvedQuestionOrder,
@@ -2310,6 +2369,80 @@ LƯỢT NÀY LÀ LƯỢT RA CÂU HỎI ĐỐ LẠI (FLASHCARD).
                 IsFlashcardQuizRequest = isFlashcardQuizRequest,
                 IsCacheEligible = false
             }, null);
+        }
+
+        private static string BuildAttachedQuestionFocusSection(
+            QuestionDetailRow q,
+            bool isFlashcardQuizRequest,
+            bool imageAttachedToModel)
+        {
+            string GetOptionText(string? opt) => (opt?.ToUpperInvariant().Trim()) switch
+            {
+                "A" => q.OptionA ?? "(Không có nội dung)",
+                "B" => q.OptionB ?? "(Không có nội dung)",
+                "C" => q.OptionC ?? "(Không có nội dung)",
+                "D" => q.OptionD ?? "(Không có nội dung)",
+                _ => "(Chưa chọn)"
+            };
+
+            var options = new List<string> { $"A. {GetOptionText("A")}", $"B. {GetOptionText("B")}" };
+            if (!string.IsNullOrWhiteSpace(q.OptionC)) options.Add($"C. {q.OptionC}");
+            if (!string.IsNullOrWhiteSpace(q.OptionD)) options.Add($"D. {q.OptionD}");
+
+            var sb = new StringBuilder();
+            sb.AppendLine("LƯỢT NÀY HỌC VIÊN ĐÍNH KÈM TRỰC TIẾP MỘT CÂU HỎI CỤ THỂ (ưu tiên tuyệt đối hơn mọi câu hỏi từng thảo luận ở các lượt trước trong lịch sử hội thoại).");
+            sb.AppendLine("- Mọi cụm quy chiếu như \"câu hỏi này\", \"câu này\", \"bài này\", \"ví dụ tương tự\" trong tin nhắn hiện tại BẮT BUỘC phải bám đúng vào câu hỏi đang đính kèm dưới đây — TUYỆT ĐỐI KHÔNG lấy nhầm câu hỏi ở các lượt trò chuyện trước.");
+            sb.AppendLine("- Nếu học viên yêu cầu ví dụ tương tự hoặc bài tập luyện thêm, PHẢI tạo ví dụ/bài tập mới xoay quanh đúng khái niệm và chủ đề của câu hỏi đang đính kèm dưới đây.");
+            if (q.OrderIndex > 0)
+            {
+                sb.AppendLine($"- Vị trí trong bài thi: CÂU SỐ {q.OrderIndex}");
+            }
+            sb.AppendLine($"- Nội dung câu hỏi đang đính kèm: \"{q.Content}\"");
+            sb.AppendLine($"- Các phương án:\n  {string.Join("\n  ", options)}");
+
+            if (!string.IsNullOrWhiteSpace(q.ImageUrl))
+            {
+                sb.AppendLine(imageAttachedToModel
+                    ? "- Hình minh họa: Đã đính kèm trực tiếp trong tin nhắn này."
+                    : "- Hình minh họa: Câu hỏi có hình minh họa nhưng ảnh chưa được truyền vào mô hình — không tự suy diễn chi tiết hình ảnh.");
+            }
+
+            if (isFlashcardQuizRequest)
+            {
+                sb.Append("- [ĐÃ ẨN ĐÁP ÁN & GIẢI THÍCH Ở LƯỢT ĐỐ LẠI]");
+            }
+            else
+            {
+                if (q.OrderIndex > 0)
+                {
+                    var chosen = q.SelectedOption == null
+                        ? "Bỏ trống (Chưa chọn)"
+                        : $"({q.SelectedOption}): \"{GetOptionText(q.SelectedOption)}\"";
+                    sb.AppendLine($"- Học viên chọn: {chosen}");
+                }
+                sb.AppendLine($"- Đáp án đúng ({q.CorrectOption}): \"{GetOptionText(q.CorrectOption)}\"");
+                if (!string.IsNullOrWhiteSpace(q.Explanation))
+                {
+                    sb.Append($"- Giải thích tham khảo: \"{q.Explanation}\"");
+                }
+            }
+
+            return sb.ToString().TrimEnd();
+        }
+
+        private static string BuildAttachedQuestionLlmUserMessage(string trimmedMessage, QuestionDetailRow attachedQuestion)
+        {
+            var cleanContent = (attachedQuestion.Content ?? string.Empty)
+                .Replace('\r', ' ')
+                .Replace('\n', ' ')
+                .Trim();
+            if (cleanContent.Length > 300)
+            {
+                cleanContent = cleanContent[..300] + "...";
+            }
+
+            var orderLabel = attachedQuestion.OrderIndex > 0 ? $" (CÂU SỐ {attachedQuestion.OrderIndex})" : string.Empty;
+            return $"[Câu hỏi đang đính kèm ở lượt này{orderLabel}: \"{cleanContent}\"]\n{trimmedMessage}";
         }
 
         private sealed class QuestionDetailRow
