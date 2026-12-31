@@ -1051,5 +1051,38 @@ namespace QuizApi.Tests
             Assert.Equal(WrongQuestionService.QuestionImageUnavailableCode, outcome.Code);
             Assert.Empty(fakeGroq.CapturedCalls);
         }
+
+        [Fact]
+        [Trait("Category", "Unit")]
+        public void TryBuildAiPrompts_PreservesVietnameseWithoutUnicodeEscapes()
+        {
+            var question = new AuthoritativeMissedQuestion
+            {
+                QuestionId = 99,
+                Category = "Địa lý",
+                Level = "Sơ cấp",
+                Content = "Đại dương nào lớn nhất thế giới?",
+                OptionA = "Đại Tây Dương",
+                OptionB = "Thái Bình Dương",
+                OptionC = "Ấn Độ Dương",
+                OptionD = "Bắc Băng Dương",
+                CorrectOption = "B",
+                Explanation = "Thái Bình Dương là đại dương lớn nhất thế giới."
+            };
+
+            Assert.True(WrongQuestionService.TryBuildAiPrompts(question, isMastered: false, out _, out var userPrompt));
+
+            Assert.Contains("Đại dương nào lớn nhất thế giới?", userPrompt);
+            Assert.Contains("Đại Tây Dương", userPrompt);
+            Assert.Contains("Thái Bình Dương", userPrompt);
+            Assert.Contains("Ấn Độ Dương", userPrompt);
+            Assert.Contains("Bắc Băng Dương", userPrompt);
+            Assert.DoesNotContain("\\u", userPrompt);
+
+            var json = ExtractJsonFromUserPrompt(userPrompt);
+            using var doc = JsonDocument.Parse(json);
+            Assert.Equal("Địa lý", doc.RootElement.GetProperty("category").GetString());
+            Assert.Equal("Thái Bình Dương", doc.RootElement.GetProperty("options").GetProperty("B").GetString());
+        }
     }
 }

@@ -18,6 +18,7 @@ using Microsoft.Extensions.FileProviders;
 using QuizApi.Controllers;
 using QuizApi.Models;
 using QuizApi.Services;
+using QuizApi.Services.Tutor;
 using Xunit;
 
 namespace QuizApi.Tests
@@ -1491,6 +1492,246 @@ namespace QuizApi.Tests
             Assert.DoesNotContain("trong)", aiMsg);
             Assert.Contains("(các câu đã được liệt kê)", aiMsg);
             Assert.Contains("(ngữ cảnh)", aiMsg);
+        }
+
+        [Fact]
+        public async Task Tutor_AttachedQuestionIdAfterDifferentQuestionInHistory_AnchorsPromptAndLlmUserMessageWithoutPollutingStoredMessage()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "student_attached_ctx",
+                PasswordHash = "hash",
+                FullName = "Student Attached Context",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+
+            var exam = new Exam
+            {
+                Title = "Đề SQL Tổng Hợp",
+                Category = "SQL",
+                Level = "Trung cấp",
+                TimeLimit = 30,
+                TotalScore = 10,
+                Status = "Published",
+                CreatedBy = "admin",
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Exams.Add(exam);
+            await db.SaveChangesAsync();
+
+            var result = new ExamResult
+            {
+                ExamId = exam.ExamId,
+                UserId = student.UserId,
+                StartTime = DateTime.UtcNow.AddMinutes(-20),
+                SubmitTime = DateTime.UtcNow.AddMinutes(-5),
+                Score = 0,
+                Status = "Submitted",
+                SnapshotVersion = 1,
+                ScoringVersion = ScoringVersionHelper.Scale10V1,
+                TotalQuestions = 2,
+                CorrectAnswers = 0,
+                Percentage = 0m
+            };
+            db.ExamResults.Add(result);
+            await db.SaveChangesAsync();
+
+            const string whereQuestionContent = "Trong câu lệnh SELECT, mệnh đề nào dùng để lọc các dòng thỏa mãn điều kiện trước khi sắp xếp hoặc gom nhóm?";
+            const string fkQuestionContent = "Tác dụng chính của ràng buộc khóa ngoại (Foreign Key) giữa ExamQuestions(QuestionId) và QuestionBank(QuestionId) là gì?";
+
+            db.ExamSnapshotQuestions.AddRange(
+                new ExamSnapshotQuestion
+                {
+                    ResultId = result.ResultId,
+                    ExamId = exam.ExamId,
+                    QuestionId = 20,
+                    QuestionContent = whereQuestionContent,
+                    OptionA = "ORDER BY",
+                    OptionB = "WHERE",
+                    OptionC = "HAVING",
+                    OptionD = "GROUP BY",
+                    CorrectOption = "B",
+                    Explanation = "WHERE lọc dòng trước khi gom nhóm và sắp xếp.",
+                    QuestionOrder = 2,
+                    SnapshotVersion = 1,
+                    CreatedAt = DateTime.UtcNow
+                },
+                new ExamSnapshotQuestion
+                {
+                    ResultId = result.ResultId,
+                    ExamId = exam.ExamId,
+                    QuestionId = 56,
+                    QuestionContent = fkQuestionContent,
+                    OptionA = "Đảm bảo toàn vẹn tham chiếu giữa hai bảng",
+                    OptionB = "Tự động mã hóa dữ liệu",
+                    OptionC = "Tăng tốc mọi câu truy vấn SELECT",
+                    OptionD = "Cho phép chèn QuestionId không tồn tại",
+                    CorrectOption = "A",
+                    Explanation = "Khóa ngoại đảm bảo mỗi QuestionId trong ExamQuestions phải tồn tại trong QuestionBank.",
+                    QuestionOrder = 5,
+                    SnapshotVersion = 1,
+                    CreatedAt = DateTime.UtcNow
+                });
+            db.UserAnswers.AddRange(
+                new UserAnswer
+                {
+                    ResultId = result.ResultId,
+                    QuestionId = 20,
+                    SelectedOption = "C",
+                    IsCorrect = false,
+                    AnsweredAt = DateTime.UtcNow
+                },
+                new UserAnswer
+                {
+                    ResultId = result.ResultId,
+                    QuestionId = 56,
+                    SelectedOption = "B",
+                    IsCorrect = false,
+                    AnsweredAt = DateTime.UtcNow
+                });
+            await db.SaveChangesAsync();
+
+            var groq = new FakeGroqChatClient
+            {
+                ResponseToReturn = "Đáp án đúng là WHERE vì WHERE lọc dòng trước GROUP BY và ORDER BY."
+            };
+            var controller = CreateController(db, groq, student.UserId, student.Username);
+
+            // Lượt 1: Giải thích câu số 2 (SELECT / WHERE)
+            var turn1Res = Assert.IsType<OkObjectResult>(await controller.Tutor(new ChatRequest
+            {
+                Message = "Giải thích chi tiết giúp mình câu số 2 trong bài thi này.",
+                ResultId = result.ResultId,
+                QuestionOrder = 2,
+                QuestionId = 20
+            }));
+            using var turn1Doc = JsonDocument.Parse(JsonSerializer.Serialize(turn1Res.Value));
+            var convId = turn1Doc.RootElement.GetProperty("conversationId").GetInt32();
+
+            // Lượt 2 (cùng hội thoại): Đính kèm câu #56 (Foreign Key) từ tab Ôn tập câu sai và xin ví dụ tương tự
+            groq.ResponseToReturn = "Ví dụ tương tự về khóa ngoại (Foreign Key)...";
+            const string turn2RawPrompt = "Cho mình 1 ví dụ tương tự câu hỏi này (môn SQL) để luyện thêm.";
+            var turn2Res = Assert.IsType<OkObjectResult>(await controller.Tutor(new ChatRequest
+            {
+                Message = turn2RawPrompt,
+                ConversationId = convId,
+                ResultId = result.ResultId,
+                QuestionId = 56
+            }));
+            Assert.NotNull(turn2Res);
+
+            Assert.Equal(2, groq.CapturedCalls.Count);
+            var turn2Call = groq.CapturedCalls[1];
+
+            // SystemPrompt phải neo rõ câu #56 trong <current_turn_mode> và ưu tiên hơn lịch sử lượt trước
+            Assert.Contains("<current_turn_mode>", turn2Call.SystemPrompt);
+            Assert.Contains("ĐÍNH KÈM TRỰC TIẾP", turn2Call.SystemPrompt);
+            Assert.Contains(fkQuestionContent, turn2Call.SystemPrompt);
+
+            // Tin nhắn gửi tới LLM phải neo nội dung câu #56 ngay cạnh "câu hỏi này"
+            Assert.Contains(fkQuestionContent, turn2Call.UserPrompt);
+            Assert.EndsWith(turn2RawPrompt, turn2Call.UserPrompt);
+
+            // Tin nhắn lưu trong DB vẫn phải sạch nguyên bản của người dùng và lưu đủ QuestionId + QuestionOrder
+            var savedTurn2 = await db.ChatMessages
+                .OrderByDescending(m => m.MessageId)
+                .FirstAsync();
+            Assert.Equal(turn2RawPrompt, savedTurn2.UserMessage);
+            var parsedMeta = TutorMessageMetadata.ParseOrLegacy(
+                savedTurn2.Metadata,
+                TutorConversationService.BuildSessionPrefix(convId));
+            Assert.Equal(56, parsedMeta.QuestionId);
+            Assert.Equal(5, parsedMeta.QuestionOrder);
+        }
+
+        [Fact]
+        public async Task Tutor_AttachedQuestionIdWithoutResultId_FallsBackToAuthorizedWrongQuestionProgress()
+        {
+            using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+
+            var student = new User
+            {
+                Username = "student_wp_fallback",
+                PasswordHash = "hash",
+                FullName = "Student WP Fallback",
+                Role = "User",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Users.Add(student);
+
+            var fkQuestion = new QuestionBank
+            {
+                Category = "SQL",
+                Level = "Trung cấp",
+                Content = "Tác dụng chính của ràng buộc khóa ngoại (Foreign Key) giữa ExamQuestions(QuestionId) và QuestionBank(QuestionId) là gì?",
+                OptionA = "Đảm bảo toàn vẹn tham chiếu giữa hai bảng",
+                OptionB = "Tự động mã hóa dữ liệu",
+                CorrectOption = "A",
+                Explanation = "Ngăn chèn bản ghi trỏ tới QuestionId không tồn tại.",
+                ScorePerQuestion = 1,
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            var unrelatedQuestion = new QuestionBank
+            {
+                Category = "SQL",
+                Level = "Sơ cấp",
+                Content = "Câu bí mật chưa từng thi của học viên khác",
+                OptionA = "Secret A",
+                OptionB = "Secret B",
+                CorrectOption = "A",
+                ScorePerQuestion = 1,
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.QuestionBank.AddRange(fkQuestion, unrelatedQuestion);
+            await db.SaveChangesAsync();
+
+            db.WrongQuestionProgress.Add(new WrongQuestionProgress
+            {
+                UserId = student.UserId,
+                QuestionId = fkQuestion.QuestionId,
+                IsMastered = true,
+                IsDismissed = false,
+                LastMissedAt = DateTime.UtcNow.AddDays(-1)
+            });
+            await db.SaveChangesAsync();
+
+            var groq = new FakeGroqChatClient { ResponseToReturn = "Ví dụ tương tự về Foreign Key..." };
+            var controller = CreateController(db, groq, student.UserId, student.Username);
+
+            // Gửi QuestionId thuộc WrongQuestionProgress của chính học viên mà không truyền ResultId
+            var okRes = Assert.IsType<OkObjectResult>(await controller.Tutor(new ChatRequest
+            {
+                Message = "Cho mình 1 ví dụ tương tự câu hỏi này (môn SQL) để luyện thêm.",
+                QuestionId = fkQuestion.QuestionId
+            }));
+            Assert.NotNull(okRes);
+
+            var call1 = groq.CapturedCalls[0];
+            Assert.Contains("<current_turn_mode>", call1.SystemPrompt);
+            Assert.Contains(fkQuestion.Content, call1.SystemPrompt);
+            Assert.Contains(fkQuestion.Content, call1.UserPrompt);
+
+            // Chống IDOR: QuestionId không thuộc đề đã thi hay WrongQuestionProgress của học viên -> không được rò rỉ
+            var okRes2 = Assert.IsType<OkObjectResult>(await controller.Tutor(new ChatRequest
+            {
+                Message = "Giải thích câu hỏi này giúp mình",
+                QuestionId = unrelatedQuestion.QuestionId
+            }));
+            Assert.NotNull(okRes2);
+
+            var call2 = groq.CapturedCalls[1];
+            Assert.DoesNotContain(unrelatedQuestion.Content, call2.SystemPrompt);
+            Assert.DoesNotContain(unrelatedQuestion.Content, call2.UserPrompt);
         }
     }
 }

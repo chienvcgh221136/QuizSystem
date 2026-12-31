@@ -386,11 +386,13 @@ namespace QuizApi.Services.ExamAssistant
             var m = Regex.Match(source, pattern, RegexOptions.IgnoreCase);
             if (m.Success) return (m.Index, m.Length);
 
-            // Thử không dấu nếu alias có chữ tiếng Việt (nhưng tránh "toan" khớp vào "toàn bộ")
+            // Thử không dấu + đồng nhất i/y tiếng Việt nếu alias có chữ tiếng Việt (nhưng tránh "toan" khớp vào "toàn bộ")
             if (rawAlias.Any(ch => ch > 127) && rawAlias != "toán")
             {
-                var foldedSource = QuestionBankCandidateLoader.RemoveDiacriticsAndLower(source);
-                var foldedAlias = QuestionBankCandidateLoader.RemoveDiacriticsAndLower(alias);
+                var foldedSource = QuestionBankCandidateLoader.FoldVietnameseIY(
+                    QuestionBankCandidateLoader.RemoveDiacriticsAndLower(source));
+                var foldedAlias = QuestionBankCandidateLoader.FoldVietnameseIY(
+                    QuestionBankCandidateLoader.RemoveDiacriticsAndLower(alias));
                 var fm = Regex.Match(foldedSource, $@"(?<![\p{{L}}\p{{N}}]){Regex.Escape(foldedAlias)}(?![\p{{L}}\p{{N}}])");
                 if (fm.Success) return (fm.Index, fm.Length);
             }

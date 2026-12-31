@@ -1668,5 +1668,66 @@ namespace QuizApi.Tests
             Assert.Equal(10, res.GetProperty("questions").GetArrayLength());
             Assert.Equal(2, res.GetProperty("imageQuestionCount").GetInt32());
         }
+
+        [Fact]
+        public async Task Ask_VietnameseSpellingVariants_DiaLyAndDiaLi_TreatedAsSameCategoryInInventoryAndExamCreation()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+
+            // Seed 6 câu "Địa lý" và 6 câu "Địa lí" trong cùng Ngân hàng câu hỏi
+            await SeedQuestionsAsync(db, "Địa lý", "Trung cấp", 6, contentPrefix: "DLy");
+            await SeedQuestionsAsync(db, "Địa lí", "Trung cấp", 6, contentPrefix: "DLi");
+
+            // 1. Tồn kho phải gộp thành 1 chủ đề "Địa lý" duy nhất với 12 câu (không tách làm 2 chủ đề)
+            var inventory = await new BankInventoryService(db).GetInventoryAsync();
+            Assert.Single(inventory.Categories);
+            Assert.Equal("Địa lý", inventory.Categories[0].Category);
+            Assert.Equal(12, inventory.Categories[0].Total);
+
+            // 2. Tạo đề khi admin gõ "địa lí" -> khớp ngay Fast-path (0 gọi Groq), lấy đủ 10 câu từ cả 12 câu
+            var groq = new ScriptedGroqClient();
+            var controller = CreateChatbotController(db, groq);
+            var res = ToJson(Assert.IsType<OkObjectResult>(await controller.Ask(new ChatRequest
+            {
+                Message = "Tạo đề Địa lí 10 câu"
+            })).Value);
+
+            Assert.True(res.GetProperty("hasDraft").GetBoolean());
+            Assert.Equal(10, res.GetProperty("questions").GetArrayLength());
+            Assert.Equal("Địa lý", res.GetProperty("category").GetString());
+            Assert.Empty(groq.Calls);
+
+            // 3. Kiểm tra khớp chéo cả ChatbotController và QuestionBankCandidateLoader (bao gồm Vật lý / Vật lí, Địa lý 12 / Địa lí 12)
+            Assert.True(ChatbotController.IsCategoryMatch("Địa lý", "Địa lí"));
+            Assert.True(ChatbotController.IsCategoryMatch("Địa lí", "Địa lý"));
+            Assert.True(QuestionBankCandidateLoader.IsCategoryMatch("Vật lý", "Vật lí"));
+            Assert.True(QuestionBankCandidateLoader.IsCategoryMatch("Địa lý 12", "Địa lí 12"));
+            Assert.True(QuestionBankCandidateLoader.IsCategoryMatch("Kỹ thuật", "Kĩ thuật"));
+            Assert.False(QuestionBankCandidateLoader.IsCategoryMatch("Địa lý", "Lịch sử"));
+            Assert.False(QuestionBankCandidateLoader.IsCategoryMatch("C#", "C++"));
+        }
+
+        [Fact]
+        public async Task Ask_CustomCategoryWithVietnameseIYVariant_DiaLy12AndDiaLi12_CreatesDraftWithoutGroq()
+        {
+            await using var conn = CreateConnection();
+            await using var db = CreateContext(conn);
+            await SeedAdminAsync(db);
+            await SeedQuestionsAsync(db, "Địa lý 12", "Sơ cấp", 10, contentPrefix: "DL12");
+
+            var groq = new ScriptedGroqClient();
+            var controller = CreateChatbotController(db, groq);
+            var res = ToJson(Assert.IsType<OkObjectResult>(await controller.Ask(new ChatRequest
+            {
+                Message = "Tạo đề địa lí 12 10 câu"
+            })).Value);
+
+            Assert.True(res.GetProperty("hasDraft").GetBoolean());
+            Assert.Equal(10, res.GetProperty("questions").GetArrayLength());
+            Assert.Equal("Địa lý 12", res.GetProperty("category").GetString());
+            Assert.Empty(groq.Calls);
+        }
     }
 }
